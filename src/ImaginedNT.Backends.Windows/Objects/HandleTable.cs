@@ -107,13 +107,13 @@ public sealed class HandleTable : IDisposable
     }
 
     public ulong Create(NtObject obj, uint grantedAccess = 0x01FF_FFFF, ulong fixedHandle = 0, string? name = null,
-        bool inheritable = false)
+        bool inheritable = false, bool bypassSecurity = false)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             grantedAccess = NormalizeAccess(obj, grantedAccess);
-            if (obj.Security is { } security)
+            if (!bypassSecurity && obj.Security is { } security)
             {
                 var token = TokenProvider?.Invoke();
                 var allowed = token is null ? 0 : NormalizeAccess(obj, security.GetAllowedAccess(token));

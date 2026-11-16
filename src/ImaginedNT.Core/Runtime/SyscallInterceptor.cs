@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.ComponentModel;
+using Iced.Intel;
 using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Native;
 using ImaginedNT.Core.Nt;
@@ -11,9 +13,7 @@ namespace ImaginedNT.Core.Runtime;
 /// <c>0F 05</c> to <c>CC CC</c> and a vectored exception handler emulates the syscall from the
 /// register context.  Two INT3 bytes are used so the handler can always resume at address+2.
 ///
-/// This is intentionally opt-in.  A byte-pattern scan cannot prove instruction alignment, and
-/// the operating system still owns the real syscall ABI; imports routed to the native DLLs
-/// therefore still execute native syscalls.  The managed NT layer is the supported path.
+/// 安装模式同时接管加载的系统 DLL，避免来宾版本的系统调用进入宿主内核。
 /// </summary>
 public sealed unsafe class SyscallInterceptor : IDisposable
 {
@@ -28,7 +28,7 @@ public sealed unsafe class SyscallInterceptor : IDisposable
     private static int _referenceCount;
 
     private readonly object _gate = new();
-    private readonly Dictionary<ulong, byte> _patched = new();
+    private readonly Dictionary<ulong, ushort> _patched = new();
     private readonly List<(ulong Address, ulong Size, uint OldProtect)> _pages = new();
     private readonly ImaginedProcess _process;
     private readonly ImaginedRuntime _runtime;
@@ -93,19 +93,17 @@ public sealed unsafe class SyscallInterceptor : IDisposable
             var address = _image.BaseAddress + section.VirtualAddress;
             var size = (ulong)length;
             if (!NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)size, NativeMethods.PAGE_EXECUTE_READWRITE, out var old))
-            {
-                _trace.Warn($"syscall scan: VirtualProtect failed for {section.Name}");
-                continue;
-            }
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"syscall scan: VirtualProtect failed for {_image.Image.FileName}!{section.Name}");
 
-            var bytes = new byte[length];
-            Marshal.Copy((IntPtr)(long)address, bytes, 0, length);
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(_image.Image.ReadRva(section.VirtualAddress, length)));
+            decoder.IP = address;
             var patchCount = 0;
-            for (var i = 0; i + 1 < length; i++)
+            while (decoder.IP < address + size)
             {
-                if (bytes[i] != 0x0F || bytes[i + 1] != 0x05) continue;
-                var instructionAddress = address + (ulong)i;
-                lock (_gate) _patched[instructionAddress] = 0x05;
+                decoder.Decode(out var instruction);
+                if (instruction.Code != Code.Syscall && !(instruction.Code == Code.Int_imm8 && instruction.Immediate8 == 0x2E)) continue;
+                var instructionAddress = instruction.IP;
+                lock (_gate) _patched[instructionAddress] = instruction.Code == Code.Syscall ? (ushort)0x050F : (ushort)0x2ECD;
                 _filter!.Add(instructionAddress);
                 *(byte*)(long)instructionAddress = 0xCC;
                 *(byte*)(long)(instructionAddress + 1) = 0xCC;
@@ -135,13 +133,16 @@ public sealed unsafe class SyscallInterceptor : IDisposable
         args[1] = context->Rdx;
         args[2] = context->R8;
         args[3] = context->R9;
+        var caller = exceptionAddress;
+        var known = _runtime.Syscalls.TryGetSystemCallName(number, out var name);
         try
         {
             // The caller's stack arguments start after the return address and shadow space.
-            var count = NativeSyscallMap.TryGetName(number, out var name) &&
+            caller = _process.Memory.Read<ulong>(context->Rsp);
+            var count = known &&
                 NativeApiSignatures.TryGet(name, out var signature) ? signature.ArgumentCount : 6;
             for (var i = 4; i < count; i++)
-                args[i] = *(ulong*)(context->Rsp + 0x28 + (ulong)(i - 4) * 8);
+                args[i] = _process.Memory.Read<ulong>(context->Rsp + 0x28 + (ulong)(i - 4) * 8);
         }
         catch
         {
@@ -151,15 +152,16 @@ public sealed unsafe class SyscallInterceptor : IDisposable
         var nativeId = NativeMethods.GetCurrentThreadId();
         var thread = _process.FindThreadByNativeId(nativeId) ?? _process.GetOrRegisterHostThread(nativeId);
         _trace.Emit(TraceKind.Syscall,
-            $"trapped syscall 0x{number:X} ({VirtualSyscallNumbers.NameOf(number)}) at 0x{exceptionAddress:X16} caller=0x{context->Rip:X16}",
+            $"trapped syscall 0x{number:X} ({(known ? name : VirtualSyscallNumbers.NameOf(number))}) at 0x{exceptionAddress:X16} caller=0x{caller:X16}",
             _process.Id, thread.Id);
 
-        var status = _runtime.Syscalls.Dispatch(number, args, context->Rip, out var result, context->Rsp);
+        var status = _runtime.Syscalls.Dispatch(number, args, caller, out var result, context->Rsp);
         if (thread.HasRequestedExit && thread.ExitTrampolineAddress != 0)
         {
             // The syscall path does not execute a guest `ret`, so redirect RIP to the same
             // per-thread exit trampoline the IAT dispatcher uses.  The trampoline restores the
             // launcher frame and returns into managed code.
+            context->Rax = result;
             context->Rip = thread.ExitTrampolineAddress;
             return true;
         }
@@ -170,7 +172,7 @@ public sealed unsafe class SyscallInterceptor : IDisposable
 
     private void RestoreAll()
     {
-        List<(ulong Address, byte Original)> patches;
+        List<(ulong Address, ushort Original)> patches;
         List<(ulong Address, ulong Size, uint OldProtect)> pages;
         lock (_gate)
         {
@@ -180,13 +182,12 @@ public sealed unsafe class SyscallInterceptor : IDisposable
             _pages.Clear();
         }
 
-        foreach (var (address, _) in patches)
+        foreach (var (address, original) in patches)
         {
             try
             {
                 NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)2, NativeMethods.PAGE_EXECUTE_READWRITE, out var old);
-                *(byte*)(long)address = 0x0F;
-                *(byte*)(long)(address + 1) = 0x05;
+                *(ushort*)(long)address = original;
                 NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)2, old, out _);
             }
             catch { }

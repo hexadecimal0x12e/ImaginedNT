@@ -58,6 +58,14 @@ public static class NativeApiSignatures
             signatures.Add(name, new(count, handles ?? [], outputs ?? [], attrs ?? []));
 
         Add("NtClose", 1, [0]);
+        Add("NtAllocateLocallyUniqueId", 1);
+        Add("NtCreateWorkerFactory", 10, [3, 4], [0], [2]);
+        Add("NtShutdownWorkerFactory", 2, [0]);
+        Add("NtQueryInformationWorkerFactory", 5, [0]);
+        Add("NtSetInformationWorkerFactory", 4, [0]);
+        Add("NtReleaseWorkerFactoryWorker", 1, [0]);
+        Add("NtWorkerFactoryWorkerReady", 1, [0]);
+        Add("NtWaitForWorkViaWorkerFactory", 5, [0]);
         Add("NtDuplicateObject", 7, [0, 1, 2], [3]);
         Add("NtCreateFile", 11, outputs: [0], attrs: [2]);
         Add("NtOpenFile", 6, outputs: [0], attrs: [2]);
@@ -101,6 +109,9 @@ public static class NativeApiSignatures
         Add("NtReleaseSemaphore", 3, [0]);
         Add("NtQuerySemaphore", 5, [0]);
         Add("NtCreateTimer", 4, outputs: [0], attrs: [2]);
+        Add("NtCreateTimer2", 5, outputs: [0]);
+        Add("NtSetTimer2", 4, [0]);
+        Add("NtCancelTimer2", 2, [0]);
         Add("NtOpenTimer", 3, outputs: [0], attrs: [2]);
         Add("NtSetTimer", 7, [0]);
         Add("NtCancelTimer", 2, [0]);
@@ -125,7 +136,9 @@ public static class NativeApiSignatures
         Add("NtOpenThread", 4, outputs: [0], attrs: [2]);
         Add("NtCreateThreadEx", 11, [3], [0], [2]);
         Add("NtQueryInformationProcess", 5, [0]);
+        Add("NtSetInformationProcess", 4, [0]);
         Add("NtQueryInformationThread", 5, [0]);
+        Add("NtSetInformationThread", 4, [0]);
         Add("NtSuspendThread", 2, [0]);
         Add("NtResumeThread", 2, [0]);
         Add("NtOpenProcessToken", 3, [0], [2]);
@@ -134,6 +147,8 @@ public static class NativeApiSignatures
         Add("NtOpenThreadTokenEx", 5, [0], [4]);
         Add("NtDuplicateToken", 6, [0], [5], [2]);
         Add("NtQueryInformationToken", 5, [0]);
+        Add("NtQuerySystemInformationEx", 6);
+        Add("NtTraceControl", 6);
         Add("NtCreateKey", 7, outputs: [0], attrs: [2]);
         Add("NtOpenKey", 3, outputs: [0], attrs: [2]);
         Add("NtOpenKeyEx", 4, outputs: [0], attrs: [2]);
@@ -159,6 +174,9 @@ public static class NativeApiSignatures
         Add("NtSetIoCompletion", 5, [0]);
         Add("NtRemoveIoCompletion", 5, [0]);
         Add("NtQueryIoCompletion", 5, [0]);
+        Add("NtCreateWaitCompletionPacket", 3, outputs: [0], attrs: [2]);
+        Add("NtAssociateWaitCompletionPacket", 8, [0, 1, 2]);
+        Add("NtCancelWaitCompletionPacket", 2, [0]);
         Add("NtCreateJobObject", 3, outputs: [0], attrs: [2]);
         Add("NtOpenJobObject", 3, outputs: [0], attrs: [2]);
         Add("NtAssignProcessToJobObject", 2, [0, 1]);
@@ -166,6 +184,17 @@ public static class NativeApiSignatures
         Add("NtCreatePort", 5, outputs: [0], attrs: [2]);
         Add("NtCreateWaitablePort", 5, outputs: [0], attrs: [2]);
         Add("NtAlpcCreatePort", 3, outputs: [0], attrs: [1]);
+        Add("NtAlpcCreateSecurityContext", 3, [0]);
+        Add("NtAlpcDeleteSecurityContext", 3, [0]);
+        Add("NtAlpcSetInformation", 4, [0]);
+        Add("NtAlpcDisconnectPort", 2, [0]);
+        Add("NtAlpcQueryInformation", 5, [0]);
+        Add("NtQueryWnfStateData", 6);
+        Add("NtUpdateWnfStateData", 7);
+        Add("NtSetWnfProcessNotificationEvent", 1, [0]);
+        Add("NtSubscribeWnfStateChange", 4);
+        Add("NtUnsubscribeWnfStateChange", 1);
+        Add("NtGetCompleteWnfStateSubscription", 6);
         Add("NtCreateKeyedEvent", 4, outputs: [0], attrs: [2]);
         Add("NtOpenKeyedEvent", 3, outputs: [0], attrs: [2]);
         Add("NtWaitForKeyedEvent", 4, [0]);

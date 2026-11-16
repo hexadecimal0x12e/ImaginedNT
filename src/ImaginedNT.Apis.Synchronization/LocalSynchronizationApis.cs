@@ -6,6 +6,45 @@ namespace ImaginedNT.Core.Runtime;
 
 public static class LocalSynchronizationApis
 {
+    [VirtualApi("ntdll.dll", "RtlInitializeCriticalSection", ApiCategory.Synchronization)]
+    [VirtualApi("ntdll.dll", "RtlInitializeCriticalSectionAndSpinCount", ApiCategory.Synchronization)]
+    [VirtualApi("ntdll.dll", "RtlInitializeCriticalSectionEx", ApiCategory.Synchronization)]
+    private static ulong RtlInitializeCriticalSection(ApiCallContext c) => c.Name switch
+    {
+        "RtlInitializeCriticalSection" => HostInitializeCriticalSection(c.HandleArg(0)),
+        "RtlInitializeCriticalSectionAndSpinCount" => HostInitializeCriticalSectionAndSpinCount(c.HandleArg(0), (nuint)c.Arg(1)),
+        _ => HostInitializeCriticalSectionEx(c.HandleArg(0), (nuint)c.Arg(1), c.Arg32(2))
+    };
+
+    [VirtualApi("ntdll.dll", "RtlEnterCriticalSection", ApiCategory.Synchronization)]
+    private static ulong RtlEnterCriticalSection(ApiCallContext c) => HostEnterCriticalSection(c.HandleArg(0));
+    [VirtualApi("ntdll.dll", "RtlLeaveCriticalSection", ApiCategory.Synchronization)]
+    private static ulong RtlLeaveCriticalSection(ApiCallContext c) => HostLeaveCriticalSection(c.HandleArg(0));
+    [VirtualApi("ntdll.dll", "RtlDeleteCriticalSection", ApiCategory.Synchronization)]
+    private static ulong RtlDeleteCriticalSection(ApiCallContext c) => HostDeleteCriticalSection(c.HandleArg(0));
+    [VirtualApi("ntdll.dll", "RtlTryEnterCriticalSection", ApiCategory.Synchronization)]
+    private static ulong RtlTryEnterCriticalSection(ApiCallContext c) => HostTryEnterCriticalSection(c.HandleArg(0)) ? 1UL : 0UL;
+    [VirtualApi("ntdll.dll", "RtlSetCriticalSectionSpinCount", ApiCategory.Synchronization)]
+    private static ulong RtlSetCriticalSectionSpinCount(ApiCallContext c) => HostSetCriticalSectionSpinCount(c.HandleArg(0), (nuint)c.Arg(1));
+
+    [DllImport("ntdll.dll", EntryPoint = "RtlInitializeCriticalSection", ExactSpelling = true)]
+    private static extern uint HostInitializeCriticalSection(nint section);
+    [DllImport("ntdll.dll", EntryPoint = "RtlInitializeCriticalSectionAndSpinCount", ExactSpelling = true)]
+    private static extern uint HostInitializeCriticalSectionAndSpinCount(nint section, nuint spinCount);
+    [DllImport("ntdll.dll", EntryPoint = "RtlInitializeCriticalSectionEx", ExactSpelling = true)]
+    private static extern uint HostInitializeCriticalSectionEx(nint section, nuint spinCount, uint flags);
+    [DllImport("ntdll.dll", EntryPoint = "RtlEnterCriticalSection", ExactSpelling = true)]
+    private static extern uint HostEnterCriticalSection(nint section);
+    [DllImport("ntdll.dll", EntryPoint = "RtlLeaveCriticalSection", ExactSpelling = true)]
+    private static extern uint HostLeaveCriticalSection(nint section);
+    [DllImport("ntdll.dll", EntryPoint = "RtlDeleteCriticalSection", ExactSpelling = true)]
+    private static extern uint HostDeleteCriticalSection(nint section);
+    [DllImport("ntdll.dll", EntryPoint = "RtlTryEnterCriticalSection", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool HostTryEnterCriticalSection(nint section);
+    [DllImport("ntdll.dll", EntryPoint = "RtlSetCriticalSectionSpinCount", ExactSpelling = true)]
+    private static extern nuint HostSetCriticalSectionSpinCount(nint section, nuint spinCount);
+
     [VirtualApi("kernel32.dll", "InitializeCriticalSectionEx", ApiCategory.Synchronization)]
     private static ulong InitializeCriticalSectionEx(ApiCallContext ctx) =>
         BoolResult(ctx, WindowsSynchronization.InitializeCriticalSectionEx(ctx.HandleArg(0), ctx.Arg32(1), ctx.Arg32(2)),
@@ -90,7 +129,7 @@ public static class LocalSynchronizationApis
     [VirtualApi("kernel32.dll", "FlsAlloc", ApiCategory.Thread)]
     private static ulong FlsAlloc(ApiCallContext ctx)
     {
-        var index = ctx.Process.Fls.Allocate(ctx.Arg(0));
+        var index = ctx.Process.Fls.Allocate(ctx.Arg(0), ctx.Process.FindModule(ctx.Arg(0)));
         if (index == uint.MaxValue)
         {
             ctx.Runtime.Trace.Warn("FlsAlloc: no free FLS indices", ctx.Process.Id, ctx.Thread.Id);

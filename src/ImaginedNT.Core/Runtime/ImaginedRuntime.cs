@@ -32,6 +32,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     private readonly ConcurrentDictionary<uint, ImaginedThread> _threadsByNativeId = new();
     private readonly AsyncLocal<ImaginedThread?> _imaginedThread = new();
     private int _nextVirtualThreadId = 3;
+    private long _nextLuid = 0x1_0000_0000;
+    internal ulong AllocateLuid() => unchecked((ulong)Interlocked.Increment(ref _nextLuid));
     private bool _disposed;
     private int _bugChecked;
     public bool IsBugChecked => Volatile.Read(ref _bugChecked) != 0;
@@ -45,10 +47,30 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     private readonly ConcurrentDictionary<(int Pid, string Api), byte> _nativeWarnings = new();
     private static ImaginedRuntime? _diagnosticRuntime;
     private IntPtr _diagnosticHandler;
+    internal WindowsInstallation? Installation { get; }
+    internal CsrServer Csr { get; } = new();
+    internal string AlpcNamespace { get; } = Guid.NewGuid().ToString("N");
+    internal HashSet<NativeAlpcPort> AlpcPorts { get; } = new();
 
     public ImaginedRuntime(RuntimeOptions? options = null, IEnumerable<Assembly>? apiAssemblies = null)
     {
         Options = options ?? new RuntimeOptions();
+        if (!string.IsNullOrWhiteSpace(Options.WindowsInstallationRoot))
+        {
+            Installation = new WindowsInstallation(Options.WindowsInstallationRoot);
+            Options.WindowsInstallationRoot = Installation.Root;
+            Options.SandboxRoot = Installation.Root;
+            Options.Drives['C'] = new Io.VirtualDriveOptions(Installation.Root);
+            Options.PreferHostSystemDlls = false;
+            Options.InterceptSyscalls = true;
+            Options.FailOnUnresolvedImport = true;
+            if (string.IsNullOrWhiteSpace(Options.RegistryOverlayRoot))
+                throw new ArgumentException("Windows installation mode requires RegistryOverlayRoot.");
+            Options.RegistryOverlayRoot = Path.GetFullPath(Options.RegistryOverlayRoot);
+            var relative = Path.GetRelativePath(Installation.Root, Options.RegistryOverlayRoot);
+            if (relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar) && !Path.IsPathRooted(relative))
+                throw new ArgumentException("RegistryOverlayRoot must be outside the Windows installation.");
+        }
         if (Options.DefaultSessionId == uint.MaxValue) throw new ArgumentOutOfRangeException(nameof(options), "invalid default session ID");
         foreach (var (source, target) in Options.DllRedirects)
         {
@@ -105,6 +127,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         NativeDeclarations = new NativeApiRegistry();
         NativeApis = Options.NativeForwarderFactory?.Invoke(Trace) ?? new NativeForwarder(Trace, 0);
         Thunks = new IatThunkAllocator(Trace);
+        Thunks.EnterHostContext = () => GetCurrentThread()?.SwitchRpcState(false) ?? false;
+        Thunks.LeaveHostContext = () => { GetCurrentThread()?.SwitchRpcState(true); };
         Objects = new ObjectManager(Trace);
         WindowStations = new WindowStationManager(this);
         CreateSession(0, "Services");
@@ -117,18 +141,16 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         {
             if (apiAssemblies is not null)
                 foreach (var assembly in apiAssemblies) RegisterApis(assembly);
+            if (Installation is not null) RegisterExceptionBridges();
         }
         catch
         {
             Dispose();
             throw;
         }
-        if (Options.TraceNativeCalls)
-        {
-            _diagnosticRuntime = this;
-            delegate* unmanaged<SyscallInterceptor.EXCEPTION_POINTERS*, int> handler = &TraceGuestFault;
-            _diagnosticHandler = NativeMethods.AddVectoredExceptionHandler(1, (nint)handler);
-        }
+        _diagnosticRuntime = this;
+        delegate* unmanaged<SyscallInterceptor.EXCEPTION_POINTERS*, int> handler = &TraceGuestFault;
+        _diagnosticHandler = NativeMethods.AddVectoredExceptionHandler(1, (nint)handler);
 
         Trace.Emit(TraceKind.Info,
             $"ImaginedNT runtime started: managed APIs={Apis.Count} native declarations={NativeDeclarations.Count} " +
@@ -149,6 +171,22 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         Trace.Emit(TraceKind.Info,
             $"registered {managedCount} managed API entry points, {nativeCount} native API declarations and " +
             $"{comCount} COM class(es) from {assembly.GetName().Name}");
+    }
+
+    private void RegisterExceptionBridges()
+    {
+        // SEH 必须直接在原生栈上执行；经过托管回调会破坏异常分派与展开。
+        var ntdll = NativeMethods.GetModuleHandleW("ntdll.dll");
+        foreach (var name in new[] { "RtlRaiseException", "RtlUnwindEx", "RtlUnwind", "__C_specific_handler" })
+        {
+            var address = NativeMethods.GetProcAddress(ntdll, name);
+            if (address == IntPtr.Zero) throw new EntryPointNotFoundException($"ntdll!{name}");
+            byte[] code = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0];
+            BitConverter.TryWriteBytes(code.AsSpan(2, 8), (ulong)address);
+            Apis.Register("ntdll", name, _ => Nt.NtStatus.NotSupported, ApiCategory.System, false,
+                name == "__C_specific_handler" ? ["ucrtbase!__C_specific_handler"] : [], code);
+            Trace.Info($"native SEH bridge: ntdll!{name} -> 0x{(ulong)address:X16}");
+        }
     }
 
     public void RegisterLibrary(string path)
@@ -180,19 +218,19 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     }
 
     /// <summary>解析 DLL 重定向链；模块名不区分大小写，可省略 .dll。</summary>
-    public string ResolveLibraryName(string name)
+    public string ResolveLibraryName(string name, string? importingPath = null)
     {
-        if (_dllRedirects.Count == 0) return name;
         HashSet<string>? visited = null;
-        while (_dllRedirects.TryGetValue(ApiRegistry.NormalizeModule(name), out var target))
+        while (true)
         {
             var key = ApiRegistry.NormalizeModule(name);
+            var target = _dllRedirects.GetValueOrDefault(key) ?? Installation?.Resolve(name, importingPath) ?? name;
+            if (string.Equals(target, name, StringComparison.OrdinalIgnoreCase)) return name;
             if (!(visited ??= new(StringComparer.OrdinalIgnoreCase)).Add(key))
                 throw new ArgumentException($"DLL redirect cycle at '{name}'");
             name = target;
-            if (ApiRegistry.NormalizeModule(target) == key) break;
+            if (ApiRegistry.NormalizeModule(target) == key) return name;
         }
-        return name;
     }
 
     internal bool IsDllRedirectPath(string name) => _dllRedirectPaths.Contains(name);
@@ -200,6 +238,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     public RuntimeOptions Options { get; }
     public Memory.RuntimeMemory Memory { get; }
     public TraceLog Trace { get; }
+    public EtwEventRecorder Etw { get; } = new();
     public SecurityAccounts Security { get; }
     public ApiRegistry Apis { get; }
     public NativeApiRegistry NativeDeclarations { get; }
@@ -284,6 +323,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 return false;
             if (_activeConsoleSessionId == id) SetActiveConsoleSession(null);
             WindowStations.DeleteSession(id);
+            Csr.RemoveSession(id);
             Objects.DeleteTree(session.ObjectDirectory);
             _sessions.Remove(id);
             Trace.Emit(TraceKind.Process, $"deleted session {id}");
@@ -439,6 +479,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             var session = _sessions.GetValueOrDefault(sessionId)
                 ?? throw new InvalidOperationException($"session {sessionId} does not exist in this runtime");
             var token = (options.Token ?? parent?.Token)?.Clone() ?? Security.SystemToken;
+            token.SessionId = sessionId;
             var desktop = WindowStations.ResolveStartupDesktop(sessionId, parent, options.Desktop);
             if ((desktop.Security is { } ds && !ds.Allows(token, 0x00020003)) ||
                 (desktop.WindowStation.Security is { } ws && !ws.Allows(token, 0x00020003)))
@@ -561,6 +602,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
     internal ImportResolution ResolveImport(PeImport import, ImaginedProcess? process, string? importingPath = null)
     {
+        if (_disposed || IsBugChecked || process?.DisposalRequested == true || process?.IsTerminating == true)
+            throw new OperationCanceledException("runtime or process is stopping during import resolution");
         if (TryResolveImport(import, process: process, importingPath: importingPath) is { } resolved) return resolved;
 
         var message = $"unresolved import {import.ModuleName}!{import.DisplayName} " +
@@ -654,6 +697,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         {
             foreach (var group in mapped.Image.Exports.GroupBy(e => e.Rva))
             {
+                if (_disposed || IsBugChecked) throw new OperationCanceledException("runtime is stopping during export redirection");
                 var export = group.First();
                 var registration = FindExportOverride(mapped, export);
                 if (registration is null || export.Forwarder is not null) continue;
@@ -726,7 +770,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
     // Keep the CRT mapped per guest for its startup, environment and stdio state.
     internal bool ShouldLoadLibraryNatively(string path) =>
-        Path.GetFullPath(path).StartsWith(Environment.SystemDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+        Installation is null && Path.GetFullPath(path).StartsWith(Environment.SystemDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
         ApiRegistry.NormalizeModule(path) is not ("msvcrt" or "ucrtbase") &&
         FindImportedLibrary(path) is null && !IsDllRedirectPath(path);
 
@@ -734,7 +778,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         string? importingPath = null, int depth = 0)
     {
         if (depth >= 64) throw new BadImageFormatException($"export forwarder cycle at {import.ModuleName}!{import.DisplayName}");
-        var redirected = ResolveLibraryName(import.ModuleName);
+        var redirected = ResolveLibraryName(import.ModuleName, importingPath);
         if (!string.Equals(redirected, import.ModuleName, StringComparison.OrdinalIgnoreCase))
         {
             import = new PeImport
@@ -791,7 +835,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         if (registration is not null) return ManagedImport(registration);
         if (partial && !NativeDeclarations.IsDeclared(import.ModuleName, import.DisplayName)) return null;
 
-        if (policy != ImportPolicy.ManagedOnly && Options.AllowNativeForwarding &&
+        if (Installation is null && policy != ImportPolicy.ManagedOnly && Options.AllowNativeForwarding &&
             IsNativeForwardingAllowed(import.ModuleName, import.Name, import.Ordinal))
         {
             var native = ResolveNativeImport(import, module, out var detail);
@@ -864,7 +908,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                     return ~thread.ExitTrampolineAddress;
                 }
                 if (_nativeWarnings.TryAdd((thread?.Process.Id ?? 0, api), 0))
-                    Trace.Warn($"API not redirected: {api}; forwarding to native @0x{target:X16}",
+                    Trace.Warn($"API not redirected: {api}; target={thread?.Process.DescribeAddress(target) ?? $"0x{target:X16}"}; " +
+                        $"caller={thread?.Process.DescribeAddress(frame->ReturnAddress)}, phase={thread?.InitializationPhase}",
                         thread?.Process.Id ?? 0, thread?.Id ?? 0);
                 if (Options.TraceNativeCalls)
                 {
@@ -902,13 +947,14 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         var copied = new ulong[16];
         for (var i = 0; i < copied.Length && i < args.Count; i++) copied[i] = args[i];
         var context = new ApiCallContext(process, thread!, module, name, 0, returnAddress, copied, returnAddressSlot);
+        var restoreGuest = thread!.SwitchRpcState(false);
         try
         {
             if (thread!.TerminationRequested && !thread.IsImaginedEntry)
                 throw new GuestThreadExitException(thread.TerminationExitCode);
             if (registration is null)
             {
-                if (!Options.AllowNativeForwarding || Options.ImportPolicy == ImportPolicy.ManagedOnly ||
+                if (Installation is not null || !Options.AllowNativeForwarding || Options.ImportPolicy == ImportPolicy.ManagedOnly ||
                     !IsNativeForwardingAllowed(module, name) ||
                     !(Options.WrapNativeHandles || Options.ExpandManagedHandles)) return Nt.NtStatus.NotImplemented;
                 var target = NativeApis.Resolve(module, name, null, out _);
@@ -952,6 +998,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 context.PendingThreadExitCode = thread.TerminationExitCode;
             if (process.FaultExitCode is int code) context.PendingThreadExitCode = code;
             if (context.PendingThreadExitCode is not null) context.TryRedirectThreadExit();
+            if (restoreGuest) thread.SwitchRpcState(true);
         }
     }
 
@@ -983,8 +1030,19 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         var returnAddressSlot = frame->StackArgs >= 0x28 ? frame->StackArgs - 0x28 : 0;
         var context = new ApiCallContext(process, thread, registration.Module, registration.Name, frame->ApiId,
             frame->ReturnAddress, args, returnAddressSlot);
+        var previousApi = thread.ActiveApi;
+        var previousCaller = thread.ActiveApiCaller;
+        thread.ActiveApi = registration;
+        thread.ActiveApiCaller = frame->ReturnAddress;
+        var incomingError = ImaginedNT.Core.Native.NativeMethods.GetLastError();
         try
         {
+            if (registration.Category is ApiCategory.Library or ApiCategory.Process)
+            {
+                Trace.Emit(TraceKind.Api, $"API enter: {registration.DisplayName}, caller={process.DescribeAddress(frame->ReturnAddress)}, phase={thread.InitializationPhase}",
+                    process.Id, thread.Id);
+                ImaginedNT.Core.Native.NativeMethods.SetLastError(incomingError);
+            }
             if (thread.TerminationRequested && !thread.IsImaginedEntry)
             {
                 // TerminateThread is not a supported way to stop a CLR thread.  Unwind the guest
@@ -1011,6 +1069,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             // Tracing writes files/console and would otherwise clobber the host thread's
             // last-error slot between the handler and the guest's next GetLastError.
             var lastError = ImaginedNT.Core.Native.NativeMethods.GetLastError();
+            if (registration.Category is ApiCategory.Library or ApiCategory.Process)
+                Trace.Emit(TraceKind.Api, $"API leave: {registration.DisplayName}, result=0x{result:X}, lastError={lastError}", process.Id, thread.Id);
             var completed = context.Complete(result);
             ImaginedNT.Core.Native.NativeMethods.SetLastError(lastError);
             if (context.PendingThreadExitCode is int exitCode)
@@ -1041,7 +1101,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }
         catch (Exception ex)
         {
-            Trace.Error($"{registration.DisplayName} threw {ex.GetType().Name}: {ex.Message}", process.Id, thread!.Id);
+            Trace.Error($"{registration.DisplayName} failed, caller={process.DescribeAddress(context.ReturnAddress)}, phase={thread.InitializationPhase}: {ex}", process.Id, thread.Id);
             return Nt.NtStatus.NotImplemented;
         }
         finally
@@ -1050,13 +1110,38 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 context.PendingThreadExitCode = thread.TerminationExitCode;
             if (process.FaultExitCode is int code) context.PendingThreadExitCode = code;
             if (context.PendingThreadExitCode is not null) context.TryRedirectThreadExit();
+            thread.ActiveApi = previousApi;
+            thread.ActiveApiCaller = previousCaller;
+        }
+    }
+
+    public void WriteDiagnostics(string reason)
+    {
+        try
+        {
+            Trace.Error($"diagnostic snapshot: reason={reason}, hostPid={Environment.ProcessId}, source={Options.WindowsInstallationRoot}, trace={Trace.FilePath}");
+            foreach (var p in Processes)
+            {
+                Trace.Error($"process: pid={p.Id}, parent={p.ParentId}, session={p.SessionId}, image={p.ImagePath}, exit={p.ExitCode}, terminating={p.IsTerminating}", p.Id);
+                foreach (var t in p.Threads)
+                    Trace.Error($"thread: tid={t.Id}, native={t.NativeId}, state={t.State}, phase={t.InitializationPhase}, depth={t.GuestCallDepth}, " +
+                        $"guest={p.DescribeAddress(t.GuestCallAddress)}, api={t.ActiveApi?.DisplayName}, caller={p.DescribeAddress(t.ActiveApiCaller)}, exit={t.ExitCode}", p.Id, t.Id);
+                foreach (var m in p.LoadedModules)
+                    Trace.Error($"module: name={m.Image.FileName}, base=0x{m.BaseAddress:X16}, size=0x{m.Image.SizeOfImage:X}, entry=0x{m.EntryPoint:X16}, path={m.Image.Path}", p.Id);
+            }
+            Trace.Flush();
+        }
+        catch (Exception ex)
+        {
+            try { Trace.Error($"diagnostic snapshot failed: {ex.Message}"); }
+            catch { }
         }
     }
 
     /// <summary>Patch direct syscalls in a newly loaded image; the process owns the interceptor.</summary>
     internal SyscallInterceptor? InstallSyscallInterceptor(ImaginedProcess process, PeMappedImage image)
     {
-        if (!Options.InterceptSyscalls) return null;
+        if (!Options.InterceptSyscalls && Installation is null) return null;
         try
         {
             var interceptor = new SyscallInterceptor(process, image, Trace);
@@ -1071,6 +1156,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         catch (Exception ex)
         {
             Trace.Warn($"syscall interception could not be installed for process {process.Id}: {ex.Message}", process.Id);
+            if (Installation is not null) throw;
             return null;
         }
     }
@@ -1138,11 +1224,16 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 $"virtualBytes={memory.VirtualBytes}, committed={memory.Process.PrivateUsage}");
             foreach (var p in processes)
             {
-                Trace.Error($"Process: id={p.Id}, parent={p.ParentId}, image={p.ImagePath}, exit={p.ExitCode}, terminating={p.IsTerminating}");
+                Trace.Error($"Process: id={p.Id}, parent={p.ParentId}, session={p.SessionId}, image={p.ImagePath}, exit={p.ExitCode}, terminating={p.IsTerminating}, disposing={p.DisposalRequested}");
                 foreach (var t in p.Threads)
-                    Trace.Error($"Thread: pid={p.Id}, tid={t.Id}, native={t.NativeId}, state={t.State}, start=0x{t.StartAddress:X}, exit={t.ExitCode}");
-                foreach (var m in p.LoadedModules) Trace.Error($"Module: pid={p.Id}, {m}");
-                foreach (var h in p.Handles.Snapshot()) Trace.Error($"Handle: pid={p.Id}, {h}");
+                    Trace.Error($"Thread: pid={p.Id}, tid={t.Id}, native={t.NativeId}, state={t.State}, start=0x{t.StartAddress:X}, exit={t.ExitCode}, " +
+                        $"phase={t.InitializationPhase}, depth={t.GuestCallDepth}, guest=0x{t.GuestCallAddress:X16}, api={t.ActiveApi?.DisplayName}, caller=0x{t.ActiveApiCaller:X16}");
+                if (p.Image is { } image)
+                    Trace.Error($"Image: pid={p.Id}, base=0x{image.BaseAddress:X16}, size=0x{image.Image.SizeOfImage:X}, entry=0x{image.EntryPoint:X16}");
+                foreach (var m in p.LoadedModules)
+                    Trace.Error($"Module: pid={p.Id}, name={m.Image.FileName}, base=0x{m.BaseAddress:X16}, size=0x{m.Image.SizeOfImage:X}, path={m.Image.Path}");
+                foreach (var h in p.Handles.Snapshot())
+                    Trace.Error($"Handle: pid={p.Id}, value=0x{h.Handle:X}, type={h.Object.TypeName}, access=0x{h.GrantedAccess:X}, name={h.Name ?? h.Object.FullPath ?? h.Object.Name}");
             }
             Trace.Flush();
         }
@@ -1207,6 +1298,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }
         if (ReferenceEquals(_diagnosticRuntime, this)) _diagnosticRuntime = null;
         try { Com.Dispose(); } catch { }
+        Csr.Dispose();
         try { Objects.Dispose(); } catch { }
         Thunks.Dispose();
         NativeApis.Dispose();

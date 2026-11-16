@@ -36,7 +36,7 @@
 | Object manager (Ob) | Small namespace with directories, symbolic links, Event/Mutant/Semaphore | Object-type registration, remaining object types, security descriptors, access checks, quotas, callbacks, private namespaces, kernel handles | P1 |
 | Process/thread manager (Ps) | Managed `CreateProcessW/A`, `CreateThread`, waits, exit, TLS/FLS | `NtCreateUserProcess`, `NtCreateProcess/Thread`, most query/set information classes, tokens, jobs, APC, fibers, priorities/affinity, PEB/TEB, Wow64, mitigation | P0/P1 |
 | Synchronization (Ke) | Event/Mutant/Semaphore, basic waits, critical sections | Waitable timers, keyed events, IO completion, APC/alertable waits, wait abandonment, SRW/condition variables, wait chains | P1 |
-| Registry (Cm) | Win32 `Reg*` over a JSON-backed virtual store | Native `Nt*` registry APIs, key objects, ACLs, transactions, notifications, volatile keys, 32-bit views, hive load/unload, remote registry | P1 |
+| Registry (Cm) | Win32 `Reg*` over separate REGF hive files, hive load/unload and application hives | Native `Nt*` registry APIs, key objects, ACLs, transactions, notifications, volatile keys, 32-bit views, remote registry | P1 |
 | Security (Se) | Runtime-local users/groups, SID identities, process/thread tokens, Win32 privilege adjustment, impersonation, object ACLs, principal-aware VirtFS rules and handle access checks | Full Windows security descriptors and access-check APIs, NT token privilege adjustment, integrity, AppContainer, audit, persistent account database | P1 |
 | IPC | Named synchronization objects shared per runtime | ALPC/LPC, named pipes, mailslots, RPC, shared-memory sections | P1/P2 |
 | Loader / exceptions | PE mapping, imports, exports, relocations, process-attach TLS callbacks, partial loader | PEB/TEB, `LdrInitializeThunk`, `RtlUserThreadStart`, activation contexts/SxS, loader notifications, thread-attach/detach TLS, SEH/unwind, 64-bit CONTEXT | P0/P1 |
@@ -213,8 +213,9 @@ Not implemented:
 Implemented:
 
 - Win32 `RegOpenKey*`, `RegCreateKey*`, `RegSetValue*`, `RegQueryValue*`,
-  `RegDelete*`, `RegEnum*`, `RegQueryInfoKey*`, backed by a JSON document in
+  `RegDelete*`, `RegEnum*`, `RegQueryInfoKey*`, backed by separate REGF hive files in
   the sandbox (`src/ImaginedNT.Apis.Registry/ImaginedRegistry.cs`).
+- `RegLoadKey*`/`RegUnLoadKey*` mounts and `RegLoadAppKey*` application hives.
 
 Not implemented:
 
@@ -222,7 +223,7 @@ Not implemented:
   `NtQueryValueKey`, `NtSetValueKey`, `NtEnumerateKey`, `NtEnumerateValueKey`,
   `NtDeleteKey`, `NtDeleteValueKey`, `NtNotifyChangeKey`, key transactions.
 - ACLs and security descriptors, volatile keys, 32-bit views, merged/aliased
-  hive views, hive import/export, remote registry.
+  hive views, hive save/restore APIs, remote registry.
 - Registry filtering and callbacks.
 
 ### 3.7 Security (Se)
@@ -309,7 +310,7 @@ require a real kernel or hypervisor:
 | `src/ImaginedNT.Apis.System/SystemApis.cs:491-495` | `IsDebuggerPresent` returns 0; `SetUnhandledExceptionFilter` returns 0 |
 | `src/ImaginedNT.Apis.Synchronization/SynchronizationApis.cs:598` | `SuspendThread` returns 1 without suspending |
 | `src/ImaginedNT.AppShared/Gui/WindowApis.cs:1013` | Callback-based `SetTimer` is intentionally unsupported |
-| `src/ImaginedNT.Apis.System/NtdllInitializationApis.cs:115` | `CsrClientConnectToServer` reports a virtual success but does not populate CSR/BASESRV data |
+| `src/ImaginedNT.Apis.System/NtdllInitializationApis.cs` | Windows installation mode returns `STATUS_NOT_SUPPORTED` for `CsrClientConnectToServer`; CSR/BASESRV/USERSRV connection data and shared sections are missing |
 | `src/ImaginedNT.Apis.System/NtdllInitializationApis.cs:98` | `LdrSetDllManifestProber` only stores callbacks, no prober |
 | `src/ImaginedNT.Apis.System/NtdllInitializationApis.cs:106` | `LdrDisableThreadCalloutsForDll` returns `STATUS_NOT_SUPPORTED` for images with TLS |
 

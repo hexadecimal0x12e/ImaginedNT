@@ -26,6 +26,15 @@ public static class ProcessApis
     [VirtualApi("kernel32.dll", "CreateProcessA", ApiCategory.Process)]
     private static ulong CreateProcessA(ApiCallContext ctx) => CreateProcessCore(ctx, unicode: false);
 
+    [VirtualApi("kernelbase.dll", "CreateProcessInternalW", ApiCategory.Process, "kernel32!CreateProcessInternalW")]
+    private static ulong CreateProcessInternal(ApiCallContext ctx)
+    {
+        if (ctx.Arg(11) != 0) ctx.Write(ctx.Arg(11), 0UL);
+        if (ctx.Arg(0) != 0) return CreateProcessAsUser(ctx);
+        return CreateProcessCore(new ApiCallContext(ctx.Process, ctx.Thread, ctx.Module, ctx.Name, ctx.ApiId,
+            ctx.ReturnAddress, Enumerable.Range(1, 10).Select(ctx.Arg).ToArray(), ctx.ReturnAddressSlot), true);
+    }
+
     [VirtualApi("advapi32.dll", "CreateProcessAsUserW", ApiCategory.Security)]
     [VirtualApi("advapi32.dll", "CreateProcessAsUserA", ApiCategory.Security)]
     private static ulong CreateProcessAsUser(ApiCallContext ctx)
@@ -69,6 +78,8 @@ public static class ProcessApis
                 ctx.SetLastError(Win32Error.FileNotFound);
                 return 0;
             }
+            if (Path.GetFileName(imagePath).Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
+                ctx.Runtime.Trace.Info($"svchost launch: parent={ctx.Process.Id}, commandLine={commandLine}", ctx.Process.Id, ctx.Thread.Id);
 
             child = ctx.Runtime.CreateProcess(new ProcessCreateOptions
             {
@@ -165,6 +176,7 @@ public static class ProcessApis
                 CurrentDirectory = string.IsNullOrWhiteSpace(currentDirectory) ? null : currentDirectory,
                 SandboxRoot = ctx.Process.FileSystem.Root,
                 ParentId = ctx.Process.Id,
+                SessionId = token?.SessionId,
                 IsRoot = false,
                 Token = token,
                 Desktop = ReadStartupDesktop(ctx, ctx.Arg(8), unicode),

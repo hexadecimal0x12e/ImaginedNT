@@ -17,7 +17,7 @@ public sealed unsafe class ApiCallContext
         Thread = thread;
         Runtime = process.Runtime;
         Module = module;
-        Name = name;
+        Name = name.StartsWith("Zw", StringComparison.Ordinal) ? "Nt" + name[2..] : name;
         ApiId = apiId;
         ReturnAddress = returnAddress;
         ReturnAddressSlot = returnAddressSlot;

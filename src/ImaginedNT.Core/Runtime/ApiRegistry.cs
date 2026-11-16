@@ -46,6 +46,9 @@ public sealed class ApiRegistry
         var normalized = NormalizeModule(module);
         yield return normalized;
 
+        if (normalized.StartsWith("ext-ms-win-ntuser-", StringComparison.Ordinal)) yield return "user32";
+        if (normalized.StartsWith("ext-ms-win-ntgdi-", StringComparison.Ordinal)) yield return "gdi32";
+
         if (normalized.StartsWith("api-ms-win-core-registry-", StringComparison.Ordinal) ||
             normalized.StartsWith("ext-ms-win-advapi32-registry-", StringComparison.Ordinal) ||
             normalized.StartsWith("ext-ms-win-kernelbase-registry-", StringComparison.Ordinal))
@@ -67,6 +70,7 @@ public sealed class ApiRegistry
         {
             yield return "kernel32";
             yield return "ntdll";
+            yield return "advapi32";
         }
         else if (normalized.StartsWith("api-ms-win-", StringComparison.Ordinal))
         {

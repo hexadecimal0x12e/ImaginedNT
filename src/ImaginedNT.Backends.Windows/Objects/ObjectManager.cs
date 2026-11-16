@@ -38,10 +38,17 @@ public sealed class ObjectManager : IDisposable
 
     private void InitializeNamespace()
     {
-        var root = new DirectoryObject { Name = "\\", FullPath = "\\" };
+        var root = new DirectoryObject { Name = "\\", FullPath = "\\", OwnerSid = "S-1-5-18", GroupSid = "S-1-5-18", IntegrityLevel = 0x4000 };
         _objects["\\"] = root;
         EnsureDirectory("\\BaseNamedObjects");
         EnsureDirectory("\\KnownDlls");
+        EnsureDirectory("\\DriverStores").Security = new Security.ResourceSecurity([
+            new("S-1-5-18", 0xF000F), new("S-1-5-32-544", 0x20003)]);
+        EnsureDirectory("\\SECURITY").Security = new Security.ResourceSecurity([new("S-1-5-18", 0xF000F)]);
+        using (var ready = new EventObject(true, false) { Security = new Security.ResourceSecurity([new("S-1-5-18", 0x1F0003)]) })
+            CreateObject(@"\SECURITY\LSA_AUTHENTICATION_INITIALIZED", ready);
+        EnsureDirectory("\\RPC Control").Security = new Security.ResourceSecurity([
+            new("S-1-5-18", 0xF000F, Flags: 3), new("S-1-5-32-544", 0xF000F, Flags: 3), new("S-1-1-0", 0x20003, Flags: 3)]);
         EnsureDirectory("\\Sessions");
         EnsureDirectory("\\Sessions\\0");
         EnsureDirectory("\\Device");
@@ -62,11 +69,11 @@ public sealed class ObjectManager : IDisposable
             {
                 var parent = EnsureDirectory(parentPath);
                 var name = GetName(path);
-                var created = new DirectoryObject { Name = name, FullPath = path };
+                var created = new DirectoryObject { Name = name, FullPath = path, OwnerSid = "S-1-5-18", GroupSid = "S-1-5-18", IntegrityLevel = 0x4000 };
                 _objects[path] = created;
                 return created;
             }
-            var root = new DirectoryObject { Name = "\\", FullPath = "\\" };
+            var root = new DirectoryObject { Name = "\\", FullPath = "\\", OwnerSid = "S-1-5-18", GroupSid = "S-1-5-18", IntegrityLevel = 0x4000 };
             _objects["\\"] = root;
             return root;
         }

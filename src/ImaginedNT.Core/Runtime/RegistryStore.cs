@@ -2,8 +2,6 @@ using ImaginedNT.Core.Io;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace ImaginedNT.Core.Runtime;
 
@@ -13,7 +11,7 @@ internal sealed class RegistryStore
     internal static RegistryStore Get(ImaginedRuntime runtime, string root) =>
         Stores.GetValue(runtime, _ => new(StringComparer.OrdinalIgnoreCase))
             .GetOrAdd(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)),
-                path => new Lazy<RegistryStore>(() => new(path))).Value;
+                path => new Lazy<RegistryStore>(() => new(path, runtime.Options))).Value;
 
     private RegistryKeyData? EnvironmentKey(EnvironmentVariableTarget target, string? userSid) => target switch
     {
@@ -52,32 +50,54 @@ internal sealed class RegistryStore
         }
     }
 
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, MaxDepth = 2048 };
-    private readonly RegistryDocument _document;
+    private readonly string _directory;
+    private readonly string? _installation;
+    private readonly Dictionary<uint, RegistryKeyData> _roots = new();
+    private readonly Dictionary<string, RegistryHiveFile> _hives = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<RegistryKeyData, (RegistryKeyData Parent, string Name)> _mounts = new();
 
-    internal RegistryStore(string root)
+    internal RegistryStore(string root, RuntimeOptions? options = null)
     {
-        FilePath = Path.Combine(root, "registry.json");
-        try
+        _installation = options?.WindowsInstallationRoot;
+        _directory = _installation is null ? Path.Combine(root, "registry") :
+            options?.RegistryOverlayRoot ?? throw new ArgumentException("Registry overlay directory is required.");
+        _roots.Add(0x80000000, OpenHive("USRCLASS.DAT"));
+        _roots.Add(0x80000001, OpenHive("NTUSER.DAT"));
+        _roots.Add(0x80000002, OpenHive("HKLM.hive"));
+        _roots.Add(0x80000003, OpenHive("HKU.hive"));
+        _roots.Add(0x80000005, OpenHive("CURRENT_CONFIG.hive"));
+        foreach (var name in new[] { "SYSTEM", "SOFTWARE", "SAM", "SECURITY" })
+            Root(0x80000002).SubKeys[name] = OpenHive(name, _installation is null ? null :
+                Path.Combine(_installation, "Windows", "System32", "config", name));
+        Root(0x80000003).SubKeys[".DEFAULT"] = OpenHive("DEFAULT", _installation is null ? null :
+            Path.Combine(_installation, "Windows", "System32", "config", "DEFAULT"));
+        if (_installation is not null)
         {
-            using var stream = HostFileSystem.OpenRead(FilePath);
-            _document = JsonSerializer.Deserialize<RegistryDocument>(stream, JsonOptions)
-                ?? throw new InvalidDataException("Empty registry document");
-            if (_document.Version != 1 || _document.Roots is null)
-                throw new InvalidDataException("Invalid registry document version or roots");
-            _document.Roots = new(_document.Roots, StringComparer.OrdinalIgnoreCase);
-            foreach (var key in _document.Roots.Values) Restore(key);
+            if (Find(Root(0x80000002), @"SOFTWARE\Classes") is { } classes) _roots[0x80000000] = classes;
+            _roots[0x80000001] = Root(0x80000003).SubKeys[".DEFAULT"];
+            var config = Find(Root(0x80000002), @"SYSTEM\CurrentControlSet\Control\IDConfigDB");
+            if (config is not null && config.Values.TryGetValue("CurrentConfig", out var current) &&
+                current.Type == 4 && current.Data.Length == 4 && Find(Root(0x80000002),
+                    $@"SYSTEM\CurrentControlSet\Hardware Profiles\{BitConverter.ToUInt32(current.Data):D4}") is { } hardware)
+                _roots[0x80000005] = hardware;
         }
-        catch (FileNotFoundException)
-        {
-            _document = new();
-        }
-        catch (ArgumentException ex)
-        {
-            throw new InvalidDataException("Duplicate registry names", ex);
-        }
-        foreach (var name in RootNames.Values)
-            _document.Roots.TryAdd(name, new());
+        var users = Path.Combine(_directory, "Users");
+        if (HostFileSystem.DirectoryExists(users))
+            foreach (var item in HostFileSystem.EnumerateInfos(users))
+                if (item.IsDirectory && HostFileSystem.FileExists(Path.Combine(item.FullName, "NTUSER.DAT")))
+                    Root(0x80000003).SubKeys[item.Name] = OpenHive(Path.Combine("Users", item.Name, "NTUSER.DAT"));
+    }
+
+    private RegistryKeyData OpenHive(string name, string? source = null)
+    {
+        var path = Path.Combine(_directory, name);
+        RegistryHiveFile hive;
+        try { hive = RegistryHiveFile.Open(path); }
+        catch (FileNotFoundException) { hive = source is null ? new(path, Path.GetFileName(name)) : RegistryHiveFile.Open(source, path); }
+        catch (DirectoryNotFoundException) { hive = source is null ? new(path, Path.GetFileName(name)) : RegistryHiveFile.Open(source, path); }
+        hive.IsSystemHive = name.Equals("SYSTEM", StringComparison.OrdinalIgnoreCase);
+        _hives.Add(path, hive);
+        return hive.Root;
     }
 
     internal static IReadOnlyDictionary<uint, string> RootNames { get; } = new Dictionary<uint, string>
@@ -90,8 +110,18 @@ internal sealed class RegistryStore
     };
 
     internal object Gate { get; } = new();
-    internal string FilePath { get; }
-    internal RegistryKeyData Root(uint handle) => _document.Roots[RootNames[handle]];
+    internal event Action<RegistryKeyData, uint>? Changed;
+    internal RegistryKeyData Root(uint handle) => _roots[handle];
+
+    internal string? ReadProfilePath(string userSid)
+    {
+        lock (Gate)
+        {
+            var profile = Find(Root(0x80000002), @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + userSid);
+            return profile is not null && profile.Values.TryGetValue("ProfileImagePath", out var value) && value.Type is 1 or 2
+                ? Encoding.Unicode.GetString(value.Data).TrimEnd('\0') : null;
+        }
+    }
 
     internal RegistryKeyData Root(uint handle, string? userSid)
     {
@@ -99,32 +129,112 @@ internal sealed class RegistryStore
         lock (Gate)
         {
             var users = Root(0x80000003);
-            if (!users.SubKeys.TryGetValue(userSid, out var key)) users.SubKeys.Add(userSid, key = new());
+            if (_installation is not null && userSid == "S-1-5-18")
+                return users.SubKeys[".DEFAULT"];
+            if (!users.SubKeys.TryGetValue(userSid, out var key))
+            {
+                if (userSid is "." or ".." || userSid.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                    throw new InvalidDataException("Invalid user SID");
+                string? source = null;
+                if (_installation is not null && ReadProfilePath(userSid) is { } profilePath)
+                {
+                    var path = profilePath
+                        .Replace("%SystemDrive%", "C:", StringComparison.OrdinalIgnoreCase)
+                        .Replace("%SystemRoot%", @"C:\Windows", StringComparison.OrdinalIgnoreCase);
+                    if (!path.StartsWith(@"C:\", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Unsupported user profile path: " + path);
+                    source = Path.GetFullPath(Path.Combine(_installation, path[3..], "NTUSER.DAT"));
+                    var relative = Path.GetRelativePath(_installation, source);
+                    if (relative == ".." || relative.StartsWith("..\\") || Path.IsPathRooted(relative))
+                        throw new InvalidDataException("User profile is outside the Windows installation.");
+                }
+                users.SubKeys.Add(userSid, key = OpenHive(Path.Combine("Users", userSid, "NTUSER.DAT"), source));
+            }
             return key;
         }
     }
 
-    private static void Restore(RegistryKeyData key)
+    internal uint LoadHive(RegistryKeyData parent, string name, string filePath)
     {
-        if (key is null || key.SubKeys is null || key.Values is null || key.ClassName is null || key.LastWriteTime < 0)
-            throw new InvalidDataException("Invalid registry key");
-        key.SubKeys = new(key.SubKeys, StringComparer.OrdinalIgnoreCase);
-        key.Values = new(key.Values, StringComparer.OrdinalIgnoreCase);
-        foreach (var (name, child) in key.SubKeys)
+        if (parent.SubKeys.ContainsKey(name)) return 183;
+        if (_hives.ContainsKey(filePath)) return 32;
+        RegistryHiveFile hive;
+        try { hive = RegistryHiveFile.Open(filePath); }
+        catch (FileNotFoundException)
         {
-            if (name.Length is 0 or > 255 || name.Contains('\\') || name.Contains('\0'))
-                throw new InvalidDataException("Invalid registry subkey name");
-            Restore(child);
+            hive = new(filePath, name);
+            hive.Save(overwrite: false);
         }
-        foreach (var (name, value) in key.Values)
-            if (name.Contains('\0') || value is null || value.Data is null)
-                throw new InvalidDataException("Invalid registry value");
+        parent.SubKeys.Add(name, hive.Root);
+        _mounts.Add(hive.Root, (parent, name));
+        _hives.Add(filePath, hive);
+        return 0;
+    }
+
+    internal uint UnloadHive(RegistryKeyData key)
+    {
+        if (!_mounts.TryGetValue(key, out var mount)) return 87;
+        if (key.Hive.OpenKeys != 0) return 170; // ERROR_BUSY
+        if (key.SubKeys.Values.Any(c => ContainsMount(c, key.Hive))) return 170;
+        mount.Parent.SubKeys.Remove(mount.Name);
+        _mounts.Remove(key);
+        _hives.Remove(key.Hive.FilePath);
+        MarkDeleted(key);
+        return 0;
+    }
+
+    internal uint LoadAppHive(string filePath, bool writable, bool processPrivate, out RegistryKeyData? key)
+    {
+        key = null;
+        if (_hives.TryGetValue(filePath, out var hive))
+        {
+            if (!hive.Application || hive.ProcessPrivate || processPrivate) return 32;
+            if (writable) hive.ReadOnly = false;
+        }
+        else
+        {
+            try { hive = RegistryHiveFile.Open(filePath); }
+            catch (FileNotFoundException)
+            {
+                hive = new(filePath, "ROOT");
+                hive.Save(overwrite: false);
+            }
+            hive.Application = true;
+            hive.ProcessPrivate = processPrivate;
+            hive.ReadOnly = !writable;
+            _hives.Add(filePath, hive);
+        }
+        key = hive.Root;
+        return 0;
+    }
+
+    internal void AcquireKey(RegistryKeyData key)
+    {
+        lock (Gate) key.Hive.OpenKeys++;
+    }
+
+    internal void ReleaseKey(RegistryKeyData key)
+    {
+        lock (Gate)
+        {
+            if (--key.Hive.OpenKeys == 0 && key.Hive.Application)
+                _hives.Remove(key.Hive.FilePath);
+        }
     }
 
     internal static RegistryKeyData? Find(RegistryKeyData key, string path)
     {
         foreach (var name in path.Split('\\', StringSplitOptions.RemoveEmptyEntries))
         {
+            if (name.Equals("CurrentControlSet", StringComparison.OrdinalIgnoreCase) &&
+                key == key.Hive.Root && key.Hive.IsSystemHive &&
+                key.SubKeys.TryGetValue("Select", out var select) && select.Values.TryGetValue("Current", out var current) &&
+                current.Type == 4 && current.Data.Length == 4)
+            {
+                if (!key.SubKeys.TryGetValue($"ControlSet{BitConverter.ToUInt32(current.Data):D3}", out var controlSet)) return null;
+                key = controlSet;
+                continue;
+            }
             if (!key.SubKeys.TryGetValue(name, out var child)) return null;
             key = child;
         }
@@ -136,23 +246,23 @@ internal sealed class RegistryStore
         var parts = path.Split('\\', StringSplitOptions.RemoveEmptyEntries);
         for (var i = 0; i < parts.Length; i++)
         {
-            if (key.SubKeys.TryGetValue(parts[i], out var child))
+            if (Find(key, parts[i]) is { } child)
             {
                 key = child;
                 continue;
             }
 
-            var first = new RegistryKeyData();
+            var first = new RegistryKeyData(key.Hive) { SecurityDescriptor = key.SecurityDescriptor };
             var last = first;
             for (var j = i + 1; j < parts.Length; j++)
             {
-                child = new();
+                child = new(key.Hive) { SecurityDescriptor = key.SecurityDescriptor };
                 last.SubKeys.Add(parts[j], child);
                 last = child;
             }
             last.ClassName = className;
             var name = parts[i];
-            Change(key, () => key.SubKeys.Add(name, first), () => key.SubKeys.Remove(name));
+            Change(key, () => key.SubKeys.Add(name, first), () => key.SubKeys.Remove(name), 1);
             created = true;
             return last;
         }
@@ -179,13 +289,16 @@ internal sealed class RegistryStore
     internal void DeleteKey(RegistryKeyData parent, string name)
     {
         var old = parent.SubKeys[name];
-        Change(parent, () => parent.SubKeys.Remove(name), () => parent.SubKeys[name] = old);
+        if (ContainsMount(old, parent.Hive)) throw new UnauthorizedAccessException("Unload the mounted hive before deleting its key");
+        Change(parent, () => parent.SubKeys.Remove(name), () => parent.SubKeys[name] = old, 1);
         MarkDeleted(old);
     }
 
     internal void Clear(RegistryKeyData key)
     {
         var children = key.SubKeys;
+        if (children.Values.Any(c => ContainsMount(c, key.Hive)))
+            throw new UnauthorizedAccessException("Unload mounted hives before clearing their parent");
         var values = key.Values;
         Change(key, () =>
         {
@@ -205,54 +318,40 @@ internal sealed class RegistryStore
         foreach (var child in key.SubKeys.Values) MarkDeleted(child);
     }
 
-    private void Change(RegistryKeyData key, Action apply, Action undo)
+    private static bool ContainsMount(RegistryKeyData key, RegistryHiveFile hive) =>
+        key.Hive != hive || key.SubKeys.Values.Any(c => ContainsMount(c, hive));
+
+    private void Change(RegistryKeyData key, Action apply, Action undo, uint filter = 4)
     {
+        if (key.Hive.ReadOnly) throw new UnauthorizedAccessException("The hive was loaded read-only");
         var time = key.LastWriteTime;
         apply();
         key.LastWriteTime = DateTime.UtcNow.ToFileTimeUtc();
-        try { Flush(); }
+        try { key.Hive.Save(); }
         catch
         {
             undo();
             key.LastWriteTime = time;
             throw;
         }
+        Changed?.Invoke(key, filter);
     }
 
-    internal void Flush()
+    internal void Flush(RegistryKeyData key)
     {
-        var temp = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            using (var stream = HostFileSystem.Open(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                JsonSerializer.Serialize(stream, _document, JsonOptions);
-                stream.Flush(flushToDisk: true);
-            }
-            HostFileSystem.Move(temp, FilePath, overwrite: true);
-        }
-        finally
-        {
-            if (HostFileSystem.FileExists(temp)) HostFileSystem.DeleteFile(temp);
-        }
+        if (!key.Hive.ReadOnly) key.Hive.Save();
     }
 }
 
-internal sealed class RegistryDocument
+internal sealed class RegistryKeyData(RegistryHiveFile hive)
 {
-    public RegistryDocument() { }
-    public int Version { get; set; } = 1;
-    public Dictionary<string, RegistryKeyData> Roots { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-}
-
-internal sealed class RegistryKeyData
-{
-    public RegistryKeyData() { }
+    internal RegistryHiveFile Hive { get; } = hive;
+    internal byte[]? SecurityDescriptor { get; set; }
+    internal ushort Flags { get; set; }
     public string ClassName { get; set; } = "";
     public long LastWriteTime { get; set; } = DateTime.UtcNow.ToFileTimeUtc();
     public Dictionary<string, RegistryKeyData> SubKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, RegistryValueData> Values { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    [JsonIgnore]
     public bool Deleted { get; set; }
 }
 

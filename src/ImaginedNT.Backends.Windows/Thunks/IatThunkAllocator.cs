@@ -30,6 +30,8 @@ public sealed unsafe class IatThunkAllocator : IDisposable
     private const int ApiStubsPerPage = (PageSize - ApiStubsOffset) / StubSize;
 
     public delegate ulong ThunkHandler(NativeCallFrame* frame);
+    public Func<bool>? EnterHostContext { get; set; }
+    public Action? LeaveHostContext { get; set; }
 
     private sealed class Entry
     {
@@ -50,6 +52,10 @@ public sealed unsafe class IatThunkAllocator : IDisposable
     private ulong _apiPageAddress;
     private readonly ulong _launcherAddress;
     private readonly ulong _restoreStubAddress;
+    private const int MaxGuestImages = 65536;
+    private readonly nint _guestImageRanges;
+    private readonly Dictionary<ulong, int> _guestImages = new();
+    private int _guestImageCount;
     private int _nextStub;
     private int _nextThreadTrampoline;
     private readonly List<ulong> _nativePages = new();
@@ -66,6 +72,7 @@ public sealed unsafe class IatThunkAllocator : IDisposable
             throw new OutOfMemoryException($"IAT thunk page allocation failed (err={Marshal.GetLastWin32Error()})");
 
         _pageAddress = (ulong)(long)page;
+        _guestImageRanges = (nint)NativeMemory.AllocZeroed(8 + 16 * MaxGuestImages);
         _apiPageAddress = _pageAddress;
 
         delegate* unmanaged<ulong, NativeCallFrame*, ulong> dispatcher = &Dispatch;
@@ -101,7 +108,7 @@ public sealed unsafe class IatThunkAllocator : IDisposable
 
         var unwindAddress = NativeMethods.GetProcAddress(NativeMethods.GetModuleHandleW("ntdll.dll"), "RtlUnwindEx");
         if (unwindAddress == IntPtr.Zero) throw new EntryPointNotFoundException("ntdll!RtlUnwindEx");
-        var handler = X64StubEmitter.EmitGuestExceptionHandler(_launcherAddress + (ulong)landingOffset, (ulong)unwindAddress);
+        var handler = X64StubEmitter.EmitGuestExceptionHandler(_launcherAddress + (ulong)landingOffset, (ulong)unwindAddress, (ulong)_guestImageRanges);
         if (unwindInfo.Length > ExceptionHandlerUnwindOffset - LauncherUnwindOffset || handler.Length > ApiStubsOffset - ExceptionHandlerOffset)
             throw new InvalidOperationException("guest exception handler overlaps the thunk arena");
         Marshal.Copy(unwindInfo, 0, (nint)(_pageAddress + LauncherUnwindOffset), unwindInfo.Length);
@@ -126,6 +133,29 @@ public sealed unsafe class IatThunkAllocator : IDisposable
     public ulong BaseAddress => _pageAddress;
     public ulong LauncherAddress => _launcherAddress;
     public int RegisteredCount => _ownedApiIds.Count;
+
+    public void RegisterGuestImage(ulong address, ulong size)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_guestImages.ContainsKey(address)) return;
+            if (_guestImageCount == MaxGuestImages) throw new InvalidOperationException("guest image range table exhausted");
+            var slot = _guestImageCount++;
+            var ranges = (ulong*)_guestImageRanges;
+            ranges[1 + slot * 2] = address;
+            ranges[2 + slot * 2] = checked(address + size);
+            _guestImages.Add(address, slot);
+            Volatile.Write(ref ((long*)_guestImageRanges)[0], _guestImageCount);
+        }
+    }
+
+    public void UnregisterGuestImage(ulong address)
+    {
+        lock (_gate)
+            if (_guestImages.Remove(address, out var slot))
+                Volatile.Write(ref ((long*)_guestImageRanges)[2 + slot * 2], 0);
+    }
 
     /// <summary>Allocate a per-thread trampoline that restores the launcher's stack frame.</summary>
     public ulong AllocateThreadExitTrampoline(ulong contextAddress)
@@ -274,14 +304,20 @@ public sealed unsafe class IatThunkAllocator : IDisposable
             return Nt.NtStatus.NotImplemented;
         }
 
+        var restoreGuest = false;
         try
         {
+            restoreGuest = entry.Owner.EnterHostContext?.Invoke() ?? false;
             return entry.Handler(frame);
         }
         catch (Exception ex)
         {
             entry.Trace?.Error($"managed API {entry.Name} threw {ex.GetType().Name}: {ex.Message}");
             return Nt.NtStatus.NotImplemented;
+        }
+        finally
+        {
+            if (restoreGuest) entry.Owner.LeaveHostContext?.Invoke();
         }
     }
 
@@ -304,6 +340,8 @@ public sealed unsafe class IatThunkAllocator : IDisposable
                 NativeMethods.RtlDeleteFunctionTable((nint)(_pageAddress + LauncherFunctionTableOffset));
                 NativeMethods.VirtualFree((IntPtr)(long)_pageAddress, UIntPtr.Zero, NativeMethods.MEM_RELEASE);
             }
+            NativeMemory.Free((void*)_guestImageRanges);
+            _guestImages.Clear();
         }
     }
 }

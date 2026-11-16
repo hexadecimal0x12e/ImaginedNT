@@ -37,6 +37,25 @@ public static class ApiHelpers
 
     public static ulong NtStatusOr(ApiCallContext ctx, uint status) => status;
 
+    public static void RaiseStatusAfterReturn(ApiCallContext c, uint status)
+    {
+        var raise = c.Runtime.NativeApis.Resolve("ntdll.dll", "RtlRaiseStatus", null, out _);
+        if (raise == 0 || c.ReturnAddressSlot == 0)
+        {
+            c.PendingThreadExitCode = unchecked((int)status);
+            c.Process.Terminate(unchecked((int)status));
+            return;
+        }
+        // Enter native exception dispatch after leaving the CLR callback.
+        c.Write(c.ReturnAddressSlot, c.Runtime.Thunks.RegisterEntryStub([
+            0x48, 0xB8, .. BitConverter.GetBytes(c.ReturnAddress),
+            0x50,
+            0xB9, .. BitConverter.GetBytes(status),
+            0x48, 0xB8, .. BitConverter.GetBytes(raise),
+            0xFF, 0xE0
+        ]));
+    }
+
     public static void WriteNtStatus(ApiCallContext ctx, ulong ioStatus, uint status, ulong information = 0)
     {
         if (ioStatus != 0)
@@ -66,9 +85,13 @@ public static class ApiHelpers
         NtStatus.DirectoryNotEmpty => 145,
         NtStatus.ObjectNameInvalid => 123,
         NtStatus.ObjectNameTooLong => Win32Error.FilenameExcedRange,
-        NtStatus.NotSupported or NtStatus.NotImplemented => Win32Error.CallNotImplemented,
-        _ => (int)(status & 0xFFFF)
+        NtStatus.NotSupported => Win32Error.NotSupported,
+        NtStatus.NotImplemented => Win32Error.CallNotImplemented,
+        _ => unchecked((int)HostRtlNtStatusToDosErrorNoTeb(status))
     };
+
+    [System.Runtime.InteropServices.DllImport("ntdll.dll", EntryPoint = "RtlNtStatusToDosErrorNoTeb", ExactSpelling = true)]
+    private static extern uint HostRtlNtStatusToDosErrorNoTeb(uint status);
 
     public static string? ReadUnicodeArg(ApiCallContext ctx, int index)
     {

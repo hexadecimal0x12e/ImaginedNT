@@ -23,6 +23,8 @@ public sealed class ImaginedProcess : IDisposable
     internal FiberLocalStorage Fls { get; } = new();
     private readonly object _threadGate = new();
     private readonly object _exitGate = new();
+    private readonly ManualResetEventSlim _exitSignal = new(false);
+    internal nint ExitWaitHandle => _exitSignal.WaitHandle.SafeWaitHandle.DangerousGetHandle();
     private readonly object _disposeGate = new();
     private readonly object _moduleGate = new();
     private readonly object _heapGate = new();
@@ -32,10 +34,13 @@ public sealed class ImaginedProcess : IDisposable
     private int _nextTlsSlot;
     private readonly List<GuestHeap> _heaps = new();
     private readonly List<ImaginedThread> _threads = new();
+    private readonly List<NativeWorkerFactory> _workerFactories = new();
+    private ImaginedHandle? _traceNotificationEvent;
     private readonly Dictionary<uint, ImaginedThread> _threadsByNativeId = new();
     private readonly List<PeMappedImage> _modules = new();
     private readonly Dictionary<PeMappedImage, PeExportRedirector> _exportRedirectors = new();
     private readonly Dictionary<PeMappedImage, GuestFailFastInterceptor> _failFastInterceptors = new();
+    private readonly Dictionary<PeMappedImage, SyscallInterceptor> _syscallInterceptors = new();
     private readonly HashSet<PeMappedImage> _initializedLibraries = new();
     private readonly HashSet<PeMappedImage> _initializingLibraries = new();
     private List<PeMappedImage>? _loadTransaction;
@@ -46,9 +51,10 @@ public sealed class ImaginedProcess : IDisposable
     private readonly JobObjectController? _job;
     private readonly bool _isRoot;
     private volatile bool _terminating;
+    private bool _exitNotified;
     private ImaginedThread? _mainThread;
-    private SyscallInterceptor? _syscallInterceptor;
     private ulong _commandLineBuffer;
+    internal ulong UserPebAddress { get; set; }
     private bool _started;
     private bool _disposed;
     private volatile bool _disposeRequested;
@@ -109,7 +115,8 @@ public sealed class ImaginedProcess : IDisposable
 
         foreach (var pair in environment) _environment[pair.Key] = pair.Value;
         _environment["USERNAME"] = Token.User.Name;
-        _environment["USERPROFILE"] = Token.IsSystem ? @"C:\Windows\System32\config\systemprofile" : $@"C:\Users\{Token.User.Name}";
+        _environment["USERPROFILE"] = Token.IsSystem ? @"C:\Windows\System32\config\systemprofile" :
+            ExpandEnvironmentVariables(RegistryStore.Get(runtime, sandboxRoot).ReadProfilePath(Token.User.Sid) ?? $@"C:\Users\{Token.User.Name}");
 
         InitializeStandardHandles();
         Trace.Emit(TraceKind.Process,
@@ -117,10 +124,24 @@ public sealed class ImaginedProcess : IDisposable
     }
 
     public ImaginedRuntime Runtime { get; }
+    public uint Cookie { get; } = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
+        System.Security.Cryptography.RandomNumberGenerator.GetBytes(4));
     public Security.AccessToken Token { get; }
     public Security.AccessToken EffectiveToken => Runtime.GetCurrentThread() is { } t && t.Process == this ? t.EffectiveToken : Token;
     public PackageIdentity? PackageIdentity { get; }
     public int Id { get; }
+    public byte PriorityClass { get; internal set; } = 2;
+    public int BasePriority { get; internal set; } = 8;
+    public bool IsForeground { get; internal set; }
+    public bool StrictHandleChecks { get; internal set; }
+    public bool StrictHandleChecksPermanent { get; internal set; }
+    public bool DisableExtensionPoints { get; internal set; }
+    public bool DisableNonSystemFonts { get; internal set; }
+    public bool NoRemoteImages { get; internal set; }
+    internal List<ulong> ConsoleControlHandlers { get; } = new();
+    internal bool IgnoreControlC { get; set; }
+    public uint? ConsoleInputCodePage { get; internal set; }
+    public uint? ConsoleOutputCodePage { get; internal set; }
     public uint SessionId { get; }
     public WindowStationObject WindowStation { get; internal set; }
     public ulong WindowStationHandle { get; internal set; }
@@ -236,6 +257,7 @@ public sealed class ImaginedProcess : IDisposable
     }
     internal bool HasRunningThreads => Threads.Any(t => t.IsExecutionActive);
     internal bool DisposalRequested => _disposeRequested;
+    internal object LifecycleGate => _disposeGate;
     public IReadOnlyList<ImaginedThread> Threads
     {
         get { lock (_threadGate) return _threads.ToArray(); }
@@ -263,6 +285,12 @@ public sealed class ImaginedProcess : IDisposable
             }
     }
 
+    internal string DescribeAddress(ulong address)
+    {
+        var module = FindModule(address);
+        return module is null ? $"0x{address:X16}" : $"{module.Image.FileName}+0x{address - module.BaseAddress:X} (0x{address:X16})";
+    }
+
     public PeMappedImage? FindModuleByName(string name)
     {
         var file = ApiRegistry.NormalizeModule(Runtime.ResolveLibraryName(name));
@@ -282,8 +310,11 @@ public sealed class ImaginedProcess : IDisposable
     {
         lock (_moduleGate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(_disposed || _disposeRequested, this);
+            if (IsTerminating || Runtime.IsBugChecked) throw new OperationCanceledException("process is stopping");
             var fullPath = Path.GetFullPath(hostPath);
+            if (NoRemoteImages && fullPath.StartsWith(@"\\", StringComparison.Ordinal))
+                throw new NtFileException(NtStatus.AccessDenied, fullPath);
             if (FindModuleByName(fullPath) is { } existing)
             {
                 if (_libraryLoadDepth == 0 && Runtime.GetCurrentThread()?.Process == this) InitializeLibraries();
@@ -291,6 +322,8 @@ public sealed class ImaginedProcess : IDisposable
             }
             var image = PeImage.Load(fullPath);
             if (!image.IsDll) throw new BadImageFormatException($"{fullPath} is not a DLL image");
+            Trace.Emit(TraceKind.Image, $"DLL load begin: path={fullPath}, depth={_libraryLoadDepth}, imports={image.Imports.Count}",
+                Id, Runtime.GetCurrentThread()?.Id ?? 0);
             var outer = _libraryLoadDepth++ == 0;
             if (outer) _loadTransaction = new();
             PeMappedImage? mapped = null;
@@ -304,10 +337,16 @@ public sealed class ImaginedProcess : IDisposable
                     mapped = m;
                     lock (_threadGate) _modules.Add(m);
                     _loadTransaction!.Add(m);
+                    Runtime.Thunks.RegisterGuestImage(m.BaseAddress, m.Image.SizeOfImage);
+                    Trace.Emit(TraceKind.Image, $"DLL mapped: {image.FileName}, base=0x{m.BaseAddress:X16}, size=0x{image.SizeOfImage:X}, entry=0x{m.EntryPoint:X16}",
+                        Id, Runtime.GetCurrentThread()?.Id ?? 0);
                 });
                 loaded = true;
+                Runtime.Installation?.InitializeNativeState(this, mapped);
                 _failFastInterceptors.Add(mapped, new GuestFailFastInterceptor(this, mapped));
                 _exportRedirectors.Add(mapped, Runtime.RedirectExports(mapped));
+                if (Runtime.Installation is not null && Runtime.InstallSyscallInterceptor(this, mapped) is { } interceptor)
+                    _syscallInterceptors.Add(mapped, interceptor);
                 if (outer && Runtime.GetCurrentThread()?.Process == this) InitializeLibraries();
                 Trace.Emit(TraceKind.Image, $"loaded guest module {image.FileName} base=0x{mapped.BaseAddress:X16}", Id);
                 return mapped;
@@ -317,6 +356,7 @@ public sealed class ImaginedProcess : IDisposable
                 if (!loaded && mapped is not null)
                 {
                     lock (_threadGate) _modules.Remove(mapped);
+                    Runtime.Thunks.UnregisterGuestImage(mapped.BaseAddress);
                     _loadTransaction!.Remove(mapped); // PeLoader already freed this allocation.
                 }
                 if (outer)
@@ -343,7 +383,13 @@ public sealed class ImaginedProcess : IDisposable
             lock (_moduleGate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                if (target == 0) target = Runtime.ResolveImport(import, this, importingPath).Address;
+                if (target == 0)
+                {
+                    var resolved = Runtime.ResolveImport(import, this, importingPath);
+                    if (FindModuleByName(Runtime.ResolveLibraryName(import.ModuleName, importingPath)) is { Image.IsDll: true } dependency)
+                        InitializeLibrary(dependency);
+                    target = resolved.Address;
+                }
                 return target;
             }
         }, $"{Path.GetFileName(importingPath)} -> {import.ModuleName}!{import.DisplayName}");
@@ -354,8 +400,10 @@ public sealed class ImaginedProcess : IDisposable
     {
         foreach (var mapped in _loadTransaction!.AsEnumerable().Reverse())
         {
+            Runtime.Thunks.UnregisterGuestImage(mapped.BaseAddress);
             if (_exportRedirectors.Remove(mapped, out var redirects)) redirects.Dispose();
             if (_failFastInterceptors.Remove(mapped, out var traps)) traps.Dispose();
+            if (_syscallInterceptors.Remove(mapped, out var interceptor)) interceptor.Dispose();
             lock (_threadGate) _modules.Remove(mapped);
             _initializedLibraries.Remove(mapped);
             Memory.TryFree(mapped.BaseAddress, 0, FreeType.Release);
@@ -365,7 +413,7 @@ public sealed class ImaginedProcess : IDisposable
 
     internal string? FindLibraryPath(string name, string? importingPath = null, bool includeSystem = false)
     {
-        name = Runtime.ResolveLibraryName(name);
+        name = Runtime.ResolveLibraryName(name, importingPath);
         if (Runtime.IsDllRedirectPath(name))
             return HostFileSystem.FileExists(name) ? name : throw new FileNotFoundException($"redirected DLL not found: '{name}'", name);
         if (Runtime.FindImportedLibrary(name) is { } imported) return imported;
@@ -382,7 +430,12 @@ public sealed class ImaginedProcess : IDisposable
             if (importingPath is not null) candidates.Add(Path.Combine(Path.GetDirectoryName(importingPath)!, name));
             candidates.Add(Path.Combine(Path.GetDirectoryName(ImagePath)!, name));
         }
-        if (includeSystem) candidates.Add(Path.Combine(Environment.SystemDirectory, Path.GetFileName(name)));
+        if (Runtime.Installation is { } installation)
+        {
+            candidates.Add(Path.Combine(installation.SystemDirectory, Path.GetFileName(name)));
+            candidates.Add(Path.Combine(installation.Root, "Windows", Path.GetFileName(name)));
+        }
+        else if (includeSystem) candidates.Add(Path.Combine(Environment.SystemDirectory, Path.GetFileName(name)));
         foreach (var path in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (HostFileSystem.FileExists(path))
@@ -406,16 +459,29 @@ public sealed class ImaginedProcess : IDisposable
         foreach (var callback in image.TlsCallbacks)
         {
             if (callback == 0) continue;
-            if (thread is { IsManagedHosted: true } && thread.Process == this)
-                thread.InvokeGuest(callback, [image.BaseAddress, reason, 0]);
-            else
-                ((delegate* unmanaged<nint, uint, nint, int>)(nint)callback)((nint)image.BaseAddress, reason, 0);
+            var previousPhase = thread?.InitializationPhase;
+            if (thread is not null) thread.InitializationPhase = $"TLS {image.Image.FileName}, reason={reason}";
+            Trace.Emit(TraceKind.Image, $"TLS begin: {DescribeAddress(callback)}, reason={reason}", Id, thread?.Id ?? 0);
+            try
+            {
+                if (thread is { IsManagedHosted: true } && thread.Process == this)
+                    thread.InvokeGuest(callback, [image.BaseAddress, reason, 0]);
+                else
+                    ((delegate* unmanaged<nint, uint, nint, int>)(nint)callback)((nint)image.BaseAddress, reason, 0);
+                Trace.Emit(TraceKind.Image, $"TLS completed: {DescribeAddress(callback)}", Id, thread?.Id ?? 0);
+            }
+            finally { if (thread is not null) thread.InitializationPhase = previousPhase; }
         }
     }
 
     private unsafe void InitializeLibrary(PeMappedImage mapped)
     {
         if (_initializedLibraries.Contains(mapped) || !_initializingLibraries.Add(mapped)) return;
+        var thread = Runtime.GetCurrentThread();
+        var previousPhase = thread?.InitializationPhase;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (thread is not null) thread.InitializationPhase = $"initialize {mapped.Image.FileName}";
+        Trace.Emit(TraceKind.Image, $"DLL initialization begin: {mapped.Image.FileName}", Id, thread?.Id ?? 0);
         try
         {
             foreach (var name in mapped.Image.Imports.Where(i => !i.IsDelayLoad).Select(i => i.ModuleName).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -423,17 +489,30 @@ public sealed class ImaginedProcess : IDisposable
             RunTlsCallbacks(mapped, 1 /* DLL_PROCESS_ATTACH */);
             if (mapped.EntryPoint != 0)
             {
-                var thread = Runtime.GetCurrentThread();
+                if (thread is not null) thread.InitializationPhase = $"DllMain {mapped.Image.FileName}, reason=1";
+                Trace.Emit(TraceKind.Image, $"DllMain begin: {DescribeAddress(mapped.EntryPoint)}, reason=1", Id, thread?.Id ?? 0);
                 var result = thread is { IsManagedHosted: true } && thread.Process == this
                     ? thread.InvokeGuest(mapped.EntryPoint, [mapped.BaseAddress, 1, 0])
                     : (ulong)((delegate* unmanaged<nint, uint, nint, int>)(nint)mapped.EntryPoint)((nint)mapped.BaseAddress, 1, 0);
                 if ((uint)result == 0)
                     throw new BadImageFormatException($"DllMain returned FALSE for {mapped.Image.FileName}");
-                Trace.Emit(TraceKind.Image, $"DllMain(DLL_PROCESS_ATTACH) completed for {mapped.Image.FileName}", Id);
+                Trace.Emit(TraceKind.Image, $"DllMain completed: {mapped.Image.FileName}, result=0x{result:X}", Id, thread?.Id ?? 0);
             }
             _initializedLibraries.Add(mapped);
+            Trace.Emit(TraceKind.Image, $"DLL initialization completed: {mapped.Image.FileName}, elapsed={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}ms",
+                Id, thread?.Id ?? 0);
         }
-        finally { _initializingLibraries.Remove(mapped); }
+        catch (Exception ex)
+        {
+            Trace.Error($"DLL initialization failed: {mapped.Image.FileName}, phase={thread?.InitializationPhase}, elapsed={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}ms: {ex}",
+                Id, thread?.Id ?? 0);
+            throw;
+        }
+        finally
+        {
+            _initializingLibraries.Remove(mapped);
+            if (thread is not null) thread.InitializationPhase = previousPhase;
+        }
     }
 
     public void SetEnvironmentVariable(string name, string? value) =>
@@ -583,6 +662,8 @@ public sealed class ImaginedProcess : IDisposable
         if (IsImaginedProcess) throw new InvalidOperationException("a managed imagined process does not load a main PE image");
         lock (_moduleGate)
         {
+            ObjectDisposedException.ThrowIf(_disposed || _disposeRequested, this);
+            if (IsTerminating || Runtime.IsBugChecked) throw new OperationCanceledException("process is stopping");
             if (Image is not null) throw new InvalidOperationException("this imagined process already has a main image");
             path = FileSystem.MapImagePath(path);
             var image = PeImage.Load(path);
@@ -594,15 +675,22 @@ public sealed class ImaginedProcess : IDisposable
             {
                 var loader = new PeLoader(Memory, import => ResolveImageImport(import, image.Path),
                     Trace, _options.ApplySectionProtections);
-                Image = loader.Load(image, forcedBase, mapped => Image = mapped);
+                Image = loader.Load(image, forcedBase, mapped =>
+                {
+                    Image = mapped;
+                    Runtime.Thunks.RegisterGuestImage(mapped.BaseAddress, mapped.Image.SizeOfImage);
+                });
                 _failFastInterceptors.Add(Image, new GuestFailFastInterceptor(this, Image));
-                lock (_threadGate) _syscallInterceptor = Runtime.InstallSyscallInterceptor(this, Image);
+                if (Runtime.InstallSyscallInterceptor(this, Image) is { } interceptor)
+                    _syscallInterceptors.Add(Image, interceptor);
                 return Image;
             }
             catch (Exception ex)
             {
                 Trace.Error($"loading guest image '{path}' failed: {ex}", Id);
+                if (Image is not null) Runtime.Thunks.UnregisterGuestImage(Image.BaseAddress);
                 if (Image is not null && _failFastInterceptors.Remove(Image, out var traps)) traps.Dispose();
+                if (Image is not null && _syscallInterceptors.Remove(Image, out var interceptor)) interceptor.Dispose();
                 Image = null;
                 RollbackLibraries();
                 throw;
@@ -618,22 +706,27 @@ public sealed class ImaginedProcess : IDisposable
     /// <summary>Create (but do not start) the main guest thread.  Idempotent.</summary>
     public ImaginedThread EnsureMainThread(bool suspended = true)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        lock (_threadGate)
+        lock (_disposeGate)
         {
-            if (_mainThread is not null) return _mainThread;
-            if (_entryPoint is not null)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            lock (_threadGate)
             {
-                var thread = new ImaginedThread(this, Runtime.NextThreadId(), 0, IntPtr.Zero,
-                    0, 0, true, "imagined-main", managedHosted: true, entryPoint: _entryPoint);
-                _threads.Add(thread);
-                _mainThread = thread;
-                if (!suspended) thread.Start();
-                return thread;
+                if (_mainThread is not null) return _mainThread;
+                ObjectDisposedException.ThrowIf(_disposeRequested, this);
+                if (IsTerminating || Runtime.IsBugChecked) throw new OperationCanceledException("process is stopping");
+                if (_entryPoint is not null)
+                {
+                    var thread = new ImaginedThread(this, Runtime.NextThreadId(), 0, IntPtr.Zero,
+                        0, 0, true, "imagined-main", managedHosted: true, entryPoint: _entryPoint);
+                    _threads.Add(thread);
+                    _mainThread = thread;
+                    if (!suspended) thread.Start();
+                    return thread;
+                }
             }
+            if (Image is null) throw new InvalidOperationException("no image has been loaded");
+            return CreateThreadAt(Image.EntryPoint, 0, isMain: true, name: "main", suspended: suspended);
         }
-        if (Image is null) throw new InvalidOperationException("no image has been loaded");
-        return CreateThreadAt(Image.EntryPoint, 0, isMain: true, name: "main", suspended: suspended);
     }
 
     public bool StartMainThread()
@@ -642,7 +735,7 @@ public sealed class ImaginedProcess : IDisposable
         return main is not null && main.Start();
     }
 
-    /// <summary>Create the main guest thread and wait for it to finish.</summary>
+    /// <summary>Create the main guest thread and wait for the process to exit.</summary>
     public ProcessExitInfo Run(TimeSpan? timeout = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -662,7 +755,7 @@ public sealed class ImaginedProcess : IDisposable
         }
 
         var effectiveTimeout = timeout ?? _options.ExecutionTimeout;
-        if (!main.Wait(effectiveTimeout, out var nativeExitCode))
+        if (!_exitSignal.Wait(effectiveTimeout))
         {
             Runtime.Trace.Error($"process {Id} timed out after {effectiveTimeout.TotalSeconds:0.##}s; terminating", Id);
             if (IsImaginedProcess)
@@ -680,23 +773,31 @@ public sealed class ImaginedProcess : IDisposable
             return new ProcessExitInfo(ExitCode.Value, true, DateTimeOffset.UtcNow - _startTime);
         }
 
-        ExitCode ??= (int)nativeExitCode;
-        SignalExit(ExitCode.Value);
         TerminateOtherThreads(main);
         Runtime.Trace.Emit(TraceKind.Process,
             $"process {Id} exited with code {ExitCode} after {(DateTimeOffset.UtcNow - _startTime).TotalMilliseconds:0}ms", Id);
         Runtime.Trace.Flush();
-        return new ProcessExitInfo(ExitCode.Value, false, DateTimeOffset.UtcNow - _startTime);
+        return new ProcessExitInfo(ExitCode ?? 0, false, DateTimeOffset.UtcNow - _startTime);
     }
 
-    internal void OnMainThreadExited(ImaginedThread thread)
+    internal void OnThreadExited(ImaginedThread thread)
     {
         var code = thread.ReadExitCode() ?? 0;
-        lock (_exitGate) ExitCode ??= code;
+        lock (_disposeGate)
+        {
+            if (_terminating) return;
+            if (!(IsImaginedProcess && thread.IsMain) && Threads.Any(t => t != thread && t.IsManagedHosted &&
+                t.State is ThreadState.Created or ThreadState.Running)) return;
+            lock (_exitGate)
+            {
+                ExitCode ??= code;
+                _terminating = true;
+            }
+        }
         SignalExit(ExitCode ?? code);
-        TerminateOtherThreads(thread);
+        if (IsImaginedProcess) TerminateOtherThreads(thread);
         Runtime.Trace.Emit(TraceKind.Process,
-            $"process {Id} exit signalled by main thread {thread.Id} (code {ExitCode})", Id, thread.Id);
+            $"process {Id} exit signalled by thread {thread.Id} (code {ExitCode})", Id, thread.Id);
     }
 
     private void TerminateOtherThreads(ImaginedThread? except)
@@ -710,30 +811,35 @@ public sealed class ImaginedProcess : IDisposable
         }
     }
 
-    public ImaginedThread CreateThreadAt(ulong startAddress, ulong parameter, bool isMain = false, string name = "guest-thread", bool suspended = false)
+    public ImaginedThread CreateThreadAt(ulong startAddress, ulong parameter, bool isMain = false, string name = "guest-thread", bool suspended = false,
+        ulong[]? arguments = null)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (startAddress == 0) throw new ArgumentException("start address is zero");
-
-        var thread = new ImaginedThread(this, Runtime.NextThreadId(), 0, IntPtr.Zero,
-            startAddress, parameter, isMain, name, managedHosted: true);
-        lock (_threadGate)
+        lock (_disposeGate)
         {
-            _threads.Add(thread);
-            if (isMain) _mainThread = thread;
+            ObjectDisposedException.ThrowIf(_disposed || _disposeRequested, this);
+            if (IsTerminating || Runtime.IsBugChecked) throw new OperationCanceledException("process is stopping");
+            if (startAddress == 0) throw new ArgumentException("start address is zero");
+
+            var thread = new ImaginedThread(this, Runtime.NextThreadId(), 0, IntPtr.Zero,
+                startAddress, parameter, isMain, name, managedHosted: true, startArguments: arguments);
+            lock (_threadGate)
+            {
+                _threads.Add(thread);
+                if (isMain) _mainThread = thread;
+            }
+
+            Trace.Emit(TraceKind.Thread,
+                $"created managed thread {thread.Id} start=0x{startAddress:X16} param=0x{parameter:X16} main={isMain} suspended={suspended}", Id, thread.Id);
+
+            if (!suspended && !thread.Start())
+            {
+                Trace.Error($"managed thread {thread.Id} could not be started", Id, thread.Id);
+                thread.Terminate(-1);
+                throw new InvalidOperationException($"guest thread at 0x{startAddress:X} could not be started");
+            }
+
+            return thread;
         }
-
-        Trace.Emit(TraceKind.Thread,
-            $"created managed thread {thread.Id} start=0x{startAddress:X16} param=0x{parameter:X16} main={isMain} suspended={suspended}", Id, thread.Id);
-
-        if (!suspended && !thread.Start())
-        {
-            Trace.Error($"managed thread {thread.Id} could not be started", Id, thread.Id);
-            thread.Terminate(-1);
-            throw new InvalidOperationException($"guest thread at 0x{startAddress:X} could not be started");
-        }
-
-        return thread;
     }
 
     internal void AttachThread(ImaginedThread thread, uint nativeId)
@@ -741,6 +847,45 @@ public sealed class ImaginedProcess : IDisposable
         thread.NativeId = nativeId;
         lock (_threadGate) _threadsByNativeId[nativeId] = thread;
         Runtime.RegisterThread(thread);
+    }
+
+    internal void AddWorkerFactory(NativeWorkerFactory factory)
+    {
+        lock (_disposeGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed || _disposeRequested, this);
+            if (IsTerminating || Runtime.IsBugChecked) throw new OperationCanceledException("process is stopping");
+            _workerFactories.Add(factory);
+        }
+    }
+
+    internal void RemoveWorkerFactory(NativeWorkerFactory factory)
+    {
+        lock (_disposeGate) _workerFactories.Remove(factory);
+    }
+
+    internal void RunWorkerThread(ulong start, ulong parameter)
+    {
+        ImaginedThread thread;
+        lock (_disposeGate)
+        {
+            if (_disposed || _disposeRequested || IsTerminating || Runtime.IsBugChecked) return;
+            thread = new ImaginedThread(this, Runtime.NextThreadId(), 0, IntPtr.Zero,
+                start, parameter, false, "worker-factory", attached: true);
+            lock (_threadGate) _threads.Add(thread);
+        }
+        thread.RunAttachedGuest();
+    }
+
+    internal bool SetTraceNotificationEvent(ImaginedHandle? ev)
+    {
+        lock (_disposeGate)
+        {
+            if (_disposed || _disposeRequested || IsTerminating) return false;
+            _traceNotificationEvent?.Release();
+            _traceNotificationEvent = ev;
+            return true;
+        }
     }
 
     internal void DetachThread(ImaginedThread thread)
@@ -804,11 +949,22 @@ public sealed class ImaginedProcess : IDisposable
         lock (_exitGate)
         {
             ExitCode ??= exitCode;
-            notify = !_terminating;
+            notify = !_exitNotified;
+            _exitNotified = true;
             _terminating = true;
+            _exitSignal.Set();
             Monitor.PulseAll(_exitGate);
         }
-        if (notify) Runtime.OnProcessExited(this);
+        if (notify)
+        {
+            NativeAlpcPort[] ports;
+            lock (Runtime.StateGate) ports = Runtime.AlpcPorts.Where(p => p.Owner == this).ToArray();
+            foreach (var port in ports) port.Disconnect();
+            NativeWorkerFactory[] factories;
+            lock (_disposeGate) factories = _workerFactories.ToArray();
+            foreach (var factory in factories) factory.Shutdown(out _);
+            Runtime.OnProcessExited(this);
+        }
     }
 
     internal void FailFast(uint code, ulong address, string source, uint status = NtStatus.StackBufferOverrun)
@@ -926,9 +1082,17 @@ public sealed class ImaginedProcess : IDisposable
     {
         if (IsImaginedProcess)
         {
-            if (IsTerminating || CancellationRequested) return;
-            Trace.Emit(TraceKind.Process, $"requesting cancellation of imagined process {Id} with code {exitCode}", Id);
-            EnsureMainThread().Terminate(exitCode);
+            lock (_disposeGate)
+            {
+                if (_disposed || IsTerminating || CancellationRequested) return;
+                if (MainThread is null && (_disposeRequested || Runtime.IsBugChecked))
+                    SignalExit(exitCode);
+                else
+                {
+                    Trace.Emit(TraceKind.Process, $"requesting cancellation of imagined process {Id} with code {exitCode}", Id);
+                    EnsureMainThread().Terminate(exitCode);
+                }
+            }
             return;
         }
         SignalExit(exitCode);
@@ -1010,7 +1174,7 @@ public sealed class ImaginedProcess : IDisposable
         return code;
     }
 
-    /// <summary>Called by ExitThread.  Non-main threads leave through the guest's own stack.</summary>
+    /// <summary>Called by ExitThread; the process survives while other guest threads remain.</summary>
     public uint ExitCurrentThread(int exitCode, ApiCallContext? context = null)
     {
         if (Runtime.GetCurrentThread() is { IsImaginedEntry: true } imagined && ReferenceEquals(imagined.Process, this))
@@ -1019,21 +1183,13 @@ public sealed class ImaginedProcess : IDisposable
         var thread = FindThreadByNativeId(nativeId) ?? GetOrRegisterHostThread(nativeId);
         Trace.Emit(TraceKind.Thread, $"ExitThread({exitCode})", Id, thread.Id);
 
-        if (thread.IsMain)
-        {
-            RequestProcessExit(exitCode, context);
-            // The request either redirected the guest return address, exited the host/thread, or
-            // returned to the guest in test-only ReturnToHost mode.
-            return 0;
-        }
-
-        thread.MarkExited(exitCode, ThreadState.Exited);
         if (context is not null && context.CanRedirectThreadExit)
         {
             context.PendingThreadExitCode = exitCode;
             return 0;
         }
 
+        thread.MarkExited(exitCode, ThreadState.Exited);
         // Fallback when no guest return-address slot is available (for example a direct syscall
         // path): stop the host thread immediately.
         Native.NativeMethods.ExitThread(unchecked((uint)exitCode));
@@ -1047,8 +1203,11 @@ public sealed class ImaginedProcess : IDisposable
     public void Dispose()
     {
         lock (_disposeGate)
+        {
             if (_disposed) return;
-        _disposeRequested = true;
+            _disposeRequested = true;
+        }
+        Trace.Emit(TraceKind.Process, $"process cleanup requested: loadingDepth={Volatile.Read(ref _libraryLoadDepth)}, exit={ExitCode}", Id);
         if (IsImaginedProcess)
             Terminate(0);
         else
@@ -1077,10 +1236,18 @@ public sealed class ImaginedProcess : IDisposable
             Trace.Warn($"process {Id} still has running guest threads; retaining its resources", Id);
             return;
         }
+        // 宿主加载任务不属于来宾线程；释放映像前也必须等待加载和导出修补结束。
+        lock (_moduleGate)
         lock (_disposeGate)
         {
             if (_disposed) return;
+            if (HasRunningThreads)
+            {
+                Trace.Warn($"process {Id} still has running guest threads; retaining its resources", Id);
+                return;
+            }
             _disposed = true;
+            Trace.Emit(TraceKind.Process, "process cleanup begin: loader idle, guest threads stopped", Id);
             DisposeResources();
         }
     }
@@ -1098,13 +1265,16 @@ public sealed class ImaginedProcess : IDisposable
                 try { dispose(); }
                 catch (Exception ex) { Trace.Warn($"process {Id} resource cleanup: {ex}", Id); }
         }
-        try { _syscallInterceptor?.Dispose(); } catch { }
-        _syscallInterceptor = null;
+        foreach (var interceptor in _syscallInterceptors.Values) interceptor.Dispose();
+        _syscallInterceptors.Clear();
         foreach (var redirects in _exportRedirectors.Values) redirects.Dispose();
         _exportRedirectors.Clear();
         foreach (var traps in _failFastInterceptors.Values) traps.Dispose();
         _failFastInterceptors.Clear();
         try { Handles.Dispose(); } catch { }
+        _traceNotificationEvent?.Release();
+        _traceNotificationEvent = null;
+        _workerFactories.Clear();
         // The runtime owns the shared object namespace.
         lock (Runtime.Memory.Gate)
         lock (_heapGate)
@@ -1112,7 +1282,9 @@ public sealed class ImaginedProcess : IDisposable
             foreach (var heap in _heaps) heap.Dispose();
             _heaps.Clear();
         }
-        Runtime.Memory.FreeHostAllocations(Id);
+        Runtime.Memory.ForgetHostAllocations(Id);
+        if (Image is not null) Runtime.Thunks.UnregisterGuestImage(Image.BaseAddress);
+        foreach (var module in LoadedModules) Runtime.Thunks.UnregisterGuestImage(module.BaseAddress);
         try { Memory.Dispose(); } catch { }
         try { _job?.Dispose(); } catch { }
         Runtime.RemoveProcess(this);

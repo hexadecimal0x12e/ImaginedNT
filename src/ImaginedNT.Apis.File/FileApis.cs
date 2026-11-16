@@ -39,6 +39,25 @@ public static partial class FileApis
         CreateDisposition disposition, CreateOptions options, out ulong handle)
     {
         handle = 0;
+        if (string.Equals(path, ConfigurationManagerFile.DevicePath, StringComparison.OrdinalIgnoreCase))
+        {
+            if (disposition != CreateDisposition.Open) return NtStatus.InvalidDeviceRequest;
+            if ((options & CreateOptions.DirectoryFile) != 0) return NtStatus.NotADirectory;
+            using var device = new ConfigurationManagerFile();
+            handle = ctx.Handles.Create(device, desiredAccess, name: path);
+            return handle == 0 ? NtStatus.AccessDenied : NtStatus.Success;
+        }
+        if (string.Equals(path, @"\Device\KsecDD", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, @"\Device\CNG", StringComparison.OrdinalIgnoreCase))
+        {
+            if (disposition != CreateDisposition.Open) return NtStatus.InvalidDeviceRequest;
+            if ((options & CreateOptions.DirectoryFile) != 0) return NtStatus.NotADirectory;
+            using var device = new SecurityDeviceFile(path);
+            handle = ctx.Handles.Create(device, desiredAccess, name: path);
+            return handle == 0 ? NtStatus.AccessDenied : NtStatus.Success;
+        }
+        if (IsNamedPipe(path)) return disposition == CreateDisposition.Open
+            ? OpenNamedPipe(ctx, path, desiredAccess, null, out handle) : NtStatus.NotSupported;
         var status = ctx.Process.FileSystem.TryCreateOrOpen(path, desiredAccess, (ShareAccess)Win32ShareToNt(share),
             disposition, options, ctx.Process.CurrentDirectory, out var file);
         if (status != NtStatus.Success) return status;
@@ -821,6 +840,8 @@ public static partial class FileApis
         var path = attributes.FullPath ?? attributes.Name;
         if (string.IsNullOrEmpty(path))
         {
+            ctx.Runtime.Trace.Warn($"NtOpenFile invalid object name: name='{attributes.Name}', root=0x{attributes.RootDirectory:X}, attributes=0x{attributes.Attributes:X}",
+                ctx.Process.Id, ctx.Thread.Id);
             WriteNtStatus(ctx, ioStatus, NtStatus.ObjectNameInvalid);
             return NtStatus.ObjectNameInvalid;
         }
@@ -829,6 +850,7 @@ public static partial class FileApis
             var status = OpenManagedFile(ctx, path, desiredAccess, share, CreateDisposition.Open, options, out var handle);
             if (status != NtStatus.Success)
             {
+                ctx.Runtime.Trace.Warn($"NtOpenFile failed: path='{path}', status=0x{status:X8}", ctx.Process.Id, ctx.Thread.Id);
                 WriteNtStatus(ctx, ioStatus, status);
                 return status;
             }
@@ -838,6 +860,7 @@ public static partial class FileApis
         }
         catch (NtFileException ex)
         {
+            ctx.Runtime.Trace.Warn($"NtOpenFile failed: path='{path}', status=0x{ex.Status:X8}", ctx.Process.Id, ctx.Thread.Id);
             WriteNtStatus(ctx, ioStatus, ex.Status);
             return ex.Status;
         }
@@ -940,6 +963,7 @@ public static partial class FileApis
 
     private static ulong NtReadWrite(ApiCallContext ctx, bool write)
     {
+        if (ctx.TryGetFile(ctx.Arg(0), out var pipe) && pipe is NamedPipeFile) return CallNamedPipe(ctx);
         var handle = ctx.Arg(0);
         var ioStatus = ctx.Arg(4);
         var buffer = ctx.Arg(5);
@@ -1039,6 +1063,7 @@ public static partial class FileApis
     [VirtualApi("ntdll.dll", "NtQueryInformationFile", ApiCategory.File)]
     private static ulong NtQueryInformationFile(ApiCallContext ctx)
     {
+        if (ctx.TryGetFile(ctx.Arg(0), out var pipe) && pipe is NamedPipeFile) return CallNamedPipe(ctx);
         var handle = ctx.Arg(0);
         var ioStatus = ctx.Arg(1);
         var buffer = ctx.Arg(2);
@@ -1122,6 +1147,7 @@ public static partial class FileApis
     [VirtualApi("ntdll.dll", "NtSetInformationFile", ApiCategory.File)]
     private static ulong NtSetInformationFile(ApiCallContext ctx)
     {
+        if (ctx.TryGetFile(ctx.Arg(0), out var pipe) && pipe is NamedPipeFile) return CallNamedPipe(ctx);
         var handle = ctx.Arg(0);
         var ioStatus = ctx.Arg(1);
         var buffer = ctx.Arg(2);

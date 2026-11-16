@@ -26,6 +26,10 @@ public sealed unsafe class PeExportRedirector(TraceLog trace) : IDisposable
                 if (existing == target && _originals.ContainsKey(address)) return;
                 throw new InvalidOperationException($"conflicting export redirects at 0x{address:X16}");
             }
+            byte original = 0;
+            if (!NativeMethods.ReadProcessMemory(NativeMethods.GetCurrentProcess(), (IntPtr)(long)address,
+                    &original, (UIntPtr)1, out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"could not read export entry at 0x{address:X16}");
             if (_handler == IntPtr.Zero)
             {
                 delegate* unmanaged<ExceptionPointers*, int> handler = &HandleException;
@@ -35,7 +39,6 @@ public sealed unsafe class PeExportRedirector(TraceLog trace) : IDisposable
                     throw new InvalidOperationException("could not install the Partially Imagined exception handler");
             }
 
-            var original = *(byte*)address;
             Targets[address] = target;
             try
             {
@@ -60,10 +63,18 @@ public sealed unsafe class PeExportRedirector(TraceLog trace) : IDisposable
         if (!NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)1,
                 NativeMethods.PAGE_EXECUTE_READWRITE, out var old))
             throw new Win32Exception(Marshal.GetLastWin32Error(), $"could not write export entry at 0x{address:X16}");
-        *(byte*)address = value;
-        NativeMethods.FlushInstructionCache(NativeMethods.GetCurrentProcess(), (IntPtr)(long)address, (UIntPtr)1);
-        if (!NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)1, old, out _))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), $"could not restore export protection at 0x{address:X16}");
+        try
+        {
+            if (!NativeMethods.WriteProcessMemory(NativeMethods.GetCurrentProcess(), (IntPtr)(long)address,
+                    &value, (UIntPtr)1, out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"could not write export entry at 0x{address:X16}");
+            NativeMethods.FlushInstructionCache(NativeMethods.GetCurrentProcess(), (IntPtr)(long)address, (UIntPtr)1);
+        }
+        finally
+        {
+            if (!NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)1, old, out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"could not restore export protection at 0x{address:X16}");
+        }
     }
 
     [UnmanagedCallersOnly]

@@ -27,13 +27,14 @@ internal sealed record SessionCommand(Func<ImaginedProcessContext, CancellationT
     TaskCompletionSource Completion);
 
 /// <summary>模拟系统进程和会话生命周期；所有组件运行在 ImaginedProcess 中。</summary>
-internal sealed class VirtualWindowsSystem
+internal sealed partial class VirtualWindowsSystem
 {
     private readonly ImaginedRuntime _runtime;
     private readonly object _gate = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly List<VirtualInteractiveSession> _sessions = [];
     private readonly HashSet<ImaginedProcess> _critical = [];
+    private readonly HashSet<ImaginedProcess> _expectedExit = [];
     private readonly Channel<SessionCommand> _commands = Channel.CreateUnbounded<SessionCommand>(new() { SingleReader = true });
     private readonly Channel<SessionCommand> _lsaCommands = Channel.CreateUnbounded<SessionCommand>(new() { SingleReader = true });
     private TaskCompletionSource _logonChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -51,13 +52,17 @@ internal sealed class VirtualWindowsSystem
 
     internal bool SecurityReady => _lsass is { ExitCode: null } && Volatile.Read(ref _stopping) == 0;
     internal bool IsStopping => Volatile.Read(ref _stopping) != 0;
-    internal bool NeedsAccount => !_runtime.Security.Users.Any(u => u.Sid != "S-1-5-18");
+    internal bool NeedsAccount => !UsesWindowsImages && !_runtime.Security.Users.Any(u => u.Sid != "S-1-5-18");
     internal IReadOnlyList<VirtualSessionSnapshot> Sessions
     {
         get
         {
-            lock (_gate) return _sessions.Select(s => new VirtualSessionSnapshot(s.Id, s.UserName, s.State,
-                s.Shell is { ExitCode: null } p ? p.Id : null)).ToArray();
+            lock (_gate)
+            {
+                if (UsesWindowsImages) RefreshWindowsSessions();
+                return _sessions.Select(s => new VirtualSessionSnapshot(s.Id, s.UserName, s.State,
+                    s.Shell is { ExitCode: null } p ? p.Id : null)).ToArray();
+            }
         }
     }
 
@@ -65,6 +70,7 @@ internal sealed class VirtualWindowsSystem
 
     private async Task BootAsync()
     {
+        if (UsesWindowsImages) { await BootWindowsImagesAsync(); return; }
         _runtime.Trace.Info("virtual Windows boot: SMSS starting");
         await StartAsync("smss", null, 0, "WinSta0\\Default", async (c, token) =>
         {
@@ -100,6 +106,7 @@ internal sealed class VirtualWindowsSystem
 
     private async Task CreateSessionAsync(ImaginedProcessContext c, CancellationToken token)
     {
+        if (UsesWindowsImages) { await CreateWindowsSessionAsync(c, token); return; }
         token.ThrowIfCancellationRequested();
         var session = new VirtualInteractiveSession(_runtime.CreateSession(name: "Console").Id);
         lock (_gate) _sessions.Add(session);
@@ -206,6 +213,7 @@ internal sealed class VirtualWindowsSystem
         }
         catch
         {
+            ExpectExit(process);
             process.Terminate(-1);
             throw;
         }
@@ -218,15 +226,18 @@ internal sealed class VirtualWindowsSystem
             Task changed;
             lock (_gate)
             {
+                if (UsesWindowsImages) RefreshWindowsSessions();
                 var shell = _sessions.FirstOrDefault(s => s.State == VirtualSessionState.Active && s.Shell is { ExitCode: null })?.Shell;
                 if (shell is not null) return shell;
                 changed = _logonChanged.Task;
             }
-            await changed.WaitAsync(_shutdown.Token);
+            if (UsesWindowsImages) await Task.WhenAny(changed, Task.Delay(100, _shutdown.Token)).WaitAsync(_shutdown.Token);
+            else await changed.WaitAsync(_shutdown.Token);
         }
     }
 
-    internal Task CreateUserAsync(uint sessionId, string user, string password) => EnqueueAsync(_lsaCommands, (c, token) =>
+    internal Task CreateUserAsync(uint sessionId, string user, string password) => UsesWindowsImages
+        ? Task.FromException(new NotSupportedException("安装模式下账户由来宾 Windows 管理。")) : EnqueueAsync(_lsaCommands, (c, token) =>
     {
         var first = NeedsAccount;
         lock (_gate)
@@ -251,14 +262,18 @@ internal sealed class VirtualWindowsSystem
         return EnqueueAsync(_lsaCommands, (c, token) => Task.FromResult(_runtime.Security.Logon(user, password)));
     }
 
-    internal Task SignInAsync(uint id, string user, string password = "") => SendAsync(id, async (s, c, token) =>
+    internal Task SignInAsync(uint id, string user, string password = "")
     {
+        if (UsesWindowsImages) return Task.FromException(new NotSupportedException("安装模式下由来宾 LogonUI 处理登录。"));
+        return SendAsync(id, async (s, c, token) =>
+        {
         if (s.State is not (VirtualSessionState.SignedOut or VirtualSessionState.Locked)) throw new InvalidOperationException("当前会话不能登录。");
         AccessToken userToken;
         try { userToken = await AuthenticateAsync(user, password); }
         catch (UnauthorizedAccessException) { throw new UnauthorizedAccessException("用户名或密码错误，或账户已禁用。"); }
         var unlocking = s.State == VirtualSessionState.Locked;
         if (unlocking && s.UserToken?.User.Sid != userToken.User.Sid) throw new UnauthorizedAccessException("登录账户与锁定会话的账户不一致。");
+        _runtime.Trace.Info($"interactive sign-in authenticated: session={s.Id}, user={userToken.User.Name}", c.Process.Id);
         SetState(s, VirtualSessionState.SigningIn);
         try
         {
@@ -268,15 +283,18 @@ internal sealed class VirtualWindowsSystem
             {
                 lock (_gate) s.UserToken = userToken;
                 SetDesktopSecurity(s);
+                _runtime.Trace.Info($"starting interactive shell: session={s.Id}", c.Process.Id);
                 await StartShellAsync(s, c, token);
             }
+            _runtime.Trace.Info($"switching to user desktop: session={s.Id}", c.Process.Id);
             SwitchDesktop(c, s.Desktop);
             _runtime.SetActiveConsoleSession(id);
             SetState(s, VirtualSessionState.Active);
             _runtime.Trace.Info($"virtual user {(unlocking ? "unlocked" : "signed in")}: session={s.Id}, SID={userToken.User.Sid}");
         }
-        catch
+        catch (Exception ex)
         {
+            _runtime.Trace.Error($"interactive sign-in failed: session={s.Id}: {ex}", c.Process.Id);
             if (!unlocking)
             {
                 await StopUserProcessesAsync(s, c.Process);
@@ -287,7 +305,8 @@ internal sealed class VirtualWindowsSystem
             SetState(s, unlocking ? VirtualSessionState.Locked : VirtualSessionState.SignedOut);
             throw;
         }
-    });
+        });
+    }
 
     private async Task StartShellAsync(VirtualInteractiveSession s, ImaginedProcessContext c, CancellationToken token)
     {
@@ -366,6 +385,7 @@ internal sealed class VirtualWindowsSystem
 
     internal bool CanManageUsers(uint id)
     {
+        if (UsesWindowsImages) return false;
         lock (_gate) return _sessions.Any(s => s.Id == id && s.State == VirtualSessionState.Active && s.UserToken?.Match("Administrators") >= 0);
     }
 
@@ -414,6 +434,7 @@ internal sealed class VirtualWindowsSystem
 
     private Task SendAsync(uint id, Func<VirtualInteractiveSession, ImaginedProcessContext, CancellationToken, Task> execute)
     {
+        if (UsesWindowsImages) throw new NotSupportedException("此操作由安装中的 Winlogon 和 LogonUI 处理。");
         VirtualInteractiveSession s;
         lock (_gate) s = _sessions.FirstOrDefault(s => s.Id == id) ?? throw new ArgumentException("会话不存在。");
         return EnqueueAsync(s.Commands, (c, token) => execute(s, c, token));
@@ -483,15 +504,29 @@ internal sealed class VirtualWindowsSystem
     private void OnProcessExited(ImaginedProcess p)
     {
         VirtualInteractiveSession? session;
+        var image = Path.GetFileName(p.ImagePath);
         lock (_gate)
         {
-            if (_stopping != 0) return;
+            if (_stopping != 0 || _expectedExit.Remove(p)) return;
             session = _sessions.FirstOrDefault(s => s.Dwm == p ||
-                (s.Shell == p && (s.State is VirtualSessionState.Active or VirtualSessionState.Locked)));
+                (s.Shell == p && (s.State is VirtualSessionState.Active or VirtualSessionState.Locked)) ||
+                (UsesWindowsImages && s.Id == p.SessionId &&
+                    (s.Winlogon == p || s.LogonUI == p || image.Equals("winlogon.exe", StringComparison.OrdinalIgnoreCase) ||
+                     image.Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase))));
             if (session is null && !_critical.Contains(p)) return;
         }
-        if (session is not null) { _ = RestartSessionProcessAsync(session, p); return; }
-        _ = Task.Run(() => _runtime.StopWithBugCheck($"虚拟关键进程退出：{Path.GetFileName(p.ImagePath)}，PID {p.Id}，会话 {p.SessionId}。"));
+        if (session is not null)
+        {
+            if (UsesWindowsImages) _runtime.Trace.Warn($"Windows session process exited: session={session.Id}, image={image}, exit=0x{unchecked((uint)(p.ExitCode ?? -1)):X8}");
+            else _ = RestartSessionProcessAsync(session, p);
+            return;
+        }
+        _ = Task.Run(() => _runtime.StopWithBugCheck($"虚拟关键进程退出：{Path.GetFileName(p.ImagePath)}，PID {p.Id}，会话 {p.SessionId}，退出码 0x{unchecked((uint)(p.ExitCode ?? -1)):X8}。"));
+    }
+
+    private void ExpectExit(ImaginedProcess process)
+    {
+        lock (_gate) _expectedExit.Add(process);
     }
 
     private async Task RestartSessionProcessAsync(VirtualInteractiveSession s, ImaginedProcess exited)
@@ -535,7 +570,11 @@ internal sealed class VirtualWindowsSystem
             try { await _boot; }
             catch (Exception ex) { _runtime.Trace.Info($"virtual boot interrupted: {ex.Message}"); }
         var processes = _runtime.Processes.Reverse().ToArray();
-        foreach (var p in processes) p.Terminate(0);
+        foreach (var p in processes)
+        {
+            ExpectExit(p);
+            p.Terminate(0);
+        }
         await Task.WhenAll(processes.Select(StopProcessAsync));
         if (!_runtime.IsBugChecked)
             foreach (var s in Sessions) _runtime.DeleteSession(s.Id);
@@ -545,10 +584,14 @@ internal sealed class VirtualWindowsSystem
         _runtime.Trace.Info("virtual Windows stopped");
     }
 
-    private static async Task StopProcessAsync(ImaginedProcess? process)
+    private async Task StopProcessAsync(ImaginedProcess? process)
     {
         if (process is null) return;
-        if (process.ExitCode is null) process.Terminate(0);
+        if (process.ExitCode is null)
+        {
+            ExpectExit(process);
+            process.Terminate(0);
+        }
         await WaitForExitAsync(process);
         await Task.Run(process.Dispose);
     }

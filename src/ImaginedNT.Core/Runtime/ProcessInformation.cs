@@ -17,7 +17,11 @@ public sealed class ProcessInformation
     public DateTimeOffset StartTime { get; }
     public int? ExitCode { get; }
     public int HandleCount { get; }
-    public int Priority => 8;
+    public byte PriorityClass { get; } = 2;
+    public bool IsForeground { get; }
+    public bool StrictHandleChecks { get; }
+    public int Priority { get; } = 8;
+    public uint Cookie { get; }
     public bool IsSystem => Id == SystemProcessId;
     public bool IsImaginedProcess { get; }
     public IReadOnlyList<ImaginedThread> Threads { get; }
@@ -26,6 +30,11 @@ public sealed class ProcessInformation
     public ProcessInformation(ImaginedProcess process)
     {
         Id = process.Id;
+        PriorityClass = process.PriorityClass;
+        Priority = process.BasePriority;
+        IsForeground = process.IsForeground;
+        StrictHandleChecks = process.StrictHandleChecks;
+        Cookie = process.Cookie;
         IsImaginedProcess = process.IsImaginedProcess;
         SessionId = process.SessionId;
         ParentId = process.ParentId ?? 0;

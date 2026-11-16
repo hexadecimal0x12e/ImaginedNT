@@ -22,24 +22,30 @@ public sealed class ImaginedThread : IDisposable
 {
     private readonly object _gate = new();
     private readonly ManualResetEventSlim _exitedSignal = new(initialState: false);
+    internal nint ExitWaitHandle => _exitedSignal.WaitHandle.SafeWaitHandle.DangerousGetHandle();
     private readonly Dictionary<int, ulong> _tlsValues = new();
     private readonly Thread? _managedThread;
     private readonly bool _managedHosted;
     private readonly IntPtr _launcherContext;
     private readonly ulong _exitTrampolineAddress;
+    private readonly ulong[]? _startArguments;
     private IntPtr _handle;
     private int _started;
     private int _finished;
+    private int _maxLoggedGuestCallDepth;
     private int _disposed;
     private int _terminationRequested;
     private int _terminationExitCode;
     private volatile bool _exitRequested;
+    private ulong _teb, _hostRpcState, _guestRpcState;
+    private bool _rpcIsGuest;
     private readonly Func<ImaginedProcessContext, CancellationToken, Task<int>>? _entryPoint;
     private readonly CancellationTokenSource? _cancellation;
 
     internal ImaginedThread(ImaginedProcess process, int id, uint nativeId, IntPtr handle, ulong startAddress, ulong parameter,
         bool isMain, string name, bool managedHosted = false,
-        Func<ImaginedProcessContext, CancellationToken, Task<int>>? entryPoint = null)
+        Func<ImaginedProcessContext, CancellationToken, Task<int>>? entryPoint = null, bool attached = false,
+        ulong[]? startArguments = null)
     {
         Process = process;
         Id = id;
@@ -47,15 +53,16 @@ public sealed class ImaginedThread : IDisposable
         _handle = handle;
         StartAddress = startAddress;
         Parameter = parameter;
+        _startArguments = startArguments;
         IsMain = isMain;
         Name = name;
-        _managedHosted = managedHosted;
+        _managedHosted = managedHosted || attached;
         _entryPoint = entryPoint;
         if (entryPoint is not null) _cancellation = new CancellationTokenSource();
 
-        if (managedHosted)
+        if (_managedHosted)
         {
-            _managedThread = new Thread(RunManagedGuest)
+            _managedThread = attached ? Thread.CurrentThread : new Thread(RunManagedGuest)
             {
                 IsBackground = true,
                 Name = $"imagined-p{process.Id}-t{id}"
@@ -71,8 +78,9 @@ public sealed class ImaginedThread : IDisposable
                     throw new InvalidOperationException("guest thread exit trampoline allocation failed");
                 }
             }
-            State = ThreadState.Created;
-            Suspended = true;
+            State = attached ? ThreadState.Running : ThreadState.Created;
+            Suspended = !attached;
+            if (attached) _started = 1;
         }
         else
         {
@@ -82,15 +90,35 @@ public sealed class ImaginedThread : IDisposable
 
     public ImaginedProcess Process { get; }
     public Security.AccessToken? ImpersonationToken { get; set; }
+    public ulong WorkOnBehalfTicket { get; internal set; }
     public Security.AccessToken EffectiveToken => ImpersonationToken ?? Process.Token;
     private DesktopObject? _desktop;
     public DesktopObject Desktop { get => _desktop ?? Process.StartupDesktop; internal set => _desktop = value; }
     public ulong DesktopHandle { get; internal set; }
     public int Id { get; }
     public uint NativeId { get; internal set; }
+    public Guid EtwActivityId { get; set; }
     public ulong StartAddress { get; }
+    internal ulong GuestCallAddress { get; private set; }
+    internal int GuestCallDepth { get; private set; }
+    internal string? InitializationPhase { get; set; }
+    internal ApiRegistration? ActiveApi { get; set; }
+    internal ulong ActiveApiCaller { get; set; }
     public ulong Parameter { get; }
     public bool IsMain { get; }
+    public int PriorityIncrement { get; internal set; }
+    internal int? AbsoluteBasePriority { get; set; }
+    public int BasePriority
+    {
+        get
+        {
+            if (AbsoluteBasePriority is int value) return value;
+            var realtime = Process.PriorityClass == 4;
+            if (PriorityIncrement <= -15) return realtime ? 16 : 1;
+            if (PriorityIncrement >= 15) return realtime ? 31 : 15;
+            return Math.Clamp(Process.BasePriority + PriorityIncrement, realtime ? 16 : 1, realtime ? 31 : 15);
+        }
+    }
     public string Name { get; }
     public ThreadState State { get; internal set; }
     public int LastError { get; set; }
@@ -135,27 +163,31 @@ public sealed class ImaginedThread : IDisposable
     public bool Start()
     {
         if (!_managedHosted || _managedThread is null) return false;
-        lock (_gate)
+        lock (Process.LifecycleGate)
         {
-            if (IsFinished || IsImaginedEntry && TerminationRequested) return false;
-            if (Interlocked.CompareExchange(ref _started, 1, 0) != 0) return false;
-        }
-        try
-        {
-            _managedThread.Start();
+            if (Process.DisposalRequested || Process.IsTerminating || Process.Runtime.IsBugChecked) return false;
             lock (_gate)
             {
-                if (State == ThreadState.Created) State = ThreadState.Running;
+                if (Volatile.Read(ref _disposed) != 0 || IsFinished || TerminationRequested) return false;
+                if (Interlocked.CompareExchange(ref _started, 1, 0) != 0) return false;
             }
-            Suspended = false;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Process.Trace.Error($"managed guest thread {Id} failed to start: {ex.GetType().Name}: {ex.Message}", Process.Id, Id);
-            if (IsImaginedEntry) Complete(-1, ThreadState.Terminated);
-            else MarkExited(-1, ThreadState.Terminated);
-            return false;
+            try
+            {
+                _managedThread.Start();
+                lock (_gate)
+                {
+                    if (State == ThreadState.Created) State = ThreadState.Running;
+                }
+                Suspended = false;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Process.Trace.Error($"managed guest thread {Id} failed to start: {ex.GetType().Name}: {ex.Message}", Process.Id, Id);
+                if (IsImaginedEntry) Complete(-1, ThreadState.Terminated);
+                else MarkExited(-1, ThreadState.Terminated);
+                return false;
+            }
         }
     }
 
@@ -254,6 +286,7 @@ public sealed class ImaginedThread : IDisposable
             State = state;
         }
         Process.Runtime.OnThreadExited(this);
+        Process.OnThreadExited(this);
         _exitedSignal.Set();
         Process.DetachThread(this);
     }
@@ -335,7 +368,14 @@ public sealed class ImaginedThread : IDisposable
         ulong* faultInfo = stackalloc ulong[2];
         faultInfo[0] = faultInfo[1] = 0;
         var previous = *(ulong*)_launcherContext;
+        var previousAddress = GuestCallAddress;
+        GuestCallAddress = address;
+        GuestCallDepth++;
+        if (GuestCallDepth >= 8 && (GuestCallDepth & (GuestCallDepth - 1)) == 0 &&
+            Interlocked.Exchange(ref _maxLoggedGuestCallDepth, GuestCallDepth) < GuestCallDepth)
+            Process.Trace.Warn($"guest native call nesting: depth={GuestCallDepth}, address={Process.DescribeAddress(address)}, phase={InitializationPhase}", Process.Id, Id);
         int? lastError = null;
+        var previousRpc = SwitchRpcState(true);
         try
         {
             var launcher = (delegate* unmanaged<ulong, ulong*, ulong*, ulong*, ulong>)(nint)Process.Runtime.Thunks.LauncherAddress;
@@ -343,7 +383,7 @@ public sealed class ImaginedThread : IDisposable
             lastError = NativeMethods.GetLastError();
             if (faultInfo[0] != 0)
             {
-                Process.Trace.Error($"unhandled guest C++ exception 0x{faultInfo[0]:X8} at 0x{faultInfo[1]:X16}; stopping virtual process", Process.Id, Id);
+                Process.Trace.Error($"unhandled guest exception 0x{faultInfo[0]:X8} at {Process.DescribeAddress(faultInfo[1])}; phase={InitializationPhase}; stopping virtual process", Process.Id, Id);
                 Process.Terminate(unchecked((int)faultInfo[0]));
                 throw new GuestProcessFaultException(unchecked((int)faultInfo[0]));
             }
@@ -354,10 +394,45 @@ public sealed class ImaginedThread : IDisposable
         }
         finally
         {
+            SwitchRpcState(previousRpc);
             *(ulong*)_launcherContext = previous;
+            GuestCallAddress = previousAddress;
+            GuestCallDepth--;
             if (lastError is int error) NativeMethods.SetLastError(error);
         }
     }
+
+    internal unsafe bool SwitchRpcState(bool guest)
+    {
+        var previous = _rpcIsGuest;
+        if (previous == guest || Process.Runtime.Installation is null) return previous;
+        if (_teb == 0)
+        {
+            var info = stackalloc ulong[6];
+            var status = HostQueryThread(-2, 0, (nint)info, 48, 0);
+            if (status != 0) throw new InvalidOperationException($"Cannot query guest thread TEB: 0x{status:X8}");
+            _teb = info[1];
+        }
+        // RPCRT4 stores version-specific thread data here; host thread detach must never consume the guest block.
+        var slot = (ulong*)(_teb + 0x1698);
+        if (guest)
+        {
+            _hostRpcState = *slot;
+            *slot = _guestRpcState;
+        }
+        else
+        {
+            _guestRpcState = *slot;
+            *slot = _hostRpcState;
+        }
+        _rpcIsGuest = guest;
+        return previous;
+    }
+
+    [DllImport("ntdll.dll", EntryPoint = "NtQueryInformationThread", ExactSpelling = true)]
+    private static extern uint HostQueryThread(nint thread, uint informationClass, nint buffer, uint length, nint returnLength);
+
+    internal void RunAttachedGuest() => RunManagedGuest();
 
     private void RunManagedGuest()
     {
@@ -377,6 +452,11 @@ public sealed class ImaginedThread : IDisposable
 
         try
         {
+            if (TerminationRequested)
+            {
+                Complete(TerminationExitCode, ThreadState.Terminated);
+                return;
+            }
             if (_entryPoint is not null)
             {
                 var exitCode = _entryPoint(new ImaginedProcessContext(this), _cancellation!.Token).GetAwaiter().GetResult();
@@ -391,8 +471,9 @@ public sealed class ImaginedThread : IDisposable
                 if (Process.Image is { } image) Process.RunTlsCallbacks(image, 1 /* DLL_PROCESS_ATTACH */);
                 Process.InitializeLibraries();
             }
-            var code = InvokeGuest(StartAddress, [Parameter]);
-            CompleteFromGuest(IsMain ? 0 : unchecked((int)code));
+            InitializationPhase = $"entry {Path.GetFileName(Process.ImagePath)}";
+            var code = InvokeGuest(StartAddress, _startArguments ?? [Parameter]);
+            CompleteFromGuest(unchecked((int)code));
         }
         catch (GuestProcessFaultException ex)
         {
@@ -409,11 +490,17 @@ public sealed class ImaginedThread : IDisposable
         }
         catch (Exception ex)
         {
-            Process.Trace.Error($"guest thread {Id} terminated: {ex}", Process.Id, Id);
+            var fault = ex is SEHException seh ? $" hresult=0x{seh.HResult:X8}" : "";
+            Process.Trace.Error($"guest thread {Id} terminated:{fault} {ex}", Process.Id, Id);
+            Process.Runtime.WriteDiagnostics($"guest thread {Id} exception");
+            if (IsMain) Process.Terminate(TerminationRequested ? TerminationExitCode : -1);
             Complete(TerminationRequested ? TerminationExitCode : -1, ThreadState.Terminated);
         }
         finally
         {
+            Process.Trace.Emit(TraceKind.Thread, $"guest thread stopped: native={NativeId}, state={State}, exit=0x{unchecked((uint)(ExitCode ?? -1)):X8}, phase={InitializationPhase}",
+                Process.Id, Id);
+            InitializationPhase = null;
             Process.Runtime.SetImaginedThread(null);
             Process.DetachThread(this);
             if (IsImaginedEntry && Process.DisposalRequested)
@@ -450,12 +537,6 @@ public sealed class ImaginedThread : IDisposable
     private void Complete(int exitCode, ThreadState state)
     {
         if (IsImaginedEntry) CancelEntry();
-        if (IsMain)
-        {
-            lock (_gate) ExitCode ??= exitCode;
-            // Signal the process before the thread handle so waiters on hProcess cannot miss it.
-            Process.OnMainThreadExited(this);
-        }
         MarkExited(exitCode, state);
     }
 

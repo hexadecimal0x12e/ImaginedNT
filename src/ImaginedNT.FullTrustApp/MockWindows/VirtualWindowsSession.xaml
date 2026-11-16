@@ -81,6 +81,7 @@
                     </Button.Flyout>
                 </Button>
                 <Button x:Name="RunButton" Content="运行程序" Click="OnRunProgram" IsEnabled="False" />
+                <Button x:Name="SasButton" Content="发送 Ctrl+Alt+Del" Click="OnSendCtrlAltDelete" Visibility="Collapsed" />
                 <Button x:Name="LockButton" Content="锁定" Click="OnLock" IsEnabled="False" />
                 <Button x:Name="SignOutButton" Content="注销" Click="OnSignOut" IsEnabled="False" />
                 <Button x:Name="NewSessionButton" Content="新建会话" Click="OnNewSession" IsEnabled="False" />

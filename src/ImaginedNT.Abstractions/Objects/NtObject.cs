@@ -36,6 +36,11 @@ public abstract class NtObject : IDisposable
     public string? FullPath { get; internal set; }
     public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
     public Security.ResourceSecurity? Security { get; set; }
+    public virtual byte[]? NativeSecurityDescriptor { get; set; }
+    public string? OwnerSid { get; set; }
+    public string? GroupSid { get; set; }
+    public uint IntegrityLevel { get; set; } = 0x2000;
+    public uint IntegrityPolicy { get; set; } = 1;
     public virtual bool SupportsWait => false;
     public virtual bool IsSignaled => false;
     public virtual string? Info => null;

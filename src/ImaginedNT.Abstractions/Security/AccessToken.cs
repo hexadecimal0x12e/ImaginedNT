@@ -9,6 +9,8 @@ public sealed class AccessToken
     private static long _nextId;
     private readonly Dictionary<string, uint> _privileges;
     public ulong Id { get; } = (ulong)Interlocked.Increment(ref _nextId);
+    public uint SessionId { get; set; }
+    public uint ImpersonationLevel { get; set; } = 2;
     public SecurityPrincipal User { get; }
     public IReadOnlyList<SecurityPrincipal> Groups { get; }
     public IReadOnlyList<string> Privileges { get { lock (_privileges) return _privileges.Keys.ToArray(); } }
@@ -49,14 +51,20 @@ public sealed class AccessToken
     {
         lock (_privileges)
         {
-            var token = new AccessToken(User, Groups, _privileges.Keys);
+            var token = new AccessToken(User, Groups, _privileges.Keys) { SessionId = SessionId, ImpersonationLevel = ImpersonationLevel };
             foreach (var p in _privileges) token.SetPrivilegeAttributes(p.Key, p.Value);
             return token;
         }
     }
+
+    public static AccessToken Anonymous(uint sessionId) => new(new("ANONYMOUS LOGON", "S-1-5-7"))
+    {
+        SessionId = sessionId,
+        ImpersonationLevel = 0
+    };
 }
 
-public sealed record AccessRule(string Principal, uint Access, bool Allowed = true);
+public sealed record AccessRule(string Principal, uint Access, bool Allowed = true, byte Flags = 0);
 
 /// <summary>空 ACL 拒绝全部访问；未设置描述符的资源沿用原有访问策略。</summary>
 public sealed class ResourceSecurity(IEnumerable<AccessRule> rules)
@@ -68,6 +76,7 @@ public sealed class ResourceSecurity(IEnumerable<AccessRule> rules)
         uint allowed = 0, denied = 0;
         foreach (var rule in Rules)
         {
+            if ((rule.Flags & 8) != 0) continue;
             if (token.Match(rule.Principal) < 0) continue;
             if (rule.Allowed) allowed |= rule.Access;
             else denied |= rule.Access;

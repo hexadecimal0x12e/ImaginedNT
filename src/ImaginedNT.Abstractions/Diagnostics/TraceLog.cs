@@ -36,6 +36,8 @@ public sealed class TraceLog : IDisposable
     private readonly TextWriter? _console;
     private StreamWriter? _file;
     private bool _disposed;
+    private long _sequence;
+    public string? FilePath { get; }
 
     public TraceLog(TextWriter? console = null, string? filePath = null)
     {
@@ -43,8 +45,10 @@ public sealed class TraceLog : IDisposable
         if (!string.IsNullOrWhiteSpace(filePath))
         {
             var full = Path.GetFullPath(filePath);
+            FilePath = full;
             var dir = Path.GetDirectoryName(full);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (File.Exists(full)) File.Move(full, full + ".previous", overwrite: true);
             _file = new StreamWriter(new FileStream(full, FileMode.Create, System.IO.FileAccess.Write, FileShare.Read))
             {
                 AutoFlush = true
@@ -63,12 +67,13 @@ public sealed class TraceLog : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
+            var sequence = ++_sequence;
             _events.Add(ev);
             var line = $"{ev.Timestamp:HH:mm:ss.fff} [p{ev.ProcessId}:t{ev.ThreadId}] {kind,-9} {message}";
             _console?.WriteLine(line);
             if (_file is not null)
             {
-                _file.WriteLine($"{{\"ts\":\"{ev.Timestamp:O}\",\"pid\":{ev.ProcessId},\"tid\":{ev.ThreadId},\"kind\":\"{kind}\",\"msg\":{JsonEscape(message)}}}");
+                _file.WriteLine($"{{\"ts\":\"{ev.Timestamp:O}\",\"seq\":{sequence},\"hostPid\":{Environment.ProcessId},\"managedTid\":{Environment.CurrentManagedThreadId},\"pid\":{ev.ProcessId},\"tid\":{ev.ThreadId},\"kind\":\"{kind}\",\"msg\":{JsonEscape(message)}}}");
             }
         }
     }

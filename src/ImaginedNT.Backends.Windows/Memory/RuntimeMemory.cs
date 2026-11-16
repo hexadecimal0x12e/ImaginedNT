@@ -226,22 +226,15 @@ public sealed class RuntimeMemory(ulong maximumPhysicalBytes = 0, ulong maximumV
             }
     }
 
-    public void FreeHostAllocations(int pid)
+    public void ForgetHostAllocations(int pid)
     {
         lock (Gate)
         {
-            foreach (var block in _hostBlocks.Where(b => b.Value.ProcessId == pid).ToArray())
-            {
-                if (block.Value.Kind != HostMemoryKind.Heap)
-                {
-                    // 这些分配允许向原生组件转移所有权，退出时仅撤销记账。
-                    ForgetHostAllocation(block.Value.Heap, block.Key);
-                    continue;
-                }
-                var freed = NativeMethods.HeapFree((nint)block.Value.Heap, 0, (nint)block.Key);
-                if (freed) ForgetHostAllocation(block.Value.Heap, block.Key);
-                else trace?.Warn($"could not free {block.Value.Kind} block at 0x{block.Key:X}", pid);
-            }
+            // 原生组件可绕过 API 钩子释放或接管共享堆块；分配记录不代表当前所有权。
+            var blocks = _hostBlocks.Where(b => b.Value.ProcessId == pid).ToArray();
+            foreach (var block in blocks) ForgetHostAllocation(block.Value.Heap, block.Key);
+            if (blocks.Length != 0)
+                trace?.Emit(TraceKind.Memory, $"host allocation tracking released: blocks={blocks.Length}, bytes={blocks.Sum(b => (decimal)b.Value.Size)}", pid);
         }
     }
 

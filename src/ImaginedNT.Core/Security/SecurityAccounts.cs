@@ -13,6 +13,7 @@ public sealed class SecurityAccounts
         public byte[] Password { get; set; } = [];
         public HashSet<string> Groups { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> Privileges { get; } = new(StringComparer.OrdinalIgnoreCase) { "SeChangeNotifyPrivilege" };
+        public HashSet<string> DisabledPrivileges { get; } = new(StringComparer.OrdinalIgnoreCase);
         public bool Enabled { get; set; } = true;
     }
 
@@ -32,7 +33,14 @@ public sealed class SecurityAccounts
         _groups.Add("Administrators", new("Administrators", "S-1-5-32-544"));
         var system = new Account(new("SYSTEM", "S-1-5-18"));
         system.Groups.Add("Administrators");
-        system.Privileges.UnionWith(["SeDebugPrivilege", "SeImpersonatePrivilege", "SeAssignPrimaryTokenPrivilege"]);
+        system.Privileges.UnionWith(["SeAuditPrivilege", "SeCreateGlobalPrivilege", "SeCreatePagefilePrivilege",
+            "SeCreatePermanentPrivilege", "SeDebugPrivilege", "SeImpersonatePrivilege", "SeIncreaseBasePriorityPrivilege",
+            "SeLockMemoryPrivilege", "SeProfileSingleProcessPrivilege", "SeTcbPrivilege"]);
+        system.DisabledPrivileges.UnionWith(["SeAssignPrimaryTokenPrivilege", "SeBackupPrivilege", "SeCreateTokenPrivilege",
+            "SeIncreaseQuotaPrivilege", "SeLoadDriverPrivilege", "SeManageVolumePrivilege", "SeRestorePrivilege",
+            "SeSecurityPrivilege", "SeShutdownPrivilege", "SeSystemEnvironmentPrivilege", "SeSystemtimePrivilege",
+            "SeTakeOwnershipPrivilege", "SeUndockPrivilege"]);
+        system.Privileges.UnionWith(system.DisabledPrivileges);
         _users.Add("SYSTEM", system);
     }
 
@@ -168,7 +176,10 @@ public sealed class SecurityAccounts
         {
             var u = RequireUser(user);
             if (!u.Enabled) throw new UnauthorizedAccessException("account is disabled");
-            return new(u.Principal, u.Groups.Select(g => _groups[g]).Concat([_groups["Everyone"], _groups["Authenticated Users"]]), u.Privileges);
+            var token = new AccessToken(u.Principal,
+                u.Groups.Select(g => _groups[g]).Concat([_groups["Everyone"], _groups["Authenticated Users"]]), u.Privileges);
+            foreach (var privilege in u.DisabledPrivileges) token.SetPrivilegeAttributes(privilege, 0);
+            return token;
         }
     }
 }

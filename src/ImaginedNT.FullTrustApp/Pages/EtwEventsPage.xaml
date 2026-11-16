@@ -1,0 +1,12 @@
+<Page
+    x:Class="ImaginedNT.FullTrustApp.Pages.EtwEventsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Padding="8" RowSpacing="8">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <TextBlock x:Name="SessionSummary" FontSize="18" FontWeight="SemiBold" Text="ETW 尚未启动" />
+        <TextBlock x:Name="ProviderSummary" Grid.Row="1" Opacity="0.75" />
+        <ListView x:Name="EventList" Grid.Row="2" FontFamily="Consolas" SelectionMode="None"
+                  ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollMode="Enabled" />
+    </Grid>
+</Page>

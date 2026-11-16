@@ -122,8 +122,9 @@ public static class ProcessInformationApis
     }
 
     [VirtualApi("kernel32.dll", "GetPriorityClass", ApiCategory.Process, "kernelbase!GetPriorityClass")]
-    private static ulong GetPriorityClass(ApiCallContext ctx) => GetProcessInformation(ctx, ctx.Arg(0)) is null
-        ? BoolResult(ctx, false, Win32Error.InvalidHandle) : 0x20;
+    private static ulong GetPriorityClass(ApiCallContext ctx) => GetProcessInformation(ctx, ctx.Arg(0)) is { } p
+        ? p.PriorityClass switch { 1 => 0x40u, 3 => 0x80u, 4 => 0x100u, 5 => 0x4000u, 6 => 0x8000u, _ => 0x20u }
+        : BoolResult(ctx, false, Win32Error.InvalidHandle);
 
     [VirtualApi("kernel32.dll", "ProcessIdToSessionId", ApiCategory.Process, "kernelbase!ProcessIdToSessionId")]
     private static ulong ProcessIdToSessionId(ApiCallContext ctx)

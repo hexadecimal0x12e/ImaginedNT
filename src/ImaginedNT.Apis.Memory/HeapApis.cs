@@ -187,17 +187,7 @@ public static class HeapApis
         ctx.SetLastError(Win32Error.NotEnoughMemory);
         var flags = ctx.Arg32(1) | (ctx.Process.FindHeap(ctx.Arg(0))?.Options ?? 0);
         if ((flags & 4) == 0 || ctx.ReturnAddressSlot == 0) return 0;
-        // Raise HEAP_GENERATE_EXCEPTIONS only after the managed dispatcher returns, so guest
-        // SEH never unwinds through a CLR callback. Restore the original API return address.
-        var raise = ctx.Runtime.NativeApis.Resolve("ntdll.dll", "RtlRaiseStatus", null, out _);
-        if (raise == 0) return 0;
-        ctx.Write(ctx.ReturnAddressSlot, ctx.Runtime.Thunks.RegisterEntryStub([
-            0x48, 0xB8, .. BitConverter.GetBytes(ctx.ReturnAddress), // mov rax, return address
-            0x50,                                                // push rax
-            0xB9, .. BitConverter.GetBytes(NtStatus.NoMemory),     // mov ecx, STATUS_NO_MEMORY
-            0x48, 0xB8, .. BitConverter.GetBytes(raise),            // mov rax, RtlRaiseStatus
-            0xFF, 0xE0                                           // jmp rax
-        ]));
+        RaiseStatusAfterReturn(ctx, NtStatus.NoMemory);
         return 0;
     }
 
@@ -275,6 +265,8 @@ public static class HeapApis
 
     private static bool Flags(ApiCallContext ctx, uint flags, uint allowed)
     {
+        // HEAP_MAKE_TAG_FLAGS 的高位是分配标签，不是额外的堆操作。
+        if (ctx.Name is "RtlAllocateHeap" or "RtlReAllocateHeap" or "RtlFreeHeap") allowed |= 0x3FFC0000;
         if ((flags & ~allowed) == 0) return true;
         ctx.SetLastError((flags & 4) != 0 ? Win32Error.NotSupported : Win32Error.InvalidParameter);
         ctx.Runtime.Trace.Warn($"{ctx.Name}: unsupported heap flags 0x{flags:X}", ctx.Process.Id, ctx.Thread.Id);

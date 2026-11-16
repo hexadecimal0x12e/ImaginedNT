@@ -86,6 +86,12 @@ public sealed class RuntimeOptions
     /// <summary>默认沙箱根目录的宿主路径；未指定时在当前宿主目录下按来宾进程 ID 创建沙箱路径。</summary>
     public string? SandboxRoot { get; set; }
 
+    /// <summary>完整 Windows 安装的根目录；系统 DLL、API Set 和系统调用表均来自此安装。</summary>
+    public string? WindowsInstallationRoot { get; set; }
+
+    /// <summary>安装模式下注册表的可写副本目录；源安装的 hive 不会被覆盖。</summary>
+    public string? RegistryOverlayRoot { get; set; }
+
     /// <summary>来宾盘符到宿主目录及模拟卷信息的映射；C: 默认使用 SandboxRoot。</summary>
     public Dictionary<char, Io.VirtualDriveOptions> Drives { get; set; } = new();
 

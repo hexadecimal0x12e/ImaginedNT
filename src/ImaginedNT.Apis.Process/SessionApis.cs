@@ -9,6 +9,13 @@ public static class SessionApis
     [VirtualApi("kernel32.dll", "WTSGetActiveConsoleSessionId", ApiCategory.Process, "kernelbase!WTSGetActiveConsoleSessionId")]
     private static ulong WTSGetActiveConsoleSessionId(ApiCallContext ctx) => ctx.Runtime.ActiveConsoleSessionId ?? uint.MaxValue;
 
+    [VirtualApi("kernelbase.dll", "WTSGetServiceSessionId", ApiCategory.Process)]
+    [VirtualApi("ntdll.dll", "RtlGetCurrentServiceSessionId", ApiCategory.Process)]
+    private static ulong WTSGetServiceSessionId(ApiCallContext ctx) => 0;
+
+    [VirtualApi("ntdll.dll", "RtlGetActiveConsoleId", ApiCategory.Process)]
+    private static ulong RtlGetActiveConsoleId(ApiCallContext ctx) => ctx.Runtime.ActiveConsoleSessionId ?? uint.MaxValue;
+
     [VirtualApi("wtsapi32.dll", "WTSEnumerateSessionsW", ApiCategory.Process)]
     [VirtualApi("wtsapi32.dll", "WTSEnumerateSessionsA", ApiCategory.Process)]
     private static ulong WTSEnumerateSessions(ApiCallContext ctx)

@@ -94,11 +94,12 @@ public sealed partial class VirtualWindowsSession : Window
             _credentialState = selected?.State;
         }
         var setup = _session?.System.NeedsAccount == true && selected?.State == VirtualSessionState.SignedOut;
+        var native = _session?.System.UsesWindowsImages == true;
         var desktop = _session?.Windows.DisplayDesktop;
         var signedIn = selected is { State: VirtualSessionState.Active, ShellId: not null };
         var inputDesktop = runtime?.ActiveConsoleSessionId is uint id ? runtime.WindowStations.GetInputDesktop(id) : null;
         var secure = selected is null || (desktop == inputDesktop && selected.State != VirtualSessionState.Active);
-        LogonPanel.Visibility = secure ? Visibility.Visible : Visibility.Collapsed;
+        LogonPanel.Visibility = secure && !native ? Visibility.Visible : Visibility.Collapsed;
         LogonStatus.Text = selected?.State switch
         {
             VirtualSessionState.Locked => $"{selected.UserName} 已锁定",
@@ -117,6 +118,9 @@ public sealed partial class VirtualWindowsSession : Window
         CreateUserButton.IsEnabled = !_busy && setup;
         AddUserButton.IsEnabled = !_busy && selected is not null && _session?.System.CanManageUsers(selected.Id) == true;
         if (selected?.State == VirtualSessionState.Locked) UserInput.Text = selected.UserName;
+        SasButton.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
+        SasButton.IsEnabled = !_busy && native && secure && selected is not null;
+        LockButton.Visibility = SignOutButton.Visibility = AddUserButton.Visibility = native ? Visibility.Collapsed : Visibility.Visible;
         LockButton.IsEnabled = !_busy && signedIn;
         SignOutButton.IsEnabled = !_busy && (selected?.State is VirtualSessionState.Active or VirtualSessionState.Locked or VirtualSessionState.SigningOut);
         RunButton.IsEnabled = !_busy && signedIn && desktop == inputDesktop;
@@ -221,6 +225,12 @@ public sealed partial class VirtualWindowsSession : Window
     private async void OnLock(object sender, RoutedEventArgs args)
     {
         if (Selected is { } selected) await ExecuteAsync("锁定虚拟会话", s => s.System.LockAsync(selected.Id));
+    }
+
+    private void OnSendCtrlAltDelete(object sender, RoutedEventArgs args)
+    {
+        if (Compositor.SendCtrlAltDelete())
+            _session?.Runtime.Trace.Info("sent virtual Ctrl+Alt+Delete to the secure desktop");
     }
 
     private async void OnSignOut(object sender, RoutedEventArgs args)

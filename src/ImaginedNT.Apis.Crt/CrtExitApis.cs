@@ -1,4 +1,5 @@
 using ImaginedNT.Core.Runtime;
+using ImaginedNT.Core.Pe;
 
 namespace ImaginedNT.Apis.Crt;
 
@@ -25,6 +26,9 @@ public static partial class CrtExitApis
     private static ulong Exit(ApiCallContext ctx)
     {
         var name = ctx.Name.StartsWith("_o_", StringComparison.Ordinal) ? ctx.Name[3..] : ctx.Name;
+        ctx.Runtime.Trace.Emit(ImaginedNT.Core.Diagnostics.TraceKind.Process,
+            $"CRT {name} requested: code=0x{ctx.Arg32(0):X8}, caller=0x{ctx.ReturnAddress:X16}; running exit cleanup",
+            ctx.Process.Id, ctx.Thread.Id);
         if (name == "exit") CrtProcessState.RunExitCallbacks(ctx, false);
         else if (name == "quick_exit") CrtProcessState.RunExitCallbacks(ctx, true);
         return unchecked((uint)ctx.Process.RequestProcessExit(ctx.ArgInt32(0), ctx));
@@ -45,21 +49,22 @@ public static partial class CrtExitApis
 internal sealed partial class CrtProcessState
 {
     private readonly object _exitCallbacksGate = new();
-    private readonly List<ulong> _exitCallbacks = new();
-    private readonly List<ulong> _quickExitCallbacks = new();
-    private ulong _threadLocalExitCallback;
+    private readonly record struct ExitCallback(ulong Address, PeMappedImage? Module);
+    private readonly List<ExitCallback> _exitCallbacks = new();
+    private readonly List<ExitCallback> _quickExitCallbacks = new();
+    private ExitCallback _threadLocalExitCallback;
 
     internal static ulong RegisterThreadLocalExitCallback(ApiCallContext ctx)
     {
         var state = States.GetValue(ctx.Process, static _ => new CrtProcessState());
         lock (state._exitCallbacksGate)
         {
-            if (state._threadLocalExitCallback != 0)
+            if (state._threadLocalExitCallback.Address != 0)
             {
                 ctx.Runtime.Trace.Warn($"{ctx.Name}: thread-local exit callback already registered", ctx.Process.Id, ctx.Thread.Id);
                 return ctx.FailFast(7);
             }
-            state._threadLocalExitCallback = ctx.Arg(0);
+            state._threadLocalExitCallback = new(ctx.Arg(0), ctx.Process.FindModule(ctx.Arg(0)));
             return 0;
         }
     }
@@ -70,7 +75,7 @@ internal sealed partial class CrtProcessState
         {
             var state = States.GetValue(ctx.Process, static _ => new CrtProcessState());
             lock (state._exitCallbacksGate)
-                (quick ? state._quickExitCallbacks : state._exitCallbacks).Add(ctx.Arg(0));
+                (quick ? state._quickExitCallbacks : state._exitCallbacks).Add(new(ctx.Arg(0), ctx.Process.FindModule(ctx.Arg(0))));
             return 0;
         }
         catch (OutOfMemoryException ex)
@@ -85,20 +90,32 @@ internal sealed partial class CrtProcessState
         if (!States.TryGetValue(ctx.Process, out var state)) return;
         lock (state._exitCallbacksGate)
         {
-            if (!quick && state._threadLocalExitCallback != 0)
+            if (!quick && IsExitCallbackLoaded(ctx, state._threadLocalExitCallback))
             {
-                if (ctx.Thread.IsManagedHosted) ctx.Thread.InvokeGuest(state._threadLocalExitCallback, [0, 0, 0]);
-                else ((delegate* unmanaged<nint, uint, nint, void>)(nint)state._threadLocalExitCallback)(0, 0, 0);
+                var callback = state._threadLocalExitCallback.Address;
+                state._threadLocalExitCallback = default;
+                if (ctx.Thread.IsManagedHosted) ctx.Thread.InvokeGuest(callback, [0, 0, 0]);
+                else ((delegate* unmanaged<nint, uint, nint, void>)(nint)callback)(0, 0, 0);
             }
             var callbacks = quick ? state._quickExitCallbacks : state._exitCallbacks;
             while (callbacks.Count != 0)
             {
-                var fn = callbacks[^1];
+                var callback = callbacks[^1];
                 callbacks.RemoveAt(callbacks.Count - 1);
-                if (fn == 0) continue;
+                if (!IsExitCallbackLoaded(ctx, callback)) continue;
+                var fn = callback.Address;
                 if (ctx.Thread.IsManagedHosted) ctx.Thread.InvokeGuest(fn, []);
                 else ((delegate* unmanaged<void>)(nint)fn)();
             }
         }
+    }
+
+    private static bool IsExitCallbackLoaded(ApiCallContext ctx, ExitCallback callback)
+    {
+        if (callback.Address == 0) return false;
+        if (callback.Module is null || ReferenceEquals(ctx.Process.FindModule(callback.Address), callback.Module)) return true;
+        ctx.Runtime.Trace.Warn($"discarding exit callback from unloaded {callback.Module.Image.FileName}+0x{callback.Address - callback.Module.BaseAddress:X}",
+            ctx.Process.Id, ctx.Thread.Id);
+        return false;
     }
 }

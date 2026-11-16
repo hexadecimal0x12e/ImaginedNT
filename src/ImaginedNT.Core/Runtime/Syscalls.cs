@@ -92,6 +92,9 @@ public sealed class SyscallDispatcher
 
     public int Count => _handlers.Count;
 
+    internal bool TryGetSystemCallName(uint number, out string name) => _runtime.Installation is { } installation
+        ? installation.TryGetSyscall(number, out name) : NativeSyscallMap.TryGetName(number, out name);
+
     public void Register(uint number, string name, SyscallHandler handler)
     {
         if (!_handlers.TryAdd(number, (name, handler)))
@@ -101,15 +104,15 @@ public sealed class SyscallDispatcher
     public uint Dispatch(uint number, ulong[] args, ulong returnAddress, out ulong result, ulong returnAddressSlot = 0)
     {
         result = 0;
-        if (!_handlers.TryGetValue(number, out var entry))
+        if (!_handlers.TryGetValue(number, out var entry) || _runtime.Installation is not null)
         {
-            // Not one of our private virtual numbers: ask the host build's ntdll which real
-            // Nt* syscall this is, then run the matching managed implementation.
-            if (NativeSyscallMap.TryGetName(number, out var nativeName))
+            // Installation numbers take precedence over sample syscalls, including win32k's 0x1000 range.
+            if (TryGetSystemCallName(number, out var nativeName))
             {
-                var status = _runtime.DispatchManagedByName("ntdll", nativeName, args, returnAddress, out result, returnAddressSlot);
+                var module = _runtime.Installation is not null && number >= 0x1000 ? "win32u" : "ntdll";
+                var status = _runtime.DispatchManagedByName(module, nativeName, args, returnAddress, out result, returnAddressSlot);
                 _runtime.Trace.Emit(TraceKind.Syscall,
-                    $"syscall 0x{number:X} {nativeName} (host number) -> 0x{result:X} status=0x{status:X} caller=0x{returnAddress:X16}",
+                    $"syscall 0x{number:X} {nativeName} -> 0x{result:X} status=0x{status:X} caller=0x{returnAddress:X16}",
                     _runtime.GetCurrentThread()?.Process.Id ?? 0);
                 return status;
             }

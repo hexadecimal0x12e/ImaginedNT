@@ -1,3 +1,5 @@
+using ImaginedNT.Core.Pe;
+
 namespace ImaginedNT.Core.Runtime;
 
 // Guest threads currently have one fiber each; indices belong to the virtual process.
@@ -5,21 +7,22 @@ internal sealed class FiberLocalStorage
 {
     private readonly Dictionary<uint, Slot> _slots = new();
 
-    private sealed class Slot(ulong callback)
+    private sealed class Slot(ulong callback, PeMappedImage? module)
     {
         public readonly ulong Callback = callback;
+        public readonly PeMappedImage? Module = module;
         public readonly Dictionary<ImaginedThread, ulong> Values = new();
         public bool Freeing;
     }
 
-    internal uint Allocate(ulong callback)
+    internal uint Allocate(ulong callback, PeMappedImage? module)
     {
         lock (_slots)
         {
             for (uint i = 0; i < 4080; i++)
             {
                 if (_slots.ContainsKey(i)) continue;
-                _slots.Add(i, new Slot(callback));
+                _slots.Add(i, new Slot(callback, module));
                 return i;
             }
             return uint.MaxValue;
@@ -61,7 +64,7 @@ internal sealed class FiberLocalStorage
         }
         try
         {
-            foreach (var value in values) InvokeCallback(thread, slot.Callback, value);
+            foreach (var value in values) InvokeCallback(thread, slot, value);
         }
         finally
         {
@@ -72,21 +75,28 @@ internal sealed class FiberLocalStorage
 
     internal void ReleaseThread(ImaginedThread thread)
     {
-        var callbacks = new List<(ulong Callback, ulong Value)>();
+        var callbacks = new List<(Slot Slot, ulong Value)>();
         lock (_slots)
         {
             foreach (var slot in _slots.Values)
             {
                 if (slot.Values.Remove(thread, out var value) && slot.Callback != 0)
-                    callbacks.Add((slot.Callback, value));
+                    callbacks.Add((slot, value));
             }
         }
-        foreach (var (callback, value) in callbacks) InvokeCallback(thread, callback, value, true);
+        foreach (var (slot, value) in callbacks) InvokeCallback(thread, slot, value, true);
     }
 
-    private static unsafe void InvokeCallback(ImaginedThread thread, ulong callback, ulong value, bool exiting = false)
+    private static unsafe void InvokeCallback(ImaginedThread thread, Slot slot, ulong value, bool exiting = false)
     {
+        var callback = slot.Callback;
         if (callback == 0 || value == 0) return;
+        if (slot.Module is not null && !ReferenceEquals(thread.Process.FindModule(callback), slot.Module))
+        {
+            thread.Process.Trace.Warn($"discarding FLS callback from unloaded {slot.Module.Image.FileName}+0x{callback - slot.Module.BaseAddress:X}",
+                thread.Process.Id, thread.Id);
+            return;
+        }
         if (thread.IsManagedHosted) thread.InvokeGuest(callback, [value], exiting);
         else ((delegate* unmanaged<ulong, void>)(nint)callback)(value);
     }

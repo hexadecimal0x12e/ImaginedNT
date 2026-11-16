@@ -13,6 +13,7 @@
             <NavigationViewItem Content="虚拟文件系统" Tag="files" Icon="Folder" />
             <NavigationViewItem Content="注册表" Tag="registry" Icon="Library" />
             <NavigationViewItem Content="运行日志" Tag="logs" Icon="Message" />
+            <NavigationViewItem Content="事件记录器" Tag="events" Icon="Calendar" />
             <NavigationViewItem Content="文件系统设置" Tag="sandbox" Icon="Volume" />
             <NavigationViewItem Content="运行时设置" Tag="settings" Icon="Setting" />
         </NavigationView.MenuItems>

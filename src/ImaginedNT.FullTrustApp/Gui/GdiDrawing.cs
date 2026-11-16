@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using ImaginedNT.AppShared.Gui;
 using ImaginedNT.Core.Runtime;
 
@@ -184,6 +185,26 @@ internal sealed class GdiDrawing(WindowManager windows) : IWindowDrawing, IDispo
 
 internal static class GdiApis
 {
+    private static readonly ConditionalWeakTable<ImaginedRuntime, HashSet<int>> UnsupportedEscapes = new();
+
+    [VirtualApi("win32u.dll", "NtGdiExtEscape", ApiCategory.Gui)]
+    private static ulong ExtEscape(ApiCallContext c)
+    {
+        var escapes = UnsupportedEscapes.GetOrCreateValue(c.Runtime);
+        lock (escapes)
+            if (escapes.Add(c.ArgInt32(3))) c.Runtime.Trace.Warn($"GDI escape unsupported: code=0x{c.Arg32(3):X}, input={c.Arg32(4)}, output={c.Arg32(6)}", c.Process.Id, c.Thread.Id);
+        c.SetLastError(50);
+        return 0;
+    }
+
+    [VirtualApi("gdi32.dll", "GdiDllInitialize", ApiCategory.Gui, "gdi32full!GdiDllInitialize")]
+    private static ulong GdiDllInitialize(ApiCallContext c)
+    {
+        if (!GuiLibrary.TryGetManager(c.Runtime, out var manager) || manager?.Drawing is null) return 0xC0000001;
+        if (c.Arg32(1) == 1) c.Runtime.Trace.Info("GDI client connected to the virtual compositor", c.Process.Id, c.Thread.Id);
+        return 0;
+    }
+
     private static GdiDrawing Drawing(ApiCallContext ctx) => (GdiDrawing)GuiLibrary.GetManager(ctx.Runtime).Drawing!;
 
     [VirtualApi("user32.dll", "GetDC", ApiCategory.Gui)]

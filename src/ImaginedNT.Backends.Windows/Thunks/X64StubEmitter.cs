@@ -127,14 +127,36 @@ public static class X64StubEmitter
         return c.ToArray();
     }
 
-    public static byte[] EmitGuestExceptionHandler(ulong landingAddress, ulong unwindAddress)
+    public static byte[] EmitGuestExceptionHandler(ulong landingAddress, ulong unwindAddress, ulong imageRanges)
     {
-        var c = new CodeWriter(112);
+        var c = new CodeWriter(224);
         c.Raw(0x48, 0x83, 0xEC, 0x38);                   // sub rsp, 0x38
-        c.Raw(0xF6, 0x41, 0x04, 0x06, 0x75, 0x53);       // ignore unwind/exit-unwind dispatches
-        c.Raw(0x81, 0x39, 0x63, 0x73, 0x6D, 0xE0, 0x75, 0x4B); // only MSVC C++ exceptions
+        c.Raw(0xF6, 0x41, 0x04, 0x06);                  // ignore unwind/exit-unwind dispatches
+        var unwinding = c.RelativeJump(0x0F, 0x85);
+        c.Raw(0x8B, 0x01, 0x3D, 0x63, 0x73, 0x6D, 0xE0);
+        var cpp = c.RelativeJump(0x0F, 0x84);
+        c.Raw(0x3D, 0x05, 0x00, 0x00, 0xC0);            // STATUS_ACCESS_VIOLATION
+        var other = c.RelativeJump(0x0F, 0x85);
+        // A host fault inside a managed API callback must never unwind through CLR frames.
+        c.Raw(0x48, 0x8B, 0x41, 0x10, 0x49, 0xBA);     // rax = exception address; r10 = image ranges
+        c.U64(imageRanges);
+        c.Raw(0x4D, 0x8B, 0x1A, 0x49, 0x83, 0xC2, 8); // r11 = count; r10 = first range
+        var loop = c.Length;
+        c.Raw(0x4D, 0x85, 0xDB);
+        var exhausted = c.RelativeJump(0x0F, 0x84);
+        c.Raw(0x49, 0x3B, 0x02);                         // cmp rax, [r10]
+        var below = c.RelativeJump(0x0F, 0x82);
+        c.Raw(0x49, 0x3B, 0x42, 8);                     // cmp rax, [r10+8]
+        var hit = c.RelativeJump(0x0F, 0x82);
+        c.PatchRelative(below, c.Length);
+        c.Raw(0x49, 0x83, 0xC2, 16, 0x49, 0xFF, 0xCB); // next range
+        var repeat = c.RelativeJump(0xE9);
+        c.PatchRelative(repeat, loop);
+        c.PatchRelative(cpp, c.Length);
+        c.PatchRelative(hit, c.Length);
         c.Raw(0x4C, 0x8B, 0x92, 0x20, 0x01, 0x00, 0x00); // mov r10, [rdx+0x120] (fault output)
-        c.Raw(0x4D, 0x85, 0xD2, 0x74, 0x3F);             // test r10, r10; jz search
+        c.Raw(0x4D, 0x85, 0xD2);
+        var noOutput = c.RelativeJump(0x0F, 0x84);
         c.Raw(0x8B, 0x01, 0x41, 0x89, 0x02);             // record exception code
         c.Raw(0x48, 0x8B, 0x41, 0x10, 0x49, 0x89, 0x42, 0x08); // record exception address
         c.Raw(0x49, 0x8B, 0x41, 0x28, 0x48, 0x89, 0x44, 0x24, 0x20); // context = DispatcherContext.ContextRecord
@@ -145,6 +167,7 @@ public static class X64StubEmitter
         c.Raw(0x45, 0x31, 0xC9, 0x48, 0xB8);             // r9 = return value (0)
         c.U64(unwindAddress);
         c.Raw(0xFF, 0xD0, 0xCC);                         // RtlUnwindEx does not return here
+        foreach (var branch in new[] { unwinding, other, exhausted, noOutput }) c.PatchRelative(branch, c.Length);
         c.Raw(0xB8, 1, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3); // ExceptionContinueSearch
         return c.ToArray();
     }
@@ -343,6 +366,20 @@ public static class X64StubEmitter
         {
             var u = unchecked((uint)value);
             for (var i = 0; i < 4; i++) _bytes.Add((byte)(u >> (i * 8)));
+        }
+
+        public int RelativeJump(params byte[] opcode)
+        {
+            Raw(opcode);
+            var position = Length;
+            I32(0);
+            return position;
+        }
+
+        public void PatchRelative(int position, int target)
+        {
+            var bytes = BitConverter.GetBytes(target - position - 4);
+            for (var i = 0; i < 4; i++) _bytes[position + i] = bytes[i];
         }
 
         public byte[] ToArray() => _bytes.ToArray();

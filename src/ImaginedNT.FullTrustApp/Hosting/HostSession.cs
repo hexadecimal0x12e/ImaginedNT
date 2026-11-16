@@ -34,10 +34,18 @@ internal sealed class HostSession : IAsyncDisposable
         options.StandardOutput = _output;
         options.StandardError = _output;
         Runtime = new ImaginedRuntime(options, BuiltinApis.Assemblies.Append(typeof(WindowApis).Assembly).Append(typeof(GdiApis).Assembly).ToArray());
+        if (Runtime.Options.WindowsInstallationRoot is { } root &&
+            File.Exists(Path.Combine(root, "Windows", "System32", "logoncontroller.dll")))
+        {
+            Runtime.Com.RegisterGuestOnlyClass(new Guid("e76c5d5b-7ad9-4496-9efd-dfa08ec700bb"), "logoncontroller.dll");
+            Runtime.Trace.Info("registered guest LogonUI COM server: logoncontroller.dll");
+        }
         Windows = GuiLibrary.Attach(Runtime, new WindowManager(Runtime, useLightTheme: true, respectWindowBorderStyle: true));
         Drawing = new GdiDrawing(Windows);
         Windows.Drawing = Drawing;
         System = new VirtualWindowsSystem(Runtime);
+        Runtime.Trace.Info($"host session ready: source={Runtime.Options.WindowsInstallationRoot}, registry={Runtime.Options.RegistryOverlayRoot}, " +
+            $"trace={Runtime.Trace.FilePath}, syscalls={Runtime.Options.InterceptSyscalls}, hostDlls={Runtime.Options.PreferHostSystemDlls}, strictImports={Runtime.Options.FailOnUnresolvedImport}");
     }
 
     public string ReadOutput() => _output.Drain();
@@ -52,7 +60,7 @@ internal sealed class HostSession : IAsyncDisposable
     private async Task<ProcessExitInfo> RunCoreAsync(string image, string arguments)
     {
         await System.StartAsync();
-        if (System.IsStopping || !Runtime.Options.ExecuteImage) return await _idle.Task;
+        if (System.IsStopping || !Runtime.Options.ExecuteImage || string.IsNullOrWhiteSpace(image)) return await _idle.Task;
         try { await RunStartupProcessAsync(image, arguments); }
         catch (OperationCanceledException) when (System.IsStopping) { }
         catch (Exception ex) { AppRuntime.ReportError("启动初始来宾程序", ex); }
@@ -109,6 +117,7 @@ internal sealed class HostSession : IAsyncDisposable
 
     private async Task StopCoreAsync()
     {
+        _log.Info("host session stopping");
         System.BeginStop();
         _input.Complete();
         _idle.TrySetResult(new ProcessExitInfo(0, false, TimeSpan.Zero));
@@ -126,6 +135,7 @@ internal sealed class HostSession : IAsyncDisposable
             try { await _run; }
             catch (OperationCanceledException) { }
             catch (Exception ex) { _log.Error($"guest failed: {ex}"); }
+        _log.Info("host session stopped");
     }
 
     public async ValueTask DisposeAsync()

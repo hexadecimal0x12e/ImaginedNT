@@ -14,8 +14,8 @@ public static class NtStatus
     public const uint WaitTimeout = 0x00000102;
     public const uint Pending = 0x00000103;
     public const uint MoreEntries = 0x00000105;
-    public const uint NotAllAssigned = 0x0000010A;
-    public const uint SomeNotMapped = 0x0000010B;
+    public const uint NotAllAssigned = 0x00000106;
+    public const uint SomeNotMapped = 0x00000107;
 
     public const uint NotImplemented = 0xC0000002;
     public const uint InvalidInfoClass = 0xC0000003;
@@ -28,10 +28,13 @@ public static class NtStatus
     public const uint NoMemory = 0xC0000017;
     public const uint AlreadyCommitted = 0xC0000018;
     public const uint AccessDenied = 0xC0000022;
+    public const uint BadImpersonationLevel = 0xC00000A5;
+    public const uint ServerSidMismatch = 0xC00002A0;
     public const uint BufferTooSmall = 0xC0000023;
     public const uint ObjectTypeMismatch = 0xC0000024;
     public const uint NotCommitted = 0xC0000026;
     public const uint InvalidImageFormat = 0xC000007B;
+    public const uint InvalidSecurityDescriptor = 0xC0000079;
     public const uint InsufficientResources = 0xC000009A;
     public const uint InvalidLockSequence = 0xC00001AD;
     public const uint FileLockConflict = 0xC0000054;

@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
 using ImaginedNT.Core.Io;
 using ImaginedNT.AppShared.Settings;
 using ImaginedNT.Core.Diagnostics;
@@ -8,6 +10,7 @@ namespace ImaginedNT.FullTrustApp.Hosting;
 
 internal static class AppRuntime
 {
+    internal const string DefaultWindowsRoot = @"D:\code\playground\ImaginedNT\OSRoot";
     private static readonly string ConfigPath;
     private static Task? _stop;
     private static Task? _shutdown;
@@ -36,8 +39,10 @@ internal static class AppRuntime
         var data = Microsoft.Windows.Storage.ApplicationData.GetDefault().LocalPath;
         Directory.CreateDirectory(data);
         Log = new TraceLog(filePath: Path.Combine(data, "app.jsonl"));
+        Log.Info($"application start: hostPid={Environment.ProcessId}, framework={System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}, " +
+            $"hostOS={Environment.OSVersion}, architecture={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}, base={AppContext.BaseDirectory}");
         ConfigPath = Path.Combine(data, "sandbox-drives.json");
-        SandboxRoot = Path.Combine(data, "sandbox");
+        SandboxRoot = DefaultWindowsRoot;
         LoadConfig();
         Settings = new RuntimeSettings(Path.Combine(data, "runtime-settings.json"), Log, () => new RuntimeOptions
         {
@@ -56,8 +61,12 @@ internal static class AppRuntime
                 ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(ConfigPath)) ?? []
                 : new Dictionary<string, string>();
             foreach (var p in map.Where(p => p.Key.StartsWith("yaml:") && p.Key.Length == 6)) DriveYaml[p.Key[5]] = p.Value;
+            if (!map.ContainsKey("windowsSourceConfigured"))
+            {
+                map["C"] = DefaultWindowsRoot;
+                DriveYaml.Remove('C');
+            }
             if (map.TryGetValue("C", out var root)) SandboxRoot = root;
-            else if (!DriveYaml.ContainsKey('C')) DriveYaml['C'] = Path.Combine(AppContext.BaseDirectory, "Assets", "rootfs.yaml");
             if (map.TryGetValue("rootProcess", out var image) && !string.IsNullOrWhiteSpace(image)) RootProcessPath = image;
             if (map.TryGetValue("rootArguments", out var arguments)) RootProcessArguments = arguments;
             foreach (var p in map.Where(p => p.Key != "C"))
@@ -76,6 +85,7 @@ internal static class AppRuntime
         var root = Path.GetFullPath(SandboxRoot.Trim());
         var mappings = Drives.ToDictionary(p => p.Key.ToString(), p => p.Value);
         mappings["C"] = root;
+        mappings["windowsSourceConfigured"] = "true";
         mappings["rootProcess"] = rootProcessPath ?? RootProcessPath;
         mappings["rootArguments"] = rootProcessArguments ?? RootProcessArguments;
         foreach (var p in DriveYaml) mappings[$"yaml:{p.Key}"] = p.Value;
@@ -116,14 +126,29 @@ internal static class AppRuntime
                 options.Drives[p.Key] = table.Options with { MapTablePath = p.Value };
                 if (p.Key == 'C') options.SandboxRoot = table.Options.HostDirectory;
             }
-            EnsureSamples();
-            var image = !options.ExecuteImage ? "" : Path.IsPathFullyQualified(imagePath) ? Path.GetFullPath(imagePath)
+            if (!DriveYaml.ContainsKey('C') && (SandboxRoot.Equals(DefaultWindowsRoot, StringComparison.OrdinalIgnoreCase) ||
+                File.Exists(Path.Combine(SandboxRoot, "Windows", "System32", "winlogon.exe"))))
+                options.WindowsInstallationRoot = Path.GetFullPath(SandboxRoot);
+            if (options.WindowsInstallationRoot is not null)
+            {
+                options.WindowsInstallationRoot = Path.GetFullPath(options.WindowsInstallationRoot);
+                options.SandboxRoot = options.WindowsInstallationRoot;
+                var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(options.WindowsInstallationRoot.ToUpperInvariant())))[..16];
+                options.RegistryOverlayRoot ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ImaginedNT", "Windows", key, "registry");
+            }
+            if (options.WindowsInstallationRoot is null) EnsureSamples();
+            else if (imagePath == Path.Combine(AppContext.BaseDirectory, "conhost.exe")) imagePath = "";
+            var image = !options.ExecuteImage || imagePath.Length == 0 ? "" : Path.IsPathFullyQualified(imagePath) ? Path.GetFullPath(imagePath)
                 : DriveYaml.ContainsKey('C') ? imagePath
                 : Path.GetFullPath(imagePath, SandboxRoot);
+            Log.Info($"runtime start requested: root={options.SandboxRoot}, source={options.WindowsInstallationRoot}, " +
+                $"registry={options.RegistryOverlayRoot}, trace={options.TraceFile}, image={image}, execute={options.ExecuteImage}, policy={options.ImportPolicy}");
             session = new HostSession(options, Log);
             session.Runtime.BugChecked += message => BugChecked?.Invoke(message);
             Session = session;
-            Status = options.ExecuteImage ? $"运行中 · {Path.GetFileName(image)}" : "环境运行中";
+            Status = session.System.UsesWindowsImages ? "Windows 安装会话初始化中" :
+                options.ExecuteImage ? $"运行中 · {Path.GetFileName(image)}" : "环境运行中";
             Changed?.Invoke();
             var exit = await session.RunAsync(image, arguments);
             if (ReferenceEquals(Session, session) && !IsClosed)
@@ -133,8 +158,12 @@ internal static class AppRuntime
                 Changed?.Invoke();
             }
         }
-        catch (OperationCanceledException) when (IsStopping || IsClosed) { }
-        catch (Exception ex) { ReportError("启动或运行来宾", ex); }
+        catch (OperationCanceledException) when (IsStopping || IsClosed || session?.Runtime.IsBugChecked == true) { }
+        catch (Exception ex)
+        {
+            ReportUnhandled("runtime start/run", ex);
+            ReportError("启动或运行来宾", ex);
+        }
         finally
         {
             if (ReferenceEquals(Session, session) && !IsStopping) await StopAsync();
@@ -172,6 +201,17 @@ internal static class AppRuntime
     {
         Log.Error($"{action}: {ex}");
         SetMessage($"{action}失败：{ex.Message}");
+    }
+
+    internal static void ReportUnhandled(string source, Exception ex)
+    {
+        try
+        {
+            Log.Error($"unhandled exception: source={source}, hostPid={Environment.ProcessId}: {ex}");
+            Session?.Runtime.WriteDiagnostics(source);
+            Log.Flush();
+        }
+        catch { } // 保留原异常，诊断失败不能改变异常处理流程。
     }
 
     public static void Navigate(string page) => NavigationRequested?.Invoke(page);

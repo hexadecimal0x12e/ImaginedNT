@@ -1,4 +1,6 @@
 using System.Text;
+using System.Security.Principal;
+using ImaginedNT.Core.Security;
 using ImaginedNT.Core.Nt;
 using ImaginedNT.Core.Objects;
 using static ImaginedNT.Apis.ApiHelpers;
@@ -7,6 +9,41 @@ namespace ImaginedNT.Core.Runtime;
 
 public static class WindowStationApis
 {
+    [VirtualApi("user32.dll", "RegisterLogonProcess", ApiCategory.Gui)]
+    private static ulong RegisterLogonProcess(ApiCallContext c)
+    {
+        if (!c.Thread.EffectiveToken.IsSystem) return BoolResult(c, false, Win32Error.AccessDenied);
+        // Native clients can still read the host PID directly from TEB.ClientId.
+        var process = c.ArgInt32(0) == Environment.ProcessId ? c.Process : c.Runtime.GetProcessById(c.ArgInt32(0));
+        if (process is null || process.SessionId != c.Process.SessionId || process.IsTerminating)
+            return BoolResult(c, false, Win32Error.InvalidParameter);
+        var status = c.Runtime.Csr.RegisterLogonProcess(process, c.ArgBool(1));
+        return BoolResult(c, status == NtStatus.Success, Win32FromStatus(status));
+    }
+
+    [VirtualApi("win32u.dll", "NtUserSetWindowStationUser", ApiCategory.Gui)]
+    private static ulong SetWindowStationUser(ApiCallContext c) => Guard(c, () =>
+    {
+        if (!c.Thread.EffectiveToken.IsSystem) return Fail(c, Win32Error.AccessDenied);
+        var station = Get<WindowStationObject>(c, c.Arg(0));
+        if (station is null) return 0;
+        if (!c.Memory.IsReadable(c.Arg(1), 8) || (c.Arg(2) == 0) != (c.Arg32(3) == 0))
+            return Fail(c, Win32Error.InvalidParameter);
+        string? sid = null;
+        if (c.Arg(2) != 0)
+        {
+            if (c.Arg32(3) is < 8 or > 68 || !c.Memory.IsReadable(c.Arg(2), c.Arg32(3)))
+                return Fail(c, Win32Error.InvalidParameter);
+            var s = new SecurityIdentifier(c.ReadBytes(c.Arg(2), (int)c.Arg32(3)), 0);
+            if (s.BinaryLength != c.Arg32(3)) return Fail(c, Win32Error.InvalidParameter);
+            sid = s.Value;
+        }
+        station.UserAuthenticationId = c.Read<ulong>(c.Arg(1));
+        station.UserSid = sid;
+        c.Runtime.Trace.Info($"window station user updated: session={station.SessionId}, station={station.Name}", c.Process.Id, c.Thread.Id);
+        return 1;
+    });
+
     private const uint StationAccess = 0x000F037F;
     private const uint DesktopAccess = 0x000F01FF;
     private static WindowStationManager Manager(ApiCallContext ctx) => ctx.Runtime.WindowStations;
@@ -64,9 +101,85 @@ public static class WindowStationApis
     {
         if (attributes == 0) return false;
         if (ctx.Read<uint>(attributes) < 24) throw new ArgumentException("SECURITY_ATTRIBUTES");
-        if (ctx.Read<ulong>(attributes + 8) != 0) throw new UnauthorizedAccessException("Guest USER security descriptors are not supported.");
         return ctx.Read<uint>(attributes + 16) != 0;
     }
+
+    private static ResourceSecurity? ReadSecurity(ApiCallContext ctx, ulong descriptor, bool station)
+    {
+        if (descriptor == 0) return null;
+        if (ctx.Read<byte>(descriptor) != 1) throw new ArgumentException("SECURITY_DESCRIPTOR");
+        var control = ctx.Read<ushort>(descriptor + 2);
+        if ((control & 4) == 0) return null;
+        var acl = (control & 0x8000) != 0 ? ctx.Read<uint>(descriptor + 16) : ctx.Read<ulong>(descriptor + 32);
+        if (acl == 0) return null;
+        if ((control & 0x8000) != 0) acl += descriptor;
+        var size = ctx.Read<ushort>(acl + 2);
+        if (size < 8) throw new ArgumentException("ACL");
+        var rules = new List<AccessRule>();
+        var offset = 8u;
+        for (var i = 0; i < ctx.Read<ushort>(acl + 4); i++)
+        {
+            if (offset + 8 > size) throw new ArgumentException("ACE");
+            var ace = acl + offset;
+            var length = ctx.Read<ushort>(ace + 2);
+            if (length < 16 || offset + length > size) throw new ArgumentException("ACE");
+            var type = ctx.Read<byte>(ace);
+            if (type is not (0 or 1)) throw new ArgumentException("Unsupported USER ACE type.");
+            if ((ctx.Read<byte>(ace + 1) & 8) == 0)
+            {
+                var sid = new SecurityIdentifier(ctx.ReadBytes(ace + 8, length - 8), 0);
+                rules.Add(new(sid.Value, MapAccess(ctx.Read<uint>(ace + 4), station), type == 0));
+            }
+            offset += length;
+        }
+        return new(rules);
+    }
+
+    [VirtualApi("user32.dll", "SetUserObjectSecurity", ApiCategory.Security)]
+    private static ulong SetUserObjectSecurity(ApiCallContext ctx) => Guard(ctx, () =>
+    {
+        if (ctx.Arg(1) == 0 || ctx.Arg(2) == 0) return Fail(ctx, Win32Error.InvalidParameter);
+        var info = ctx.Read<uint>(ctx.Arg(1));
+        if (info == 0 || (info & ~0x14u) != 0) return Fail(ctx, Win32Error.NotSupported);
+        var status = ctx.Handles.TryGet(ctx.Arg(0), ((info & 4) != 0 ? 0x40000u : 0) |
+            ((info & 0x10) != 0 ? 0x80000u : 0), out var obj);
+        if (status != NtStatus.Success) return Fail(ctx, Win32FromStatus(status));
+        if (obj is not WindowStationObject && obj is not DesktopObject ||
+            (obj is WindowStationObject station ? station.SessionId : ((DesktopObject)obj!).SessionId) != ctx.Process.SessionId)
+            return Fail(ctx, Win32Error.InvalidHandle);
+        var security = (info & 4) != 0 ? ReadSecurity(ctx, ctx.Arg(2), obj is WindowStationObject) : null;
+        uint level = obj.IntegrityLevel, policy = obj.IntegrityPolicy;
+        if ((info & 0x10) != 0)
+        {
+            var descriptor = ctx.Arg(2);
+            if (ctx.Read<byte>(descriptor) != 1) return Fail(ctx, Win32Error.InvalidParameter);
+            var control = ctx.Read<ushort>(descriptor + 2);
+            var acl = (control & 0x8000) != 0 ? ctx.Read<uint>(descriptor + 12) : ctx.Read<ulong>(descriptor + 24);
+            if ((control & 0x10) == 0 || acl == 0) return Fail(ctx, Win32Error.InvalidParameter);
+            if ((control & 0x8000) != 0) acl += descriptor;
+            var size = ctx.Read<ushort>(acl + 2);
+            if (size < 8) return Fail(ctx, Win32Error.InvalidParameter);
+            var offset = 8u;
+            for (var i = 0; i < ctx.Read<ushort>(acl + 4); i++)
+            {
+                if (offset + 20 > size) return Fail(ctx, Win32Error.InvalidParameter);
+                var ace = acl + offset;
+                var length = ctx.Read<ushort>(ace + 2);
+                if (length != 20 || offset + length > size || ctx.Read<byte>(ace) != 0x11 ||
+                    ctx.Read<byte>(ace + 8) != 1 || ctx.Read<byte>(ace + 9) != 1 ||
+                    !ctx.ReadBytes(ace + 10, 6).AsSpan().SequenceEqual(new byte[] { 0, 0, 0, 0, 0, 16 }))
+                    return Fail(ctx, Win32Error.InvalidParameter);
+                policy = ctx.Read<uint>(ace + 4);
+                if ((policy & ~7u) != 0) return Fail(ctx, Win32Error.InvalidParameter);
+                level = ctx.Read<uint>(ace + 16);
+                offset += length;
+            }
+        }
+        if ((info & 4) != 0) obj.Security = security;
+        obj.IntegrityLevel = level;
+        obj.IntegrityPolicy = policy;
+        return 1;
+    });
 
     [VirtualApi("user32.dll", "CreateWindowStationW", ApiCategory.Gui)]
     [VirtualApi("user32.dll", "CreateWindowStationA", ApiCategory.Gui)]
@@ -75,7 +188,10 @@ public static class WindowStationApis
         if (ctx.Arg32(1) != 0) return Fail(ctx, Win32Error.NotSupported);
         var inherit = Inherit(ctx, ctx.Arg(3));
         var name = ctx.Arg(0) == 0 ? $"Station-{Guid.NewGuid():N}" : ReadName(ctx, 0);
+        var existing = Manager(ctx).FindStation(ctx.Process.SessionId, name);
+        var security = ctx.Arg(3) == 0 ? null : ReadSecurity(ctx, ctx.Read<ulong>(ctx.Arg(3) + 8), true);
         var station = Manager(ctx).CreateStation(ctx.Process.SessionId, name);
+        if (existing is null && security is not null) station.Security = security;
         return ctx.Handles.Create(station, MapAccess(ctx.Arg32(2), true), inheritable: inherit);
     });
 
@@ -88,7 +204,7 @@ public static class WindowStationApis
             ctx.Handles.Create(station, MapAccess(ctx.Arg32(2), true), inheritable: ctx.ArgBool(1));
     });
 
-    [VirtualApi("user32.dll", "GetProcessWindowStation", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "GetProcessWindowStation", ApiCategory.Gui, "win32u!NtUserGetProcessWindowStation")]
     private static ulong GetProcessWindowStation(ApiCallContext ctx)
     {
         if (!ctx.Handles.TryGet(ctx.Process.WindowStationHandle, out var obj) || obj != ctx.Process.WindowStation)
@@ -96,7 +212,7 @@ public static class WindowStationApis
         return ctx.Process.WindowStationHandle;
     }
 
-    [VirtualApi("user32.dll", "SetProcessWindowStation", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "SetProcessWindowStation", ApiCategory.Gui, "win32u!NtUserSetProcessWindowStation")]
     private static ulong SetProcessWindowStation(ApiCallContext ctx) => Guard(ctx, () =>
     {
         if (Get<WindowStationObject>(ctx, ctx.Arg(0)) is not { } station) return 0;
@@ -105,7 +221,7 @@ public static class WindowStationApis
         return 1;
     });
 
-    [VirtualApi("user32.dll", "CloseWindowStation", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "CloseWindowStation", ApiCategory.Gui, "win32u!NtUserCloseWindowStation")]
     private static ulong CloseWindowStation(ApiCallContext ctx)
     {
         if (Get<WindowStationObject>(ctx, ctx.Arg(0)) is null) return 0;
@@ -126,7 +242,12 @@ public static class WindowStationApis
         var inherit = Inherit(ctx, ctx.Arg(5));
         var stationHandle = GetProcessWindowStation(ctx);
         if (Get<WindowStationObject>(ctx, stationHandle, 8) is not { } station) return 0;
-        return ctx.Handles.Create(Manager(ctx).CreateDesktop(station, ReadName(ctx, 0)),
+        var name = ReadName(ctx, 0);
+        var existing = Manager(ctx).FindDesktop(station, name);
+        var security = ctx.Arg(5) == 0 ? null : ReadSecurity(ctx, ctx.Read<ulong>(ctx.Arg(5) + 8), false);
+        var desktop = Manager(ctx).CreateDesktop(station, name);
+        if (existing is null && security is not null) desktop.Security = security;
+        return ctx.Handles.Create(desktop,
             MapAccess(ctx.Arg32(4), false), inheritable: inherit);
     });
 
@@ -140,7 +261,7 @@ public static class WindowStationApis
             ctx.Handles.Create(desktop, MapAccess(ctx.Arg32(3), false), inheritable: ctx.ArgBool(2));
     });
 
-    [VirtualApi("user32.dll", "OpenInputDesktop", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "OpenInputDesktop", ApiCategory.Gui, "win32u!NtUserOpenInputDesktop")]
     private static ulong OpenInputDesktop(ApiCallContext ctx)
     {
         if (ctx.Arg32(0) != 0) return Fail(ctx, Win32Error.NotSupported);
@@ -149,7 +270,7 @@ public static class WindowStationApis
         return ctx.Handles.Create(desktop, MapAccess(ctx.Arg32(2), false), inheritable: ctx.ArgBool(1));
     }
 
-    [VirtualApi("user32.dll", "GetThreadDesktop", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "GetThreadDesktop", ApiCategory.Gui, "win32u!NtUserGetThreadDesktop")]
     private static ulong GetThreadDesktop(ApiCallContext ctx)
     {
         var thread = ctx.Runtime.Processes.Where(p => p.SessionId == ctx.Process.SessionId)
@@ -166,7 +287,7 @@ public static class WindowStationApis
             ctx.Handles.Create(thread.Desktop, 0x00020001);
     }
 
-    [VirtualApi("user32.dll", "SetThreadDesktop", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "SetThreadDesktop", ApiCategory.Gui, "win32u!NtUserSetThreadDesktop")]
     private static ulong SetThreadDesktop(ApiCallContext ctx) => Guard(ctx, () =>
     {
         if (Get<DesktopObject>(ctx, ctx.Arg(0)) is not { } desktop) return 0;
@@ -175,7 +296,7 @@ public static class WindowStationApis
         return 1;
     });
 
-    [VirtualApi("user32.dll", "CloseDesktop", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "CloseDesktop", ApiCategory.Gui, "win32u!NtUserCloseDesktop")]
     private static ulong CloseDesktop(ApiCallContext ctx)
     {
         if (Get<DesktopObject>(ctx, ctx.Arg(0)) is not { } desktop) return 0;
@@ -185,7 +306,7 @@ public static class WindowStationApis
         return BoolResult(ctx, ctx.Handles.Close(ctx.Arg(0)) == NtStatus.Success);
     }
 
-    [VirtualApi("user32.dll", "SwitchDesktop", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "SwitchDesktop", ApiCategory.Gui, "win32u!NtUserSwitchDesktop")]
     private static ulong SwitchDesktop(ApiCallContext ctx) => Guard(ctx, () =>
     {
         if (Get<DesktopObject>(ctx, ctx.Arg(0), 0x100) is not { } desktop) return 0;
@@ -280,6 +401,5 @@ public static class WindowStationApis
     }
 
     [VirtualApi("user32.dll", "GetUserObjectSecurity", ApiCategory.Gui)]
-    [VirtualApi("user32.dll", "SetUserObjectSecurity", ApiCategory.Gui)]
-    private static ulong UserObjectSecurity(ApiCallContext ctx) => Fail(ctx, Win32Error.NotSupported);
+    private static ulong GetUserObjectSecurity(ApiCallContext ctx) => Fail(ctx, Win32Error.NotSupported);
 }

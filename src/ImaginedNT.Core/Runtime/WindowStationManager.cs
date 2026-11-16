@@ -9,6 +9,8 @@ public sealed class WindowStationObject : NtObject
     public override bool IsContainer => true;
     public uint SessionId { get; }
     public bool IsInteractive => string.Equals(Name, "WinSta0", StringComparison.OrdinalIgnoreCase);
+    public ulong UserAuthenticationId { get; internal set; }
+    public string? UserSid { get; internal set; }
     public override string Info => $"session={SessionId}, interactive={IsInteractive}";
     internal WindowStationObject(uint sessionId) => SessionId = sessionId;
 }

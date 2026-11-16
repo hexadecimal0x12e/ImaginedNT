@@ -76,22 +76,46 @@ to the managed handlers. Functions return Win32 error codes directly.
 | `RegDeleteKeyW/A`, `RegDeleteKeyExW/A`, `RegDeleteTreeW/A` | leaf or recursive deletion; existing handles to deleted keys report `ERROR_KEY_DELETED` |
 | `RegEnumKeyExW/A`, `RegEnumValueW/A`, `RegQueryInfoKeyW/A` | sorted enumeration, counts, maximum lengths, key class and last-write time |
 | `RegCloseKey`, `RegFlushKey` | handle-table lifetime; explicit disk flush |
+| `RegLoadKeyW/A`, `RegUnLoadKeyW/A` | mounts file-backed hives under HKLM/HKU; unload rejects open keys; requires backup/restore privileges (or SYSTEM) |
+| `RegLoadAppKeyW/A` | private application hive handles, read-only access and `REG_PROCESS_APPKEY`; unloaded after the last key handle closes |
 
-Data is loaded lazily from `<sandbox-root>/registry.json`. Every mutation saves through a
-temporary file and replaces the JSON file before reporting success; failed saves roll back
-the corresponding in-memory change and log the exception. Invalid JSON returns `ERROR_BADDB`
-without replacing the file. The versioned document stores nested `SubKeys` and `Values`,
-with a numeric `Type` and base64 `Data` for each value. String data is stored as UTF-16;
-ANSI calls convert through the host ANSI code page.
+Data uses REGF hive files under `<sandbox-root>/registry/`, parsed with
+[EricZimmerman/Registry](https://github.com/EricZimmerman/Registry). The library has no
+general mutation API, so a managed REGF writer saves keys, classes, security descriptors,
+raw value types and data, including big-data records. Every mutation replaces only the
+affected hive through a flushed temporary file; failed saves roll back the in-memory
+change and log the exception. Mounted children are excluded from the parent hive's file.
+Malformed or dirty hives return `ERROR_BADDB`; transaction logs must be recovered before
+loading. Old JSON stores are not imported. String data is UTF-16; ANSI calls convert through
+the host ANSI code page.
+
+| Registry path | File relative to `registry/` |
+|---|---|
+| `HKEY_LOCAL_MACHINE\SYSTEM` | `SYSTEM` |
+| `HKEY_LOCAL_MACHINE\SOFTWARE` | `SOFTWARE` |
+| `HKEY_LOCAL_MACHINE\SAM` | `SAM` |
+| `HKEY_LOCAL_MACHINE\SECURITY` | `SECURITY` |
+| `HKEY_LOCAL_MACHINE` (other keys and root values) | `HKLM.hive` |
+| `HKEY_USERS\.DEFAULT` | `DEFAULT` |
+| `HKEY_USERS\<SID>`, `HKEY_CURRENT_USER` for that user | `Users/<SID>/NTUSER.DAT` |
+| `HKEY_USERS` (other keys and root values) | `HKU.hive` |
+| `HKEY_CURRENT_USER` without a user SID | `NTUSER.DAT` |
+| `HKEY_CLASSES_ROOT` | `USRCLASS.DAT` |
+| `HKEY_CURRENT_CONFIG` | `CURRENT_CONFIG.hive` |
+
+Missing built-in hives start empty and are created on the first write. External hive
+paths go through the guest filesystem mappings and access checks. Writes are saved back
+to their source file. Explicit mounts last until unload or runtime shutdown; application
+hives remain outside the enumerable registry namespace.
 
 Within one runtime, processes sharing a sandbox root share a synchronized registry store;
 separate sandbox roots have separate stores. Keys and value names are case-insensitive.
-`HKEY_CLASSES_ROOT`, `HKEY_CURRENT_USER`, `HKEY_LOCAL_MACHINE`, `HKEY_USERS` and
-`HKEY_CURRENT_CONFIG` are independent simulated roots. `AllowFileWrites = false` also
-rejects registry mutations.
+`HKEY_CURRENT_USER` resolves to the effective user's key under `HKEY_USERS`;
+`HKEY_CLASSES_ROOT` and `HKEY_CURRENT_CONFIG` remain independent simulated roots.
+`AllowFileWrites = false` also rejects registry mutations.
 
 Not implemented: native `Nt*` registry APIs, ACLs, merged/aliased hive views, volatile keys,
-32-bit registry views, remote registry, notifications, transactions, hive import/export and
+32-bit registry views, remote registry, notifications, transactions, hive save/restore APIs and
 concurrent writers in separate runtimes. Unsupported create options and 32-bit view flags
 return `ERROR_NOT_SUPPORTED`.
 
@@ -108,14 +132,28 @@ return `ERROR_NOT_SUPPORTED`.
 | `CreateSemaphoreW`, `OpenSemaphoreW`, `ReleaseSemaphore` | |
 | `WaitForSingleObject`, `WaitForSingleObjectEx`, `WaitForMultipleObjects`, `SignalObjectAndWait` | |
 | `CloseHandle`, `DuplicateHandle`, `CompareObjectHandles`, `NtClose` | |
+| `NtDuplicateObject` | current-process duplication, including process/thread pseudo handles; access, inheritance and close-source options |
+| `NtCreateIoCompletion`, `NtSetIoCompletion`, `NtQueryIoCompletion` | anonymous host queues with virtual handles |
+| `NtCreateWaitCompletionPacket`, `NtAssociateWaitCompletionPacket`, `NtCancelWaitCompletionPacket` | queue association with virtual handle conversion |
+| `NtCreateTimer2`, `NtSetTimer2`, `NtCancelTimer2` | anonymous non-IR timers |
+| `NtCreateWorkerFactory` and worker-factory information/wait/shutdown APIs | native worker entry registers a guest thread and exit trampoline; process exit shuts down factories |
 
 The object namespace is session-wide for one `ImaginedRuntime`: a child created with
 `CreateProcessW` can open a named event/mutant/semaphore that its parent created. Handles and
 access masks stay per process.
 
-Not implemented: APCs, alertable waits, timers, keyed events, IO completion ports, wait
+Not implemented: APCs, alertable waits, legacy timers, keyed events, wait
 abandonment (`WAIT_ABANDONED`), critical section internals (forwarded to natively installed
 kernel32 by default).
+
+ALPC currently supports isolated named port creation, completion-port association,
+basic/session queries and disconnect. Connections, message transport and handle/view
+transfer remain unsupported. Native endpoints use a distinct namespace for each runtime.
+
+WNF reads registrations and ACLs from the selected Windows installation. Nonpersistent
+registered states support scoped payloads, change stamps, updates and process event
+subscriptions. Temporary-name creation, persistent payloads and explicit cross-scope
+access remain unsupported.
 
 ## Process and thread
 
@@ -128,6 +166,8 @@ kernel32 by default).
 | `CreateProcessW`, `CreateProcessA`, `WinExec` | managed child processes in the same host; `PROCESS_INFORMATION`, `CREATE_SUSPENDED`, `STARTF_USESTDHANDLES`, inherited handles, environment/current-directory |
 | `SetHandleInformation`, `GetHandleInformation` | `HANDLE_FLAG_INHERIT` used by `CreateProcess` |
 | `Sleep`, `SleepEx`, `SwitchToThread` | |
+| `SetPriorityClass`, `GetPriorityClass`, `SetThreadPriority`, `GetThreadPriority` | guest priority state, reflected in process/thread enumeration; selected NT priority information classes |
+| `NtAllocateLocallyUniqueId`, `AllocateLocallyUniqueId` | runtime-wide monotonically allocated LUIDs |
 | `GetLastError`, `SetLastError` | per virtual thread |
 | `GetCommandLineW/A`, `GetEnvironmentVariableW`, `SetEnvironmentVariableW` | virtual process environment |
 | `GetModuleFileNameW/A`, `GetModuleHandleW/A`, `GetProcAddress`, `LoadLibraryW/A`, `FreeLibrary` | main image exports are managed; other modules forward to the host |

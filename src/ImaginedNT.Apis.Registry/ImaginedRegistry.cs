@@ -1,12 +1,13 @@
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.Json;
+using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Nt;
 using ImaginedNT.Core.Objects;
+using static ImaginedNT.Apis.ApiHelpers;
 
 namespace ImaginedNT.Core.Runtime;
 
-public static class ImaginedRegistry
+public static partial class ImaginedRegistry
 {
     private const uint QueryValue = 0x0001;
     private const uint SetValue = 0x0002;
@@ -27,13 +28,36 @@ public static class ImaginedRegistry
     [DllImport("kernel32.dll")]
     private static extern uint GetACP();
 
-    private sealed class RegistryKeyObject(RegistryStore store, RegistryKeyData key, string path) : NtObject
+    private sealed class RegistryKeyObject : NtObject
     {
-        public RegistryStore Store { get; } = store;
-        public RegistryKeyData Key { get; } = key;
-        public string Path { get; } = path;
+        public RegistryStore Store { get; }
+        public RegistryKeyData Key { get; }
+        public string Path { get; }
+        internal List<RegistryNotification> Notifications { get; } = new();
+        private readonly bool _tracked;
+
+        internal RegistryKeyObject(RegistryStore store, RegistryKeyData key, string path, bool tracked = true)
+        {
+            Store = store;
+            Key = key;
+            Path = path;
+            _tracked = tracked;
+            if (tracked) store.AcquireKey(key);
+        }
+
         public override ObjectType ObjectType => ObjectType.RegistryKey;
         public override string? Info => Path;
+        public override byte[]? NativeSecurityDescriptor
+        {
+            get => Key.SecurityDescriptor;
+            set => Key.SecurityDescriptor = value;
+        }
+        protected override void OnDispose()
+        {
+            lock (Store.Gate)
+                foreach (var notification in Notifications.ToArray()) notification.Complete(0x10B);
+            if (_tracked) Store.ReleaseKey(Key);
+        }
     }
 
     private static RegistryStore GetStore(ImaginedRuntime runtime, string sandboxRoot) =>
@@ -48,7 +72,7 @@ public static class ImaginedRegistry
         var store = GetStore(runtime, sandboxRoot);
         lock (store.Gate)
         {
-            var key = RegistryStore.Find(store.Root(root.Key), parts.Length > 1 ? parts[1] : "");
+            var key = RegistryStore.Find(store.Root(root.Key, runtime.PrimaryProcess?.Token.User.Sid), parts.Length > 1 ? parts[1] : "");
             if (key is null) return null;
             return new(path, key.SubKeys.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
                 key.Values.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
@@ -60,15 +84,37 @@ public static class ImaginedRegistry
         (handle == (uint)handle || handle == unchecked((ulong)(long)(int)handle)) &&
         RegistryStore.RootNames.ContainsKey((uint)handle);
 
-    private static ulong WithKey(ApiCallContext ctx, uint access, Func<RegistryKeyObject, uint> action)
+    private static ulong RegistryOperation(ApiCallContext ctx, Func<ulong> action)
     {
-        try
+        try { return action(); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+            NtFileException or ArgumentException or NotSupportedException or OverflowException)
+        {
+            ctx.Runtime.Trace.Error($"{ctx.Name}: registry operation failed: {ex}", ctx.Process.Id, ctx.Thread.Id);
+            return ex switch
+            {
+                UnauthorizedAccessException => Win32Error.AccessDenied,
+                NtFileException e => (uint)Win32FromStatus(e.Status),
+                FileNotFoundException => Win32Error.FileNotFound,
+                DirectoryNotFoundException => Win32Error.PathNotFound,
+                InvalidDataException => 1009, // ERROR_BADDB
+                ArgumentException or OverflowException => Win32Error.InvalidParameter,
+                NotSupportedException => Win32Error.NotSupported,
+                IOException e when (e.HResult & 0xFFFF) is 32 or 80 or 183 => (uint)(e.HResult & 0xFFFF),
+                _ => 1016 // ERROR_REGISTRY_IO_FAILED
+            };
+        }
+    }
+
+    private static ulong WithKey(ApiCallContext ctx, uint access, Func<RegistryKeyObject, uint> action) =>
+        RegistryOperation(ctx, () =>
         {
             RegistryKeyObject key;
             if (IsRoot(ctx.Arg(0)))
             {
                 var store = GetStore(ctx.Runtime, ctx.Process.FileSystem.Root);
-                key = new(store, store.Root(ctx.Arg32(0), ctx.Thread.EffectiveToken.User.Sid), RegistryStore.RootNames[ctx.Arg32(0)]);
+                key = new(store, store.Root(ctx.Arg32(0), ctx.Thread.EffectiveToken.User.Sid),
+                    RegistryStore.RootNames[ctx.Arg32(0)], tracked: false);
             }
             else
             {
@@ -82,26 +128,17 @@ public static class ImaginedRegistry
             {
                 if (key.Key.Deleted) return KeyDeleted;
                 if (!CanAccessKey(ctx, key, access)) return Win32Error.AccessDenied;
-                if ((access & (SetValue | CreateSubKey | Delete)) != 0 && !ctx.Process.FileSystem.AllowWrites)
+                if ((access & (SetValue | CreateSubKey | Delete)) != 0 &&
+                    (!ctx.Process.FileSystem.AllowWrites || key.Key.Hive.ReadOnly))
                     return Win32Error.AccessDenied;
                 return action(key);
             }
-        }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
-        {
-            ctx.Runtime.Trace.Error($"{ctx.Name}: registry persistence failed: {ex}", ctx.Process.Id, ctx.Thread.Id);
-            return ex switch
-            {
-                UnauthorizedAccessException => Win32Error.AccessDenied,
-                JsonException or InvalidDataException => 1009, // ERROR_BADDB
-                _ => 1016 // ERROR_REGISTRY_IO_FAILED
-            };
-        }
-    }
+        });
 
     private static bool CanAccessKey(ApiCallContext ctx, RegistryKeyObject key, uint access)
     {
         var token = ctx.Thread.EffectiveToken;
+        if (key.Key.Hive.Application) return true;
         if (token.IsSystem || token.Match("Administrators") >= 0) return true;
         if (key.Path.StartsWith("HKEY_USERS", StringComparison.OrdinalIgnoreCase)) return false;
         return (access & (SetValue | CreateSubKey | Delete | 0x000C0000)) == 0 ||
@@ -138,7 +175,7 @@ public static class ImaginedRegistry
     }
 
     private static string ReadPath(ApiCallContext ctx, int index) => ReadString(ctx, ctx.Arg(index));
-    private static bool ValidPath(string path) => !path.StartsWith('\\') &&
+    private static bool ValidPath(string path) => !path.StartsWith('\\') && !path.Contains('\0') &&
         path.Split('\\', StringSplitOptions.RemoveEmptyEntries).All(p => p.Length <= 255);
 
     private static ulong NewHandle(ApiCallContext ctx, RegistryKeyObject parent, RegistryKeyData key,
@@ -171,6 +208,8 @@ public static class ImaginedRegistry
             if (!CanAccessKey(ctx, key, access)) return Win32Error.AccessDenied;
             var target = RegistryStore.Find(key.Key, path);
             if (target is null) return Win32Error.FileNotFound;
+            if (target.Hive.ReadOnly && (access & (SetValue | CreateSubKey | Delete | 0x000C0020)) != 0)
+                return Win32Error.AccessDenied;
             ctx.Write(result, NewHandle(ctx, key, target, path, access));
             return 0;
         });
@@ -194,9 +233,12 @@ public static class ImaginedRegistry
         var path = ReadPath(ctx, 1);
         if (!ValidPath(path)) return Win32Error.InvalidParameter;
         var className = extended ? ReadPath(ctx, 3) : "";
+        if (className.Length > 255) return Win32Error.InvalidParameter;
         return WithKey(ctx, CreateSubKey, key =>
         {
             var target = key.Store.Create(key.Key, path, className, out var created);
+            if (target.Hive.ReadOnly && (access & (SetValue | CreateSubKey | Delete | 0x000C0020)) != 0)
+                return Win32Error.AccessDenied;
             var inherit = extended && ctx.Arg(6) != 0 && ctx.Read<int>(ctx.Arg(6) + 16) != 0;
             ctx.Write(result, NewHandle(ctx, key, target, path, access, inherit));
             if (extended) ctx.WriteUInt32IfNotNull(ctx.Arg(8), created ? 1u : 2u);
@@ -244,6 +286,7 @@ public static class ImaginedRegistry
         var path = subkey ? ReadPath(ctx, 1) : "";
         if (!ValidPath(path)) return Win32Error.InvalidParameter;
         var name = ReadPath(ctx, subkey ? 2 : 1);
+        if (name.Length > 16383) return Win32Error.InvalidParameter;
         var type = ctx.Arg32(3);
         byte[] bytes = ctx.Arg32(5) == 0 ? [] : ctx.ReadBytes(ctx.Arg(4), (int)ctx.Arg32(5));
         if (IsStringType(type))
@@ -265,8 +308,27 @@ public static class ImaginedRegistry
     {
         if (ctx.Arg(2) != 0 || (ctx.Arg(4) != 0 && ctx.Arg(5) == 0)) return Win32Error.InvalidParameter;
         var name = ReadPath(ctx, 1);
-        return WithKey(ctx, QueryValue, key => key.Key.Values.TryGetValue(name, out var value)
-            ? WriteValue(ctx, value, ctx.Arg(3), ctx.Arg(4), ctx.Arg(5)) : Win32Error.FileNotFound);
+        return WithKey(ctx, QueryValue, key =>
+        {
+            if (!key.Key.Values.TryGetValue(name, out var value))
+            {
+                if (key.Path.Contains(@"\Services\RpcSs", StringComparison.OrdinalIgnoreCase) ||
+                    key.Path.Contains(@"\Services\RpcEptMapper", StringComparison.OrdinalIgnoreCase) ||
+                    key.Path.Contains(@"\Services\LSM", StringComparison.OrdinalIgnoreCase))
+                    ctx.Runtime.Trace.Info($"service registry value missing: pid={ctx.Process.Id}, key={key.Path}, name={name}", ctx.Process.Id, ctx.Thread.Id);
+                return Win32Error.FileNotFound;
+            }
+            if (key.Path.Contains(@"\Services\RpcSs", StringComparison.OrdinalIgnoreCase) ||
+                key.Path.Contains(@"\Services\RpcEptMapper", StringComparison.OrdinalIgnoreCase) ||
+                key.Path.Contains(@"\Services\LSM", StringComparison.OrdinalIgnoreCase))
+            {
+                var data = value.Type is 1 or 2 ? Encoding.Unicode.GetString(value.Data).TrimEnd('\0') :
+                    value.Data.Length >= 4 ? BitConverter.ToUInt32(value.Data, 0).ToString() : Convert.ToHexString(value.Data);
+                ctx.Runtime.Trace.Info($"service registry value: pid={ctx.Process.Id}, key={key.Path}, name={name}, type={value.Type}, data={data}",
+                    ctx.Process.Id, ctx.Thread.Id);
+            }
+            return WriteValue(ctx, value, ctx.Arg(3), ctx.Arg(4), ctx.Arg(5));
+        });
     }
 
     [VirtualApi("advapi32.dll", "RegGetValueW", ApiCategory.Registry, "kernelbase!RegGetValueW")]
@@ -285,7 +347,14 @@ public static class ImaginedRegistry
                 return Win32Error.InvalidParameter;
             if ((flags & 0x00020000) != 0) return Win32Error.NotSupported;
             var target = RegistryStore.Find(key.Key, path);
-            if (target is null || !target.Values.TryGetValue(name, out var value)) return Win32Error.FileNotFound;
+            if (target is null || !target.Values.TryGetValue(name, out var value))
+            {
+                if (key.Path.Contains(@"\Services\RpcSs", StringComparison.OrdinalIgnoreCase) ||
+                    key.Path.Contains(@"\Services\RpcEptMapper", StringComparison.OrdinalIgnoreCase) ||
+                    key.Path.Contains(@"\Services\LSM", StringComparison.OrdinalIgnoreCase))
+                    ctx.Runtime.Trace.Info($"service registry value missing: pid={ctx.Process.Id}, key={key.Path}\\{path}, name={name}", ctx.Process.Id, ctx.Thread.Id);
+                return Win32Error.FileNotFound;
+            }
             if (IsStringType(value.Type))
             {
                 var text = Encoding.Unicode.GetString(value.Data);
@@ -455,7 +524,99 @@ public static class ImaginedRegistry
     [VirtualApi("advapi32.dll", "RegFlushKey", ApiCategory.Registry, "kernelbase!RegFlushKey")]
     private static ulong RegFlushKey(ApiCallContext ctx) => WithKey(ctx, QueryValue, key =>
     {
-        if (ctx.Process.FileSystem.AllowWrites) key.Store.Flush();
+        if (ctx.Process.FileSystem.AllowWrites) key.Store.Flush(key.Key);
         return 0;
     });
+
+    private static uint MapHiveFile(ApiCallContext ctx, string path, bool writable, out string host)
+    {
+        host = "";
+        if (path.Length == 0) return Win32Error.InvalidParameter;
+        var fs = ctx.Process.FileSystem;
+        var status = fs.TryResolveAccess(path, ctx.Process.CurrentDirectory, FileOperation.Read, out var read);
+        if (status != NtStatus.Success) return (uint)Win32FromStatus(status);
+        if (read.Discard) return Win32Error.NotSupported;
+        if (writable || !HostFileSystem.FileExists(read.Path))
+        {
+            status = fs.TryResolveAccess(path, ctx.Process.CurrentDirectory, FileOperation.Write, out var write);
+            if (status != NtStatus.Success) return (uint)Win32FromStatus(status);
+            if (write.Discard || !string.Equals(read.Path, write.Path, StringComparison.OrdinalIgnoreCase))
+                return Win32Error.NotSupported;
+        }
+        host = Path.GetFullPath(read.Path);
+        if (!HostFileSystem.DirectoryExists(Path.GetDirectoryName(host)!)) return Win32Error.PathNotFound;
+        return 0;
+    }
+
+    private static bool CanLoadHive(ApiCallContext ctx) => ctx.Thread.EffectiveToken.IsSystem ||
+        (ctx.Thread.EffectiveToken.HasPrivilege("SeBackupPrivilege") &&
+         ctx.Thread.EffectiveToken.HasPrivilege("SeRestorePrivilege"));
+
+    [VirtualApi("advapi32.dll", "RegLoadKeyW", ApiCategory.Registry, "kernelbase!RegLoadKeyW")]
+    [VirtualApi("advapi32.dll", "RegLoadKeyA", ApiCategory.Registry, "kernelbase!RegLoadKeyA")]
+    private static ulong RegLoadKey(ApiCallContext ctx)
+    {
+        if (!IsRoot(ctx.Arg(0)) || ctx.Arg32(0) is not (0x80000002 or 0x80000003)) return Win32Error.InvalidHandle;
+        var path = ReadPath(ctx, 1);
+        if (path.Length == 0 || !ValidPath(path)) return Win32Error.InvalidParameter;
+        if (!CanLoadHive(ctx)) return Win32Error.PrivilegeNotHeld;
+        return WithKey(ctx, CreateSubKey, key =>
+        {
+            var parts = path.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return Win32Error.InvalidParameter;
+            var parent = RegistryStore.Find(key.Key, string.Join("\\", parts[..^1]));
+            if (parent is null) return Win32Error.FileNotFound;
+            var error = MapHiveFile(ctx, ReadPath(ctx, 2), writable: true, out var file);
+            if (error != 0) return error;
+            error = key.Store.LoadHive(parent, parts[^1], file);
+            if (error == 0) ctx.Runtime.Trace.Info($"loaded registry hive '{file}' at {key.Path}\\{path}", ctx.Process.Id, ctx.Thread.Id);
+            return error;
+        });
+    }
+
+    [VirtualApi("advapi32.dll", "RegUnLoadKeyW", ApiCategory.Registry, "kernelbase!RegUnLoadKeyW")]
+    [VirtualApi("advapi32.dll", "RegUnLoadKeyA", ApiCategory.Registry, "kernelbase!RegUnLoadKeyA")]
+    private static ulong RegUnLoadKey(ApiCallContext ctx)
+    {
+        if (!IsRoot(ctx.Arg(0)) || ctx.Arg32(0) is not (0x80000002 or 0x80000003)) return Win32Error.InvalidHandle;
+        var path = ReadPath(ctx, 1);
+        if (path.Length == 0 || !ValidPath(path)) return Win32Error.InvalidParameter;
+        if (!CanLoadHive(ctx)) return Win32Error.PrivilegeNotHeld;
+        return WithKey(ctx, CreateSubKey, key =>
+        {
+            var target = RegistryStore.Find(key.Key, path);
+            if (target is null) return Win32Error.FileNotFound;
+            var error = key.Store.UnloadHive(target);
+            if (error == 0) ctx.Runtime.Trace.Info($"unloaded registry hive at {key.Path}\\{path}", ctx.Process.Id, ctx.Thread.Id);
+            return error;
+        });
+    }
+
+    [VirtualApi("advapi32.dll", "RegLoadAppKeyW", ApiCategory.Registry, "kernelbase!RegLoadAppKeyW")]
+    [VirtualApi("advapi32.dll", "RegLoadAppKeyA", ApiCategory.Registry, "kernelbase!RegLoadAppKeyA")]
+    private static ulong RegLoadAppKey(ApiCallContext ctx)
+    {
+        if (ctx.Arg(1) == 0) return Win32Error.InvalidParameter;
+        ctx.Write(ctx.Arg(1), 0UL);
+        if (ctx.Arg32(4) != 0 || (ctx.Arg32(3) & ~1u) != 0) return Win32Error.InvalidParameter;
+        var access = ctx.Arg32(2);
+        var error = NormalizeAccess(ref access);
+        if (error != 0) return error;
+        return RegistryOperation(ctx, () =>
+        {
+            var writable = (access & (SetValue | CreateSubKey | Delete | 0x000C0020)) != 0;
+            var status = MapHiveFile(ctx, ReadPath(ctx, 0), writable, out var file);
+            if (status != 0) return status;
+            var store = GetStore(ctx.Runtime, ctx.Process.FileSystem.Root);
+            lock (store.Gate)
+            {
+                status = store.LoadAppHive(file, writable, ctx.Arg32(3) != 0, out var key);
+                if (status != 0) return status;
+                using var obj = new RegistryKeyObject(store, key!, file);
+                ctx.Write(ctx.Arg(1), ctx.Handles.Create(obj, access, name: file));
+                ctx.Runtime.Trace.Info($"loaded application registry hive '{file}'", ctx.Process.Id, ctx.Thread.Id);
+                return 0;
+            }
+        });
+    }
 }

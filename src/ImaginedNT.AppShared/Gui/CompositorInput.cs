@@ -25,4 +25,22 @@ public static class CompositorInput
 
     public static bool KeyUp(WindowManager? manager, int key, uint scanCode, bool extended) =>
         manager is not null && key is > 0 and <= 255 && manager.KeyUp(key, scanCode, extended);
+
+    public static bool SendCtrlAltDelete(WindowManager? manager)
+    {
+        if (manager is null || !manager.IsInputDesktop) return false;
+        var windows = manager.Snapshot().Where(w => !w.IsChild && w.Visible && w.Desktop == manager.DisplayDesktop).ToArray();
+        var target = manager.ForegroundWindow;
+        if (!windows.Any(w => w.Handle == target)) target = windows.LastOrDefault()?.Handle ?? 0;
+        if (target == 0) return false;
+        manager.Activate(target);
+
+        manager.KeyDown(Win32.VK_CONTROL, 0x1D, false, false);
+        manager.KeyDown(Win32.VK_MENU, 0x38, false, false);
+        manager.KeyDown(Win32.VK_DELETE, 0x53, true, false);
+        manager.KeyUp(Win32.VK_DELETE, 0x53, true);
+        manager.KeyUp(Win32.VK_MENU, 0x38, false);
+        manager.KeyUp(Win32.VK_CONTROL, 0x1D, false);
+        return true;
+    }
 }

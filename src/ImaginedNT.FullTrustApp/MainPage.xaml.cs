@@ -27,6 +27,7 @@ public sealed partial class MainPage : Page
             ["files"] = new FilesPage(),
             ["registry"] = new RegistryPage(),
             ["logs"] = new LogsPage(),
+            ["events"] = new EtwEventsPage(),
             ["sandbox"] = new SandboxPage(),
             ["settings"] = new RuntimeSettingsPage()
         };
@@ -104,25 +105,17 @@ public sealed partial class MainPage : Page
                 case FilesPage files: await files.RefreshAsync(); break;
                 case RegistryPage registry: await registry.RefreshAsync(); break;
                 case LogsPage logs: logs.Refresh(); break;
+                case EtwEventsPage events: events.Refresh(); break;
             }
         }
         catch (Exception ex) { AppRuntime.ReportError("读取运行时状态", ex); }
     }
 
-    private void OnBugChecked(string message) => DispatcherQueue.TryEnqueue(async () =>
+    private void OnBugChecked(string message) => DispatcherQueue.TryEnqueue(() =>
     {
-        try
-        {
-            _ = AppRuntime.StopAsync();
-            await new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = "发生了一个不可恢复错误（蓝屏）",
-                Content = $"{message}",
-                CloseButtonText = "确定"
-            }.ShowAsync();
-        }
-        catch (Exception ex) { AppRuntime.ReportError("显示蓝屏提示", ex); }
+        AppRuntime.Log.Error($"runtime bugcheck; closing host with exitCode=1: {message}");
+        AppRuntime.Log.Flush();
+        Environment.Exit(1);
     });
 
     private void UpdateHeader()

@@ -16,6 +16,7 @@ internal static class VirtualSessionApis
         if (!Systems.TryGetValue(c.Runtime, out _) || !c.Process.IsImaginedProcess ||
             !Path.GetFileName(c.Process.ImagePath).Equals("csrss.exe", StringComparison.OrdinalIgnoreCase)) return 0;
         c.ObjectManager.EnsureDirectory($@"\Sessions\{c.Process.SessionId}\Windows\Subsystems\Windows");
+        c.Runtime.Csr.Initialize(c.Process);
         return 1;
     }
 

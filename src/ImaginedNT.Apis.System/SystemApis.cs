@@ -10,6 +10,18 @@ namespace ImaginedNT.Core.Runtime;
 
 public static class SystemApis
 {
+    private sealed class ServiceStatusHandle : NtObject
+    {
+        public override ObjectType ObjectType => ObjectType.Unknown;
+        public override string TypeName => "ServiceStatusHandle";
+    }
+
+    private sealed class DeviceNotificationHandle : NtObject
+    {
+        public override ObjectType ObjectType => ObjectType.Unknown;
+        public override string TypeName => "DeviceNotificationHandle";
+    }
+
     // --- process / thread identity ------------------------------------------------
     [VirtualApi("kernel32.dll", "GetCurrentProcessId", ApiCategory.Process)]
     private static ulong GetCurrentProcessId(ApiCallContext ctx) => (ulong)ctx.Process.Id;
@@ -22,6 +34,125 @@ public static class SystemApis
 
     [VirtualApi("kernel32.dll", "GetCurrentThread", ApiCategory.Thread)]
     private static ulong GetCurrentThread(ApiCallContext ctx) => CurrentThreadPseudoHandle;
+
+    [VirtualApi("advapi32.dll", "StartServiceCtrlDispatcherW", ApiCategory.System, "sechost!StartServiceCtrlDispatcherW")]
+    [VirtualApi("advapi32.dll", "StartServiceCtrlDispatcherA", ApiCategory.System, "sechost!StartServiceCtrlDispatcherA")]
+    [VirtualApi("kernel32.dll", "StartServiceCtrlDispatcherW", ApiCategory.System)]
+    [VirtualApi("kernel32.dll", "StartServiceCtrlDispatcherA", ApiCategory.System)]
+    private static ulong StartServiceCtrlDispatcher(ApiCallContext c)
+    {
+        var table = c.Arg(0);
+        c.Runtime.Trace.Info($"service dispatcher enter: pid={c.Process.Id}, api={c.Module}!{c.Name}, table=0x{table:X16}, caller=0x{c.ReturnAddress:X16}", c.Process.Id, c.Thread.Id);
+        if (table == 0) return BoolResult(c, false, Win32Error.InvalidParameter);
+        var args = c.Process.CommandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var serviceArgument = Array.FindIndex(args, a => a.Equals("-s", StringComparison.OrdinalIgnoreCase));
+        var targetService = serviceArgument >= 0 && serviceArgument + 1 < args.Length
+            ? args[serviceArgument + 1].Trim('"') : null;
+        c.Runtime.Trace.Info($"service dispatcher target: pid={c.Process.Id}, service={targetService ?? "<all>"}, commandLine={c.Process.CommandLine}", c.Process.Id, c.Thread.Id);
+        var started = false;
+        var serviceThreads = new List<(ImaginedThread Thread, ulong Arguments, string Name)>();
+
+        for (var i = 0; i < 64; i++)
+        {
+            var entry = table + (ulong)i * 16;
+            if (!c.Memory.IsReadable(entry, 16)) return BoolResult(c, false, 998);
+            var name = c.Read<ulong>(entry);
+            var main = c.Read<ulong>(entry + 8);
+            if (name == 0 && main == 0)
+                break;
+            if (name == 0 || main == 0 || !c.Memory.IsReadable(name, 2))
+                return BoolResult(c, false, Win32Error.InvalidParameter);
+
+            var service = c.Name.EndsWith('A') ? c.ReadAnsiString(name) : c.ReadUnicodeString(name);
+            if (targetService is not null && !service.Equals(targetService, StringComparison.OrdinalIgnoreCase)) continue;
+            var status = c.Memory.TryAllocate(0, 16, MemoryProtection.ReadWrite,
+                AllocationType.Commit | AllocationType.Reserve, out var serviceArgs, out _, "service arguments");
+            if (status != NtStatus.Success) return BoolResult(c, false, Win32Error.NotEnoughMemory);
+            c.Memory.Write(serviceArgs, name);
+            c.Memory.Write(serviceArgs + 8, 0UL);
+            c.Runtime.Trace.Info($"service dispatcher starting: {service}, main=0x{main:X16}", c.Process.Id, c.Thread.Id);
+            var thread = c.Process.CreateThreadAt(main, serviceArgs, name: $"service-{service}", arguments: [1, serviceArgs]);
+            serviceThreads.Add((thread, serviceArgs, service));
+            started = true;
+        }
+
+        if (started)
+        {
+            while (serviceThreads.Count > 0 && !c.Process.IsTerminating && !c.Runtime.IsBugChecked)
+            {
+                for (var i = serviceThreads.Count - 1; i >= 0; i--)
+                {
+                    var item = serviceThreads[i];
+                    if (!item.Thread.Wait(TimeSpan.FromMilliseconds(100), out var result)) continue;
+                    c.Runtime.Trace.Info($"service main returned: {item.Name}, result=0x{result:X8}", c.Process.Id, c.Thread.Id);
+                    c.Memory.TryFree(item.Arguments, 0, FreeType.Release);
+                    serviceThreads.RemoveAt(i);
+                }
+            }
+            foreach (var item in serviceThreads)
+                c.Memory.TryFree(item.Arguments, 0, FreeType.Release);
+            if (targetService?.Equals("RpcEptMapper", StringComparison.OrdinalIgnoreCase) == true &&
+                c.Runtime.AlpcPorts.Any(p => !p.IsDisconnected && p.Owner == c.Process &&
+                    string.Equals(p.FullPath, @"\RPC Control\epmapper", StringComparison.OrdinalIgnoreCase)))
+            {
+                c.Runtime.Trace.Info("RPC endpoint mapper host remains active", c.Process.Id, c.Thread.Id);
+                while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked) Thread.Sleep(100);
+            }
+            if (targetService?.Equals("LSM", StringComparison.OrdinalIgnoreCase) == true &&
+                c.Runtime.AlpcPorts.Any(p => !p.IsDisconnected && p.Owner == c.Process &&
+                    string.Equals(p.FullPath, @"\RPC Control\LSMApi", StringComparison.OrdinalIgnoreCase)))
+            {
+                c.Runtime.Trace.Info("session manager service host remains active", c.Process.Id, c.Thread.Id);
+                while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked) Thread.Sleep(100);
+            }
+            return BoolResult(c, true, 0);
+        }
+        return BoolResult(c, false, targetService is not null ? 1060 : Win32Error.InvalidParameter);
+    }
+
+    [VirtualApi("advapi32.dll", "RegisterServiceCtrlHandlerW", ApiCategory.System, "sechost!RegisterServiceCtrlHandlerW")]
+    [VirtualApi("advapi32.dll", "RegisterServiceCtrlHandlerA", ApiCategory.System, "sechost!RegisterServiceCtrlHandlerA")]
+    [VirtualApi("advapi32.dll", "RegisterServiceCtrlHandlerExW", ApiCategory.System, "sechost!RegisterServiceCtrlHandlerExW")]
+    [VirtualApi("advapi32.dll", "RegisterServiceCtrlHandlerExA", ApiCategory.System, "sechost!RegisterServiceCtrlHandlerExA")]
+    private static ulong RegisterServiceCtrlHandler(ApiCallContext c)
+    {
+        if (c.Arg(0) == 0 || c.Arg(1) == 0)
+            return BoolResult(c, false, Win32Error.InvalidParameter);
+        var name = c.Name.EndsWith('A') ? c.ReadAnsiString(c.Arg(0)) : c.ReadUnicodeString(c.Arg(0));
+        using var handle = new ServiceStatusHandle();
+        c.Runtime.Trace.Info($"service control handler registered: {name}", c.Process.Id, c.Thread.Id);
+        return c.Handles.Create(handle);
+    }
+
+    [VirtualApi("advapi32.dll", "SetServiceStatus", ApiCategory.System, "sechost!SetServiceStatus")]
+    private static ulong SetServiceStatus(ApiCallContext c)
+    {
+        if (!c.TryGetObject(c.Arg(0), out var obj) || obj is not ServiceStatusHandle ||
+            !c.Memory.IsReadable(c.Arg(1), 28))
+            return BoolResult(c, false, Win32Error.InvalidHandle);
+        return BoolResult(c, true, 0);
+    }
+
+    [VirtualApi("user32.dll", "RegisterDeviceNotificationW", ApiCategory.System)]
+    [VirtualApi("user32.dll", "RegisterDeviceNotificationA", ApiCategory.System)]
+    private static ulong RegisterDeviceNotification(ApiCallContext c)
+    {
+        if (c.Arg(0) == 0 || c.Arg(1) == 0)
+            return BoolResult(c, false, Win32Error.InvalidParameter);
+        if (!c.Memory.IsReadable(c.Arg(1), 12)) return BoolResult(c, false, 998);
+        if (c.Read<uint>(c.Arg(1)) < 12) return BoolResult(c, false, Win32Error.InvalidParameter);
+        using var handle = new DeviceNotificationHandle();
+        return c.Handles.Create(handle);
+    }
+
+    [VirtualApi("user32.dll", "UnregisterDeviceNotification", ApiCategory.System)]
+    private static ulong UnregisterDeviceNotification(ApiCallContext c)
+    {
+        if (!c.TryGetObject(c.Arg(0), out var obj) || obj is not DeviceNotificationHandle)
+            return BoolResult(c, false, Win32Error.InvalidHandle);
+        var status = c.Handles.Close(c.Arg(0));
+        return BoolResult(c, status == 0, status == 0 ? 0 : Win32Error.InvalidHandle);
+    }
 
     [VirtualApi("kernel32.dll", "GetProcessId", ApiCategory.Process)]
     private static ulong GetProcessId(ApiCallContext ctx)
@@ -99,10 +230,11 @@ public static class SystemApis
     private static ulong FatalAppExit(ApiCallContext ctx) => ctx.FailFast(7, NtStatus.FatalAppExit);
 
     [VirtualApi("kernel32.dll", "ExitProcess", ApiCategory.Process)]
+    [VirtualApi("kernel32.dll", "FatalExit", ApiCategory.Process)]
     private static ulong ExitProcess(ApiCallContext ctx)
     {
         var code = unchecked((int)ctx.Arg32(0));
-        TraceTermination(ctx, code, "ExitProcess");
+        TraceTermination(ctx, code, ctx.Name);
         ctx.Process.RequestProcessExit(code, ctx);
         return 0;
     }
@@ -113,7 +245,12 @@ public static class SystemApis
         trace.Emit(TraceKind.Process,
             $"{api}(0x{(uint)code:X8}) caller=0x{ctx.ReturnAddress:X16} rsp=0x{ctx.ReturnAddressSlot:X16}",
             ctx.Process.Id, ctx.Thread.Id);
-        if (!ctx.Runtime.Options.TraceNativeCalls || ctx.ReturnAddressSlot == 0) return;
+        if (ctx.Process.Image is { } image && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase) &&
+            ctx.Memory.IsReadable(image.BaseAddress + 0xA0328, 4))
+            trace.Emit(TraceKind.Process, $"SCM initialization checkpoint: image=0x{image.BaseAddress:X}, stateRva=0xA0328, value=0x{ctx.Read<uint>(image.BaseAddress + 0xA0328):X8}", ctx.Process.Id, ctx.Thread.Id);
+        var traceStack = ctx.Runtime.Options.TraceNativeCalls ||
+            (api == "TerminateProcess" && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase));
+        if (!traceStack || ctx.ReturnAddressSlot == 0) return;
         var stack = new ulong[32];
         var count = 0;
         for (; count < stack.Length; count++)
@@ -124,9 +261,22 @@ public static class SystemApis
         trace.Emit(TraceKind.Process,
             "guest stack: " + string.Join(' ', stack.Take(count).Select(v => $"0x{v:X}")),
             ctx.Process.Id, ctx.Thread.Id);
+        if (api == "TerminateProcess" && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            var callerStack = new ulong[12];
+            for (var i = 0; i < callerStack.Length; i++)
+            {
+                try { callerStack[i] = ctx.Memory.Read<ulong>(ctx.ReturnAddressSlot + 0x180 + (ulong)(i * 8)); }
+                catch { break; }
+            }
+            trace.Emit(TraceKind.Process,
+                "services caller frame: " + string.Join(' ', callerStack.Select(v => $"0x{v:X}")),
+                ctx.Process.Id, ctx.Thread.Id);
+        }
     }
 
     [VirtualApi("kernel32.dll", "ExitThread", ApiCategory.Thread)]
+    [VirtualApi("ntdll.dll", "RtlExitUserThread", ApiCategory.Thread)]
     private static ulong ExitThread(ApiCallContext ctx)
     {
         ctx.Process.ExitCurrentThread(unchecked((int)ctx.Arg32(0)), ctx);
@@ -182,23 +332,8 @@ public static class SystemApis
 
     private static void TerminateGuestThread(ApiCallContext ctx, ThreadObject thread, int exitCode)
     {
-        if (!thread.Thread.IsMain)
-        {
-            thread.Thread.Terminate(exitCode);
-            return;
-        }
-
-        // A process exits when its last thread exits.  Terminating the main thread through a
-        // handle must therefore signal the owning process object, just like ExitThread would.
-        if (ReferenceEquals(thread.Thread.Process, ctx.Process))
-        {
-            ctx.Process.RequestProcessExit(exitCode, ctx);
-            return;
-        }
-
-        thread.Thread.Terminate(exitCode);
-        if (!thread.Thread.Process.IsImaginedProcess)
-            thread.Thread.Process.OnMainThreadExited(thread.Thread);
+        if (ReferenceEquals(thread.Thread, ctx.Thread)) ctx.Process.ExitCurrentThread(exitCode, ctx);
+        else thread.Thread.Terminate(exitCode);
     }
 
     [VirtualApi("kernel32.dll", "TerminateThread", ApiCategory.Thread)]
@@ -222,13 +357,6 @@ public static class SystemApis
         if (obj is not ThreadObject t) return NtStatus.InvalidHandle;
         TerminateGuestThread(ctx, t, unchecked((int)ctx.Arg32(1)));
         return NtStatus.Success;
-    }
-
-    [VirtualApi("kernel32.dll", "FatalExit", ApiCategory.Process)]
-    private static ulong FatalExit(ApiCallContext ctx)
-    {
-        ctx.Process.RequestProcessExit(unchecked((int)ctx.Arg32(0)), ctx);
-        return 0;
     }
 
     // --- timing / system information ----------------------------------------------
@@ -526,7 +654,12 @@ public static class SystemApis
 
     // --- environment / command line ------------------------------------------------
     [VirtualApi("kernel32.dll", "GetCommandLineW", ApiCategory.Process)]
-    private static ulong GetCommandLineW(ApiCallContext ctx) => ctx.Process.GetCommandLineBuffer();
+    private static ulong GetCommandLineW(ApiCallContext ctx)
+    {
+        if (Path.GetFileName(ctx.Process.ImagePath).Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
+            ctx.Runtime.Trace.Info($"svchost command line: {ctx.Process.CommandLine}", ctx.Process.Id, ctx.Thread.Id);
+        return ctx.Process.GetCommandLineBuffer();
+    }
 
     [VirtualApi("kernel32.dll", "GetCommandLineA", ApiCategory.Process)]
     private static ulong GetCommandLineA(ApiCallContext ctx)
@@ -582,25 +715,13 @@ public static class SystemApis
     }
 
     [VirtualApi("kernel32.dll", "GetWindowsDirectoryW", ApiCategory.System)]
+    [VirtualApi("kernel32.dll", "GetSystemWindowsDirectoryW", ApiCategory.System)]
     private static ulong GetWindowsDirectoryW(ApiCallContext ctx) =>
-        WriteUtf16(ctx, ctx.Arg(1), (int)Math.Min(ctx.Arg32(0), int.MaxValue), "C:\\Windows");
+        WriteUtf16(ctx, ctx.Arg(0), (int)Math.Min(ctx.Arg32(1), int.MaxValue), "C:\\Windows");
 
     [VirtualApi("kernel32.dll", "GetSystemDirectoryW", ApiCategory.System)]
     private static ulong GetSystemDirectoryW(ApiCallContext ctx) =>
-        WriteUtf16(ctx, ctx.Arg(1), (int)Math.Min(ctx.Arg32(0), int.MaxValue), "C:\\Windows\\System32");
-
-    [VirtualApi("kernel32.dll", "GetComputerNameW", ApiCategory.System)]
-    private static ulong GetComputerNameW(ApiCallContext ctx)
-    {
-        if (ctx.Arg(0) != 0)
-        {
-            var size = ctx.Arg(1);
-            var capacity = size == 0 ? 0 : (int)Math.Min(ctx.Memory.Read<uint>(size), 1024);
-            WriteUtf16(ctx, ctx.Arg(0), capacity, "IMAGINEDNT");
-            if (size != 0) ctx.Memory.Write(size, (uint)"IMAGINEDNT".Length);
-        }
-        return 1;
-    }
+        WriteUtf16(ctx, ctx.Arg(0), (int)Math.Min(ctx.Arg32(1), int.MaxValue), "C:\\Windows\\System32");
 
     // --- library / module loading --------------------------------------------------
     [VirtualApi("kernel32.dll", "GetModuleHandleW", ApiCategory.Library)]
@@ -611,13 +732,35 @@ public static class SystemApis
     private static ulong GetModuleHandleA(ApiCallContext ctx) =>
         GetModuleHandle(ctx, ctx.Arg(0) == 0 ? null : ctx.ReadAnsiString(ctx.Arg(0)));
 
+    [VirtualApi("kernel32.dll", "GetModuleHandleExW", ApiCategory.Library, "kernelbase!GetModuleHandleExW")]
+    [VirtualApi("kernel32.dll", "GetModuleHandleExA", ApiCategory.Library, "kernelbase!GetModuleHandleExA")]
+    private static ulong GetModuleHandleEx(ApiCallContext ctx)
+    {
+        if (ctx.Arg(2) == 0 || (ctx.Arg32(0) & ~7u) != 0 || (ctx.Arg32(0) & 3) == 3)
+        {
+            ctx.SetLastError(Win32Error.InvalidParameter);
+            return 0;
+        }
+        ctx.Write(ctx.Arg(2), 0UL);
+        var module = (ctx.Arg32(0) & 4) != 0 ? ctx.Process.FindModule(ctx.Arg(1))?.BaseAddress ?? 0 :
+            GetModuleHandle(ctx, ctx.Arg(1) == 0 ? null : ctx.Name.EndsWith('W')
+                ? ctx.ReadUnicodeString(ctx.Arg(1)) : ctx.ReadAnsiString(ctx.Arg(1)));
+        if (module == 0)
+        {
+            ctx.SetLastError(126);
+            return 0;
+        }
+        ctx.Write(ctx.Arg(2), module);
+        return 1;
+    }
+
     private static ulong GetModuleHandle(ApiCallContext ctx, string? name)
     {
         if (string.IsNullOrEmpty(name) || MatchesMainImage(ctx, name)) return ctx.Process.Image?.BaseAddress ?? 0;
         name = ctx.Runtime.ResolveLibraryName(name);
         var managed = ctx.Process.FindModuleByName(name);
         if (managed is not null) return managed.BaseAddress;
-        if (ctx.Runtime.FindImportedLibrary(name) is not null || ctx.Runtime.IsDllRedirectPath(name) ||
+        if (ctx.Runtime.Options.WindowsInstallationRoot is not null || ctx.Runtime.FindImportedLibrary(name) is not null || ctx.Runtime.IsDllRedirectPath(name) ||
             (ctx.Runtime.Apis.IsPartiallyImagined(name) &&
                 (!ImaginedRuntime.IsHostSystemModule(name) ||
                     ApiRegistry.NormalizeModule(name) is "msvcrt" or "ucrtbase")))
@@ -747,7 +890,7 @@ public static class SystemApis
             ctx.SetLastError(126);
             return 0;
         }
-        var value = mapped.Image.Path ?? ctx.Process.ImagePath;
+        var value = ModuleGuestPath(ctx, mapped.Image.Path ?? ctx.Process.ImagePath);
         var returnValue = WriteUtf16(ctx, buffer, size, value);
         if (returnValue + 1 > (ulong)size) ctx.SetLastError(122);
         return returnValue;
@@ -760,10 +903,74 @@ public static class SystemApis
     private static ulong LoadLibraryA(ApiCallContext ctx) =>
         LoadLibrary(ctx, ctx.Arg(0) == 0 ? null : ctx.ReadAnsiString(ctx.Arg(0)));
 
+    [VirtualApi("kernel32.dll", "LoadLibraryExW", ApiCategory.Library, "kernelbase!LoadLibraryExW")]
+    [VirtualApi("kernel32.dll", "LoadLibraryExA", ApiCategory.Library, "kernelbase!LoadLibraryExA")]
+    private static ulong LoadLibraryEx(ApiCallContext ctx)
+    {
+        if (ctx.Arg(0) == 0 || ctx.Arg(1) != 0)
+        {
+            ctx.SetLastError(Win32Error.InvalidParameter);
+            return 0;
+        }
+        var name = ctx.Name.EndsWith('W') ? ctx.ReadUnicodeString(ctx.Arg(0)) : ctx.ReadAnsiString(ctx.Arg(0));
+        var flags = ctx.Arg32(2);
+        if ((flags & ~0x186Au) != 0)
+        {
+            ctx.Runtime.Trace.Warn($"{ctx.Name}: unsupported flags=0x{flags:X8}, module={name}", ctx.Process.Id, ctx.Thread.Id);
+            ctx.SetLastError(Win32Error.NotSupported);
+            return 0;
+        }
+        if ((flags & 0x800) != 0 && ctx.Runtime.Options.WindowsInstallationRoot is { } root && !Path.IsPathRooted(name))
+            name = Path.Combine(root, "Windows", "System32", name);
+        if ((flags & 0x62) != 0)
+        {
+            var path = ResolveManagedLibraryPath(ctx, name);
+            if (path is not null) return (ulong)LoadResourceModule(path);
+            ctx.SetLastError(126);
+            return 0;
+        }
+        return LoadLibrary(ctx, name);
+    }
+
+    [VirtualApi("ntdll.dll", "LdrLoadDll", ApiCategory.Library)]
+    private static ulong LdrLoadDll(ApiCallContext ctx)
+    {
+        if (ctx.Arg(2) == 0 || ctx.Arg(3) == 0) return NtStatus.InvalidParameter;
+        ctx.Write(ctx.Arg(3), 0UL);
+        if (ctx.Arg(1) != 0 && ctx.Read<uint>(ctx.Arg(1)) != 0) return NtStatus.NotSupported;
+        if (ctx.Arg(0) != 0) return NtStatus.NotSupported;
+        var length = ctx.Read<ushort>(ctx.Arg(2));
+        var buffer = ctx.Read<ulong>(ctx.Arg(2) + 8);
+        if ((length & 1) != 0 || length == 0 || buffer == 0) return NtStatus.InvalidParameter;
+        var module = LoadLibrary(ctx, System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(buffer, length)));
+        var error = ctx.LastError;
+        ctx.Write(ctx.Arg(3), module);
+        return module != 0 ? NtStatus.Success : error switch
+        {
+            126 => 0xC0000135u, // STATUS_DLL_NOT_FOUND
+            193 => 0xC000007Bu, // STATUS_INVALID_IMAGE_FORMAT
+            5 => NtStatus.AccessDenied,
+            _ => NtStatus.NotSupported
+        };
+    }
+
+    [VirtualApi("ntdll.dll", "LdrGetDllHandle", ApiCategory.Library)]
+    private static ulong LdrGetDllHandle(ApiCallContext ctx)
+    {
+        if (ctx.Arg(2) == 0 || ctx.Arg(3) == 0) return NtStatus.InvalidParameter;
+        ctx.Write(ctx.Arg(3), 0UL);
+        var length = ctx.Read<ushort>(ctx.Arg(2));
+        var buffer = ctx.Read<ulong>(ctx.Arg(2) + 8);
+        if ((length & 1) != 0 || length == 0 || buffer == 0) return NtStatus.InvalidParameter;
+        var module = GetModuleHandle(ctx, System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(buffer, length)));
+        ctx.Write(ctx.Arg(3), module);
+        return module == 0 ? 0xC0000135u : NtStatus.Success;
+    }
+
     private static ulong LoadLibrary(ApiCallContext ctx, string? name)
     {
         if (string.IsNullOrEmpty(name)) return 0;
-        name = ctx.Runtime.ResolveLibraryName(name);
+        name = ctx.Runtime.ResolveLibraryName(name, ctx.Process.FindModule(ctx.ReturnAddress)?.Image.Path);
         if (ctx.Process.FindModuleByName(name) is { } existing) return existing.BaseAddress;
         if (ctx.Runtime.Options.PreferHostSystemDlls && ctx.Runtime.Options.AllowNativeForwarding &&
             ctx.Runtime.Options.ImportPolicy != ImportPolicy.ManagedOnly && ImaginedRuntime.IsHostSystemModule(name) &&
@@ -801,7 +1008,7 @@ public static class SystemApis
             return 0;
         }
 
-        if (ctx.Runtime.Apis.IsPartiallyImagined(name))
+        if (ctx.Runtime.Options.WindowsInstallationRoot is not null || ctx.Runtime.Apis.IsPartiallyImagined(name))
         {
             ctx.SetLastError(126);
             return 0;
@@ -833,13 +1040,32 @@ public static class SystemApis
         return 1;
     }
 
+    [VirtualApi("ntdll.dll", "LdrUnloadDll", ApiCategory.Library)]
+    private static ulong LdrUnloadDll(ApiCallContext ctx)
+    {
+        if (ctx.Process.FindModule(ctx.Arg(0)) is null) return NtStatus.InvalidHandle;
+        FreeLibrary(ctx);
+        return NtStatus.Success;
+    }
+
     [VirtualApi("kernel32.dll", "GetModuleFileNameA", ApiCategory.Library)]
     private static ulong GetModuleFileNameA(ApiCallContext ctx)
     {
         var size = (int)Math.Min(ctx.Arg32(2), int.MaxValue);
         var mapped = ctx.Arg(0) == 0 ? ctx.Process.Image : ctx.Process.FindModule(ctx.Arg(0));
-        var value = mapped?.Image.Path ?? ctx.Process.ImagePath;
+        var value = ModuleGuestPath(ctx, mapped?.Image.Path ?? ctx.Process.ImagePath);
         return WriteAnsi(ctx, ctx.Arg(1), size, value);
+    }
+
+    private static string ModuleGuestPath(ApiCallContext c, string path)
+    {
+        foreach (var drive in c.Process.FileSystem.Drives.OrderByDescending(d => d.HostDirectory.Length))
+        {
+            var relative = Path.GetRelativePath(drive.HostDirectory, path);
+            if (relative != ".." && !relative.StartsWith("..\\", StringComparison.Ordinal) && !Path.IsPathRooted(relative))
+                return drive.RootPath + (relative == "." ? "" : relative);
+        }
+        return path;
     }
 
     private static string? ResolveManagedLibraryPath(ApiCallContext ctx, string name)

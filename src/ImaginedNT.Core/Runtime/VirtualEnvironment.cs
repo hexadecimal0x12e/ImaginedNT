@@ -9,7 +9,7 @@ internal static class VirtualEnvironment
     internal static string Expand(string value, IReadOnlyDictionary<string, string> variables) =>
         Regex.Replace(value, "%([^%]+)%", m => variables.TryGetValue(m.Groups[1].Value, out var v) ? v : m.Value);
 
-    internal static IReadOnlyDictionary<string, string> Create(ImaginedRuntime runtime, string root, string? userSid = null)
+    internal static IReadOnlyDictionary<string, string> Create(ImaginedRuntime runtime, string root, string? userSid = null, bool includeUser = true)
     {
         var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -44,7 +44,8 @@ internal static class VirtualEnvironment
             var store = RegistryStore.Get(runtime, root);
             lock (store.Gate)
             {
-                foreach (var target in new[] { EnvironmentVariableTarget.Machine, EnvironmentVariableTarget.User })
+                foreach (var target in includeUser ? new[] { EnvironmentVariableTarget.Machine, EnvironmentVariableTarget.User }
+                    : new[] { EnvironmentVariableTarget.Machine })
                 {
                     var values = store.ReadEnvironment(target, userSid);
                     foreach (var (name, value) in values.Where(p => !p.Value.Expand)) Apply(name, value.Value, target);

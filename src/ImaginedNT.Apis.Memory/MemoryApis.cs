@@ -291,12 +291,6 @@ public static class MemoryApis
     }
 
     [VirtualApi("ntdll.dll", "RtlCopyMemory", ApiCategory.Memory, "ntdll!memcpy", "kernel32!RtlCopyMemory")]
-    private static ulong RtlCopyMemory(ApiCallContext ctx)
-    {
-        CopyMemory(ctx, ctx.Arg(0), ctx.Arg(1), ctx.Arg(2), move: false);
-        return ctx.Arg(0);
-    }
-
     [VirtualApi("ntdll.dll", "RtlMoveMemory", ApiCategory.Memory, "ntdll!memmove", "kernel32!RtlMoveMemory")]
     private static ulong RtlMoveMemory(ApiCallContext ctx)
     {

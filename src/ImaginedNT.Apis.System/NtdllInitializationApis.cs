@@ -4,6 +4,18 @@ namespace ImaginedNT.Core.Runtime;
 
 public static class NtdllInitializationApis
 {
+    [VirtualApi("ntdll.dll", "RtlRaiseStatus", ApiCategory.Process)]
+    private static ulong RtlRaiseStatus(ApiCallContext ctx)
+    {
+        // 来宾 SEH 尚未实现，避免未初始化的 ntdll 异常派发递归耗尽宿主栈。
+        var code = ctx.Arg32(0);
+        ctx.Runtime.Trace.Error($"guest raised noncontinuable status 0x{code:X8} at 0x{ctx.ReturnAddress:X16}; stopping virtual process",
+            ctx.Process.Id, ctx.Thread.Id);
+        ctx.PendingThreadExitCode = unchecked((int)code);
+        ctx.Process.Terminate(unchecked((int)code));
+        return code;
+    }
+
     [VirtualApi("ntdll.dll", "RtlPcToFileHeader", ApiCategory.Library)]
     private static unsafe ulong RtlPcToFileHeader(ApiCallContext ctx)
     {
@@ -103,7 +115,7 @@ public static class NtdllInitializationApis
     [VirtualApi("ntdll.dll", "RtlSetThreadPoolStartFunc", ApiCategory.Synchronization)]
     private static ulong RtlSetThreadPoolStartFunc(ApiCallContext ctx)
     {
-        ctx.Process.ThreadPoolCallbacks = (ctx.Arg(0), ctx.Arg(1));
+        if (ctx.Runtime.Installation is null) ctx.Process.ThreadPoolCallbacks = (ctx.Arg(0), ctx.Arg(1));
         return NtStatus.Success;
     }
 
@@ -129,6 +141,18 @@ public static class NtdllInitializationApis
     {
         if (ctx.Arg(4) != 0) ctx.Write<byte>(ctx.Arg(4), 0);
         if (ctx.Arg(2) != 0 && ctx.Arg(3) == 0) return NtStatus.InvalidParameter;
+        if (ctx.Runtime.Installation is not null)
+        {
+            if (!ctx.Runtime.Csr.IsReady(ctx.Process.SessionId)) return 0xC0000037; // STATUS_PORT_DISCONNECTED
+            if (ctx.Arg32(1) == 1)
+                return ctx.Runtime.Csr.ConnectBase(ctx, ctx.Arg(2), ctx.Arg32(3));
+            if (ctx.Arg32(1) == 3)
+                return ctx.Runtime.Csr.ConnectUser(ctx, ctx.Arg(2), ctx.Arg32(3));
+            if (ctx.Runtime.Csr.ReportUnsupported(ctx.Process.SessionId, 0xFFFF0000 | ctx.Arg32(1)))
+                ctx.Runtime.Trace.Warn($"CSR connection not implemented: server={ctx.Arg32(1)}, dataLength=0x{ctx.Arg(3):X}, caller=0x{ctx.ReturnAddress:X16}; Windows shared section and connection data required",
+                    ctx.Process.Id, ctx.Thread.Id);
+            return NtStatus.NotSupported;
+        }
         // ReactOS kernel32 treats a failed CSR connection as fatal in DllMain.  There is no real
         // csrss in the host process, but the console/process APIs used by the guest are routed
         // through the managed layer; report a successful virtual connection and let the guest
@@ -136,5 +160,26 @@ public static class NtdllInitializationApis
         ctx.Runtime.Trace.Warn("CsrClientConnectToServer: using the virtual CSR server",
             ctx.Process.Id, ctx.Thread.Id);
         return NtStatus.Success;
+    }
+
+    [VirtualApi("ntdll.dll", "CsrClientCallServer", ApiCategory.System)]
+    private static ulong CsrClientCallServer(ApiCallContext ctx)
+    {
+        if (ctx.Arg(0) == 0 || ctx.Arg32(3) > 0xFFFF - 64) return NtStatus.InvalidParameter;
+        if (!ctx.Memory.IsWritable(ctx.Arg(0), 64UL + ctx.Arg32(3))) return NtStatus.AccessViolation;
+        var status = ctx.Runtime.Csr.Call(ctx);
+        // AMD64 CSR_API_MESSAGE: PORT_MESSAGE (40), capture pointer (8), API number, status.
+        ctx.Write(ctx.Arg(0), (ushort)(ctx.Arg32(3) + 24));
+        ctx.Write(ctx.Arg(0) + 2, (ushort)(ctx.Arg32(3) + 64));
+        ctx.Write(ctx.Arg(0) + 4, 0u);
+        ctx.Write(ctx.Arg(0) + 8, (ulong)ctx.Process.Id);
+        ctx.Write(ctx.Arg(0) + 16, (ulong)ctx.Thread.Id);
+        ctx.Write(ctx.Arg(0) + 40, ctx.Arg(1));
+        ctx.Write(ctx.Arg(0) + 48, ctx.Arg32(2));
+        ctx.Write(ctx.Arg(0) + 52, status);
+        if (status == NtStatus.NotSupported && ctx.Runtime.Csr.ReportUnsupported(ctx.Process.SessionId, ctx.Arg32(2)))
+            ctx.Runtime.Trace.Warn($"CSR API is not implemented: session={ctx.Process.SessionId}, api=0x{ctx.Arg32(2):X8}",
+                ctx.Process.Id, ctx.Thread.Id);
+        return status;
     }
 }

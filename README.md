@@ -118,7 +118,7 @@ Unicode), environment blocks, expansion and CRT environment functions use guest 
 Temporary changes belong to the process and are inherited by its children; an explicit
 `ProcessCreateOptions.Environment` replaces the inherited environment, including when empty.
 
-Persistent variables use the sandbox's `registry.json`, shared with the virtual registry APIs:
+Persistent variables use the sandbox's binary hive files in `registry/`, shared with the virtual registry APIs:
 `HKEY_CURRENT_USER\Environment` for user variables and
 `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment` for machine
 variables. New processes without a parent or an explicit environment load these values over

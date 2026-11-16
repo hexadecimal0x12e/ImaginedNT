@@ -15,7 +15,7 @@ internal static unsafe class NativeHandleBridge
     private static bool IsMultipleWait(string name) =>
         name is "NtWaitForMultipleObjects" or "WaitForMultipleObjects" or "WaitForMultipleObjectsEx";
 
-    internal static ulong Invoke(ApiCallContext ctx, ulong target)
+    internal static ulong Invoke(ApiCallContext ctx, ulong target, bool virtualHandles = false)
     {
         var nt = IsNtApi(ctx.Module, ctx.Name);
         ulong Fail(uint status)
@@ -68,10 +68,11 @@ internal static unsafe class NativeHandleBridge
         uint Expand(ulong value, out ulong native)
         {
             native = value;
-            if (value == 0 || value >= unchecked((ulong)-6L)) return NtStatus.Success;
+            if (value == 0) return NtStatus.Success;
+            if (value >= unchecked((ulong)-6L)) return virtualHandles ? NtStatus.InvalidHandle : NtStatus.Success;
             if (!ctx.Handles.TryGet(value, out _))
-                return value >= 0x4000_0000 && value < 0x8000_0000 ? NtStatus.InvalidHandle : NtStatus.Success;
-            var status = ctx.Handles.AcquireNative(value, ctx.Runtime.Options.ExpandManagedHandles, out var obj);
+                return virtualHandles || value >= 0x4000_0000 && value < 0x8000_0000 ? NtStatus.InvalidHandle : NtStatus.Success;
+            var status = ctx.Handles.AcquireNative(value, virtualHandles || ctx.Runtime.Options.ExpandManagedHandles, out var obj);
             if (status != NtStatus.Success) return status;
             acquired.Add(obj!);
             native = (ulong)obj!.GetNativeHandle();
@@ -101,6 +102,21 @@ internal static unsafe class NativeHandleBridge
             }
             foreach (var i in signature.HandleArguments)
             {
+                if (name == "NtAssociateWaitCompletionPacket" && i == 2 && ctx.Handles.TryGet(args[i], out var obj))
+                {
+                    var accessStatus = ctx.Handles.TryGet(args[i], 0x100000, out obj);
+                    if (accessStatus != NtStatus.Success) return Fail(accessStatus);
+                    if (obj is ProcessObject process)
+                    {
+                        args[i] = (ulong)process.Process.ExitWaitHandle;
+                        continue;
+                    }
+                    if (obj is ThreadObject thread)
+                    {
+                        args[i] = (ulong)thread.Thread.ExitWaitHandle;
+                        continue;
+                    }
+                }
                 var status = Expand(args[i], out var value);
                 if (status != NtStatus.Success) return Fail(status);
                 args[i] = value;
@@ -152,7 +168,7 @@ internal static unsafe class NativeHandleBridge
             {
                 if (ctx.Arg(i) == 0) continue;
                 var value = outputs[i];
-                if (value != 0 && value < unchecked((ulong)-6L) && ctx.Runtime.Options.WrapNativeHandles)
+                if (value != 0 && value < unchecked((ulong)-6L) && (virtualHandles || ctx.Runtime.Options.WrapNativeHandles))
                 {
                     var inherit = name == "NtDuplicateObject" && (ctx.Arg(5) & 2) != 0 ||
                         name == "DuplicateHandle" && ctx.ArgBool(5) ||

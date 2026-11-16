@@ -23,6 +23,11 @@ public sealed partial class MainWindow : Window
     {
         if (_canClose) return;
         args.Cancel = true;
+        await CloseHostAsync();
+    }
+
+    internal async Task CloseHostAsync()
+    {
         if (_closing) return;
         _closing = true;
         try

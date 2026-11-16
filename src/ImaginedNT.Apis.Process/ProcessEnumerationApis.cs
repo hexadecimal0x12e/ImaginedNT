@@ -140,7 +140,7 @@ public static unsafe class ProcessEnumerationApis
                     ctx.Write(address, new SystemThreadInformation
                     {
                         CreateTime = p.StartTime.UtcDateTime.ToFileTimeUtc(), StartAddress = t.StartAddress,
-                        ProcessId = (ulong)p.Id, ThreadId = (ulong)t.Id, Priority = p.Priority, BasePriority = p.Priority,
+                        ProcessId = (ulong)p.Id, ThreadId = (ulong)t.Id, Priority = t.BasePriority, BasePriority = t.BasePriority,
                         State = t.Suspended ? 5u : t.State == ThreadState.Running ? 2u : 0u,
                         WaitReason = t.Suspended ? 5u : 0u
                     });

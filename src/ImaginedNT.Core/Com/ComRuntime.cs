@@ -34,6 +34,7 @@ public sealed unsafe class ComRuntime : IDisposable
     private readonly Dictionary<string, Guid> _interfaceNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Guid, Func<Guid, ulong>> _hostFactories = new();
     private readonly List<ComServerRegistration> _servers = new();
+    private readonly Dictionary<Guid, string> _guestOnlyClassServers = new();
     private readonly Dictionary<(int ProcessId, string Path), ComServerLoadState> _serverStates = new();
     private readonly List<GuestClassRegistration> _guestClasses = new();
     private readonly ConcurrentDictionary<ulong, ComInterfaceView> _views = new();
@@ -204,6 +205,18 @@ public sealed unsafe class ComRuntime : IDisposable
         }
     }
 
+    public void RegisterGuestOnlyClass(Guid classId, string serverPath)
+    {
+        if (string.IsNullOrWhiteSpace(serverPath)) throw new ArgumentException("server path must not be empty", nameof(serverPath));
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_servers.Any(s => string.Equals(s.Path, serverPath, StringComparison.OrdinalIgnoreCase)))
+                _servers.Add(new ComServerRegistration(serverPath));
+            _guestOnlyClassServers[classId] = serverPath;
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // Apartments
     // ---------------------------------------------------------------------------
@@ -276,6 +289,11 @@ public sealed unsafe class ComRuntime : IDisposable
 
         var serverHr = TryCreateFromServers(thread, classId, interfaceId, out pointer);
         if (serverHr != ComHResult.REGDB_E_CLASSNOTREG) return serverHr;
+        if (IsGuestOnlyClass(classId))
+        {
+            Runtime.Trace.Warn($"guest COM class {classId:B} is unavailable; host activation skipped", thread.Process.Id, thread.Id);
+            return serverHr;
+        }
 
         if (CanUseHostCom)
         {
@@ -473,6 +491,11 @@ public sealed unsafe class ComRuntime : IDisposable
 
         var serverHr = TryGetClassObjectFromServers(thread, classId, interfaceId, out pointer);
         if (serverHr != ComHResult.REGDB_E_CLASSNOTREG) return serverHr;
+        if (IsGuestOnlyClass(classId))
+        {
+            Runtime.Trace.Warn($"guest COM class {classId:B} is unavailable; host activation skipped", thread.Process.Id, thread.Id);
+            return serverHr;
+        }
 
         if (CanUseHostCom)
         {
@@ -1034,8 +1057,7 @@ public sealed unsafe class ComRuntime : IDisposable
     {
         pointer = 0;
         var last = ComHResult.REGDB_E_CLASSNOTREG;
-        ComServerRegistration[] servers;
-        lock (_gate) servers = _servers.ToArray();
+        var servers = GetServers(classId);
         foreach (var server in servers)
         {
             var state = EnsureServerState(thread.Process, server.Path);
@@ -1069,6 +1091,19 @@ public sealed unsafe class ComRuntime : IDisposable
         return last == ComHResult.CLASS_E_CLASSNOTAVAILABLE ? ComHResult.REGDB_E_CLASSNOTREG : last;
     }
 
+    private bool IsGuestOnlyClass(Guid classId)
+    {
+        lock (_gate) return _guestOnlyClassServers.ContainsKey(classId);
+    }
+
+    private ComServerRegistration[] GetServers(Guid classId)
+    {
+        lock (_gate)
+            return _guestOnlyClassServers.TryGetValue(classId, out var path)
+                ? _servers.Where(s => string.Equals(s.Path, path, StringComparison.OrdinalIgnoreCase)).ToArray()
+                : _servers.ToArray();
+    }
+
     private static int CallGuestFactoryCreate(ImaginedProcess process, ulong factory, Guid interfaceId,
         out ulong pointer)
     {
@@ -1087,8 +1122,7 @@ public sealed unsafe class ComRuntime : IDisposable
     {
         pointer = 0;
         var last = ComHResult.REGDB_E_CLASSNOTREG;
-        ComServerRegistration[] servers;
-        lock (_gate) servers = _servers.ToArray();
+        var servers = GetServers(classId);
         foreach (var server in servers)
         {
             var state = EnsureServerState(thread.Process, server.Path);

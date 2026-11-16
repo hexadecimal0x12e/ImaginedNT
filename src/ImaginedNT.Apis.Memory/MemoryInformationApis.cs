@@ -66,6 +66,31 @@ public static class MemoryInformationApis
         var process = GetProcessInformation(ctx, ctx.Arg(0));
         if (process is null) return NtStatus.InvalidHandle;
         var length = ctx.Arg32(3);
+        if (ctx.Arg32(1) == 54)
+        {
+            if (ctx.Arg(4) != 0) ctx.Write(ctx.Arg(4), 4u);
+            if (length != 4) return NtStatus.InfoLengthMismatch;
+            if (!ctx.Memory.IsWritable(ctx.Arg(2), 4)) return NtStatus.AccessViolation;
+            ctx.Write(ctx.Arg(2), process.StrictHandleChecks ? 1u : 0u);
+            return NtStatus.Success;
+        }
+        if (ctx.Arg32(1) == 18) // ProcessPriorityClass
+        {
+            if (ctx.Arg(4) != 0) ctx.Write(ctx.Arg(4), 2u);
+            if (length != 2) return NtStatus.InfoLengthMismatch;
+            if (!ctx.Memory.IsWritable(ctx.Arg(2), 2)) return NtStatus.AccessViolation;
+            ctx.Write(ctx.Arg(2), process.IsForeground ? (byte)1 : (byte)0);
+            ctx.Write(ctx.Arg(2) + 1, process.PriorityClass);
+            return NtStatus.Success;
+        }
+        if (ctx.Arg32(1) == 36) // ProcessCookie
+        {
+            if (ctx.Arg(4) != 0) ctx.Write(ctx.Arg(4), 4u);
+            if (length != 4) return NtStatus.InfoLengthMismatch;
+            if (ctx.Arg(2) == 0 || !ctx.Memory.IsWritable(ctx.Arg(2), 4)) return NtStatus.AccessViolation;
+            ctx.Write(ctx.Arg(2), process.Cookie);
+            return NtStatus.Success;
+        }
         if (ctx.Arg32(1) == 24) // ProcessSessionInformation
         {
             if (ctx.Arg(4) != 0) ctx.Write(ctx.Arg(4), 4u);

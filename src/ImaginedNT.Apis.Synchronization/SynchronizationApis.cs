@@ -101,13 +101,22 @@ public static class SynchronizationApis
         if ((access & NtAccess.GenericRead) != 0) access = (access & ~NtAccess.GenericRead) | 0x00120001;
         if ((access & NtAccess.GenericWrite) != 0) access = (access & ~NtAccess.GenericWrite) | 0x00020002;
         var handle = ctx.Handles.Create(obj, access);
-        if (handle == 0) ctx.SetLastError(Win32Error.AccessDenied);
+        if (handle == 0)
+        {
+            ctx.SetLastError(Win32Error.AccessDenied);
+            if (IsServiceAutoStartComplete(obj.Name))
+                ctx.Runtime.Trace.Warn($"event open denied: user={ctx.Thread.EffectiveToken.User.Sid}, allowed=0x{obj.Security?.GetAllowedAccess(ctx.Thread.EffectiveToken):X8}, requested=0x{access:X8}", ctx.Process.Id, ctx.Thread.Id);
+        }
         return handle;
     }
 
-    private static ResourceSecurity DefaultSecurity(ApiCallContext ctx) => new([
-        new(ctx.Thread.EffectiveToken.User.Sid, uint.MaxValue), new("S-1-5-18", uint.MaxValue)
-    ]);
+    private static ResourceSecurity DefaultSecurity(ApiCallContext ctx, string? name = null) => new(
+        IsServiceAutoStartComplete(name)
+            ? [new(ctx.Thread.EffectiveToken.User.Sid, uint.MaxValue), new("S-1-5-18", uint.MaxValue), new("S-1-5-20", NtAccess.Synchronize)]
+            : [new(ctx.Thread.EffectiveToken.User.Sid, uint.MaxValue), new("S-1-5-18", uint.MaxValue)]);
+
+    private static bool IsServiceAutoStartComplete(string? name) =>
+        name?.EndsWith("SC_AutoStartComplete", StringComparison.OrdinalIgnoreCase) == true;
 
     private static ulong CreateNamedOrOpen<T>(ApiCallContext ctx, string? name, Func<T> factory, out T? result, out uint status)
         where T : NtObject
@@ -142,9 +151,11 @@ public static class SynchronizationApis
             }
 
             var created = factory();
-            created.Security = DefaultSecurity(ctx);
+            created.Security = DefaultSecurity(ctx, name);
             created.Name = name;
             ctx.ObjectManager.CreateObject(path, created);
+            if (IsServiceAutoStartComplete(name))
+                ctx.Runtime.Trace.Info($"SC_AutoStartComplete security: name={name}, networkService=0x{created.Security.GetAllowedAccess(new AccessToken(new SecurityPrincipal("Network Service", "S-1-5-20"))):X8}", ctx.Process.Id, ctx.Thread.Id);
             result = created;
             var handle = OpenObjectHandle(ctx, created);
             created.Release();
@@ -192,13 +203,7 @@ public static class SynchronizationApis
     [VirtualApi("kernel32.dll", "CloseHandle", ApiCategory.Object)]
     private static ulong CloseHandle(ApiCallContext ctx)
     {
-        var handle = ctx.Arg(0);
-        if (handle is 0 or 1 or 2)
-        {
-            var status = ctx.Handles.Close(handle);
-            return BoolResult(ctx, status == NtStatus.Success, Win32FromStatus(status));
-        }
-        var result = ctx.Handles.Close(handle);
+        var result = CloseGuestHandle(ctx);
         return BoolResult(ctx, result == NtStatus.Success, Win32FromStatus(result));
     }
 
@@ -207,19 +212,58 @@ public static class SynchronizationApis
     {
         var handle = ctx.Arg(0);
         if (handle == CurrentProcessPseudoHandle || handle == CurrentThreadPseudoHandle) return NtStatus.InvalidHandle;
-        return ctx.Handles.Close(handle);
+        return CloseGuestHandle(ctx);
+    }
+
+    private static uint CloseGuestHandle(ApiCallContext c)
+    {
+        var status = c.Handles.Close(c.Arg(0));
+        return status;
     }
 
     [VirtualApi("kernel32.dll", "DuplicateHandle", ApiCategory.Object)]
     private static ulong DuplicateHandle(ApiCallContext ctx)
     {
-        // (sourceProcess, sourceHandle, targetProcess, targetHandlePtr, access, inherit, options)
+        var status = DuplicateObject(ctx, ctx.ArgBool(5));
+        return BoolResult(ctx, status == NtStatus.Success, Win32FromStatus(status));
+    }
+
+    [VirtualApi("ntdll.dll", "NtDuplicateObject", ApiCategory.Object, "ntdll!ZwDuplicateObject")]
+    private static ulong NtDuplicateObject(ApiCallContext ctx) => DuplicateObject(ctx, (ctx.Arg32(5) & 2) != 0);
+
+    private static uint DuplicateObject(ApiCallContext ctx, bool inherit)
+    {
+        bool IsCurrentProcess(ulong handle) => handle == CurrentProcessPseudoHandle ||
+            ctx.Handles.TryGet(handle, 0x40, out var p) == NtStatus.Success && p is ProcessObject po && ReferenceEquals(po.Process, ctx.Process);
+        if (!IsCurrentProcess(ctx.Arg(0)) || !IsCurrentProcess(ctx.Arg(2))) return NtStatus.NotSupported;
+        if ((ctx.Arg32(6) & ~3u) != 0) return NtStatus.InvalidParameter;
+        if (!ctx.Memory.IsWritable(ctx.Arg(3), 8)) return NtStatus.AccessViolation;
         var source = ctx.Arg(1);
-        var targetPtr = ctx.Arg(3);
-        var status = ctx.Handles.Duplicate(source, ctx.Arg32(4), out var newHandle, ctx.ArgBool(5));
-        if (status != NtStatus.Success) return BoolResult(ctx, false, Win32FromStatus(status));
-        if (targetPtr != 0) ctx.Memory.Write(targetPtr, newHandle);
-        return 1;
+        var access = (ctx.Arg32(6) & 2) != 0 ? 0u : ctx.Arg32(4);
+        ulong copy = 0;
+        try
+        {
+            if (source == CurrentProcessPseudoHandle || source == CurrentThreadPseudoHandle)
+            {
+                using NtObject obj = source == CurrentProcessPseudoHandle ? new ProcessObject(ctx.Process) : new ThreadObject(ctx.Thread);
+                var granted = (ctx.Arg32(6) & 2) != 0 ? 0x001FFFFFu : access;
+                if ((granted & ~0x001FFFFFu) != 0) return NtStatus.AccessDenied;
+                copy = ctx.Handles.Create(obj, granted, inheritable: inherit);
+            }
+            else
+            {
+                var status = ctx.Handles.Duplicate(source, access, out copy, inherit);
+                if (status != NtStatus.Success) return status;
+            }
+            try { ctx.Write(ctx.Arg(3), copy); }
+            catch { ctx.Handles.Close(copy); throw; }
+            return NtStatus.Success;
+        }
+        finally
+        {
+            if ((ctx.Arg32(6) & 1) != 0 && source != CurrentProcessPseudoHandle && source != CurrentThreadPseudoHandle)
+                ctx.Handles.Close(source);
+        }
     }
 
     [VirtualApi("kernel32.dll", "CompareObjectHandles", ApiCategory.Object)]
@@ -329,7 +373,24 @@ public static class SynchronizationApis
         var attrs = ctx.ReadObjectAttributes(ctx.Arg(2));
         var handle = OpenNamedHandle<EventObject>(ctx, attrs, out var status);
         if (status == NtStatus.Success && ctx.Arg(0) != 0) ctx.Memory.Write(ctx.Arg(0), handle);
+        if (status != NtStatus.Success)
+            ctx.Runtime.Trace.Warn($"NtOpenEvent name={attrs.FullPath ?? attrs.Name ?? "(unnamed)"}, access=0x{ctx.Arg32(1):X}, status=0x{status:X8}", ctx.Process.Id, ctx.Thread.Id);
         return status;
+    }
+
+    [VirtualApi("ntdll.dll", "NtQueryEvent", ApiCategory.Synchronization, "ntdll!ZwQueryEvent")]
+    private static ulong NtQueryEvent(ApiCallContext ctx)
+    {
+        if (ctx.Arg32(1) != 0) return NtStatus.InvalidInfoClass;
+        if (ctx.Arg(4) != 0) ctx.Write(ctx.Arg(4), 8u);
+        if (ctx.Arg32(3) < 8) return NtStatus.InfoLengthMismatch;
+        if (!ctx.Memory.IsWritable(ctx.Arg(2), 8)) return NtStatus.AccessViolation;
+        var status = ctx.Handles.TryGet(ctx.Arg(0), NtAccess.EventQueryState, out var obj);
+        if (status != NtStatus.Success) return status;
+        if (obj is not EventObject ev) return NtStatus.ObjectTypeMismatch;
+        ctx.Write(ctx.Arg(2), ev.ManualReset ? 0 : 1);
+        ctx.Write(ctx.Arg(2) + 4, ev.IsSignaled ? 1 : 0);
+        return NtStatus.Success;
     }
 
     [VirtualApi("ntdll.dll", "NtSetEvent", ApiCategory.Synchronization, "ntdll!ZwSetEvent")]

@@ -92,6 +92,12 @@ public sealed partial class DwmCompositor : UserControl
 
     public int WindowCount => _visuals.Values.Count(v => !v.IsChild);
 
+    public bool SendCtrlAltDelete()
+    {
+        Focus(FocusState.Programmatic);
+        return CompositorInput.SendCtrlAltDelete(_manager);
+    }
+
     public void SetHostWindow(Window? window)
     {
         _ownerWindow = window;
