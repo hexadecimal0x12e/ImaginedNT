@@ -56,8 +56,20 @@ public static partial class FileApis
             handle = ctx.Handles.Create(device, desiredAccess, name: path);
             return handle == 0 ? NtStatus.AccessDenied : NtStatus.Success;
         }
-        if (IsNamedPipe(path)) return disposition == CreateDisposition.Open
-            ? OpenNamedPipe(ctx, path, desiredAccess, null, out handle) : NtStatus.NotSupported;
+        if (IsNamedPipe(path))
+        {
+            if (disposition != CreateDisposition.Open) return NtStatus.NotSupported;
+            if ((options & CreateOptions.DirectoryFile) != 0 &&
+                ctx.Runtime.GetSession(ctx.Process.SessionId) is { } session &&
+                path.Equals(session.AppContainerNamedPipesPath, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!ctx.Thread.EffectiveToken.IsSystem) return NtStatus.AccessDenied;
+                if (ctx.ObjectManager.Open(path) is not DirectoryObject directory) return NtStatus.ObjectNameNotFound;
+                handle = ctx.Handles.Create(directory, desiredAccess);
+                return NtStatus.Success;
+            }
+            return OpenNamedPipe(ctx, path, desiredAccess, null, out handle);
+        }
         var status = ctx.Process.FileSystem.TryCreateOrOpen(path, desiredAccess, (ShareAccess)Win32ShareToNt(share),
             disposition, options, ctx.Process.CurrentDirectory, out var file);
         if (status != NtStatus.Success) return status;
@@ -73,11 +85,21 @@ public static partial class FileApis
         var kind = ctx.ArgInt32(0);
         return kind switch
         {
-            -10 => 0,
+            // STD_INPUT_HANDLE must be a usable (non-zero) handle for callers that treat 0 as
+            // "no console".  The seeded standard input lives at handle 0, so prefer a console
+            // input handle that was created for an attached console when there is one.
+            -10 => FindConsoleInput(ctx),
             -11 => 1,
             -12 => 2,
             _ => InvalidHandleValue
         };
+    }
+
+    private static ulong FindConsoleInput(ApiCallContext ctx)
+    {
+        foreach (var entry in ctx.Handles.Snapshot())
+            if (entry.Handle != 0 && entry.Object is ConsoleFileObject { CanRead: true }) return entry.Handle;
+        return 0;
     }
 
     [VirtualApi("kernel32.dll", "SetStdHandle", ApiCategory.Console)]
@@ -143,8 +165,11 @@ public static partial class FileApis
             System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(ctx.Arg(1), (int)count * 2)));
         try
         {
-            file.Write(bytes);
-            file.Flush();
+            if (!ConsoleOutputBridge.TryWrite(ctx.Process, bytes))
+            {
+                file.Write(bytes);
+                file.Flush();
+            }
         }
         catch (Exception ex) when (ex is IOException or NotSupportedException or UnauthorizedAccessException)
         {
@@ -161,6 +186,7 @@ public static partial class FileApis
     {
         var path = ReadUnicodeArg(ctx, 0);
         if (string.IsNullOrEmpty(path)) return FailInvalidHandle(ctx, Win32Error.PathNotFound);
+        if (VirtualImagePolicy.IsMissingModule(path)) return FailInvalidHandle(ctx, Win32Error.FileNotFound);
         try
         {
             var access = ctx.Arg32(1);
@@ -352,6 +378,11 @@ public static partial class FileApis
     {
         var path = ReadUnicodeArg(ctx, 0);
         if (path is null) return 0xFFFF_FFFFUL;
+        if (VirtualImagePolicy.IsMissingModule(path))
+        {
+            ctx.SetLastError(Win32Error.FileNotFound);
+            return 0xFFFF_FFFFUL;
+        }
         try
         {
             if (ctx.Runtime.Options.TraceNativeCalls)
@@ -382,6 +413,7 @@ public static partial class FileApis
         var path = ReadUnicodeArg(ctx, 0);
         if (string.IsNullOrEmpty(path) || ctx.Arg32(1) != 0 || ctx.Arg(2) == 0)
             return BoolResult(ctx, false, Win32Error.InvalidParameter);
+        if (VirtualImagePolicy.IsMissingModule(path)) return BoolResult(ctx, false, Win32Error.FileNotFound);
         try
         {
             var status = ctx.Process.FileSystem.TryMapMetadataPath(path, ctx.Process.CurrentDirectory, out var host);

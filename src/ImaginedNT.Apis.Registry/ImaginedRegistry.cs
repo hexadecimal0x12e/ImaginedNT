@@ -1,8 +1,10 @@
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Nt;
 using ImaginedNT.Core.Objects;
+using ImaginedNT.Core.Security;
 using static ImaginedNT.Apis.ApiHelpers;
 
 namespace ImaginedNT.Core.Runtime;
@@ -65,6 +67,7 @@ public static partial class ImaginedRegistry
 
     public static RegistryKeySnapshot? GetSnapshot(ImaginedRuntime runtime, string sandboxRoot, string path)
     {
+        if (RegistryKeyPolicy.IsHidden(path)) return null;
         var parts = path.Split('\\', 2, StringSplitOptions.RemoveEmptyEntries);
         var root = RegistryStore.RootNames.FirstOrDefault(p =>
             string.Equals(p.Value, parts.FirstOrDefault(), StringComparison.OrdinalIgnoreCase));
@@ -145,6 +148,24 @@ public static partial class ImaginedRegistry
             key.Path.StartsWith("HKEY_CURRENT_USER", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool CanCreateSubKey(RegistryKeyData key, AccessToken token)
+    {
+        if (key.UpdatedDacl is { } dacl) return dacl.Allows(token, CreateSubKey);
+        if (key.SecurityDescriptor is not { } bytes ||
+            new RawSecurityDescriptor(bytes, 0).DiscretionaryAcl is not { } acl) return true;
+        var allowed = false;
+        foreach (var entry in acl)
+        {
+            if (entry is not CommonAce ace || (ace.AceFlags & AceFlags.InheritOnly) != 0 ||
+                token.Match(ace.SecurityIdentifier.Value) < 0 ||
+                (unchecked((uint)ace.AccessMask) & (NtAccess.GenericAll | NtAccess.GenericWrite | CreateSubKey)) == 0)
+                continue;
+            if (ace.AceQualifier == AceQualifier.AccessDenied) return false;
+            if (ace.AceQualifier == AceQualifier.AccessAllowed && !ace.IsCallback) allowed = true;
+        }
+        return allowed;
+    }
+
     private static uint NormalizeAccess(ref uint access)
     {
         if ((access & 0x0300) == 0x0300) return Win32Error.InvalidParameter;
@@ -181,10 +202,52 @@ public static partial class ImaginedRegistry
     private static ulong NewHandle(ApiCallContext ctx, RegistryKeyObject parent, RegistryKeyData key,
         string path, uint access, bool inherit = false)
     {
+        if (key.UpdatedDacl is { } dacl && !dacl.Allows(ctx.Thread.EffectiveToken, access)) return 0;
         var suffix = string.Join("\\", path.Split('\\', StringSplitOptions.RemoveEmptyEntries));
         using var obj = new RegistryKeyObject(parent.Store, key,
             suffix.Length == 0 ? parent.Path : parent.Path + "\\" + suffix);
         return ctx.Handles.Create(obj, access, name: obj.Path, inheritable: inherit);
+    }
+
+    public static uint SetKeyDacl(ApiCallContext ctx, NtObject obj, RawAcl? acl, ControlFlags control)
+    {
+        if (obj is not RegistryKeyObject key) return NtStatus.ObjectTypeMismatch;
+        if (!ctx.Process.FileSystem.AllowWrites) return NtStatus.AccessDenied;
+        ResourceSecurity? permissions = null;
+        if (acl is not null)
+        {
+            var rules = new List<ImaginedNT.Core.Security.AccessRule>(acl.Count);
+            foreach (var entry in acl)
+            {
+                if (entry is not CommonAce ace || ace.IsCallback ||
+                    ace.AceQualifier is not (AceQualifier.AccessAllowed or AceQualifier.AccessDenied))
+                    return NtStatus.NotSupported;
+                var mask = unchecked((uint)ace.AccessMask);
+                if (NormalizeAccess(ref mask) != 0) return NtStatus.InvalidParameter;
+                ace.AccessMask = unchecked((int)mask);
+                rules.Add(new(ace.SecurityIdentifier.Value, mask, ace.AceQualifier == AceQualifier.AccessAllowed, (byte)ace.AceFlags));
+            }
+            permissions = new(rules);
+        }
+
+        var error = RegistryOperation(ctx, () =>
+        {
+            lock (key.Store.Gate)
+            {
+                if (key.Key.Deleted) return KeyDeleted;
+                var previous = key.NativeSecurityDescriptor is { } bytes ? new RawSecurityDescriptor(bytes, 0) : null;
+                const ControlFlags daclFlags = ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclDefaulted |
+                    ControlFlags.DiscretionaryAclProtected | ControlFlags.DiscretionaryAclAutoInherited |
+                    ControlFlags.DiscretionaryAclAutoInheritRequired;
+                var flags = ((previous?.ControlFlags ?? 0) & ~daclFlags) | (control & daclFlags) | ControlFlags.SelfRelative;
+                var descriptor = new RawSecurityDescriptor(flags, previous?.Owner, previous?.Group, previous?.SystemAcl, acl);
+                var data = new byte[descriptor.BinaryLength];
+                descriptor.GetBinaryForm(data, 0);
+                key.Store.SetDacl(key.Key, data, permissions);
+                return 0;
+            }
+        });
+        return error == KeyDeleted ? 0xC000017Cu : NtStatus.FromWin32((int)error);
     }
 
     [VirtualApi("advapi32.dll", "RegOpenKeyExW", ApiCategory.Registry, "kernelbase!RegOpenKeyExW")]
@@ -208,9 +271,18 @@ public static partial class ImaginedRegistry
             if (!CanAccessKey(ctx, key, access)) return Win32Error.AccessDenied;
             var target = RegistryStore.Find(key.Key, path);
             if (target is null) return Win32Error.FileNotFound;
+            // WinRT activatable classes backed by packages this image cannot provide are hidden so
+            // the guest takes its documented fallback instead of failing inside the package graph.
+            if (RegistryKeyPolicy.IsHidden(key.Path + "\\" + path.TrimStart('\\'))) return Win32Error.FileNotFound;
+            if (ctx.Process.ImagePath.EndsWith("svchost.exe", StringComparison.OrdinalIgnoreCase) &&
+                path.Contains("Svchost", StringComparison.OrdinalIgnoreCase))
+                ctx.Runtime.Trace.Info($"svchost key open: request='{path}', values={target.Values.Count} " +
+                    $"[{string.Join(",", target.Values.Keys.Take(8))}], subkeys={target.SubKeys.Count}", ctx.Process.Id, ctx.Thread.Id);
             if (target.Hive.ReadOnly && (access & (SetValue | CreateSubKey | Delete | 0x000C0020)) != 0)
                 return Win32Error.AccessDenied;
-            ctx.Write(result, NewHandle(ctx, key, target, path, access));
+            var handle = NewHandle(ctx, key, target, path, access);
+            if (handle == 0) return Win32Error.AccessDenied;
+            ctx.Write(result, handle);
             return 0;
         });
     }
@@ -226,7 +298,8 @@ public static partial class ImaginedRegistry
         if (result == 0) return Win32Error.InvalidParameter;
         ctx.Write(result, 0UL);
         if (extended && ctx.Arg32(2) != 0) return Win32Error.InvalidParameter;
-        if (extended && ctx.Arg32(4) != 0) return Win32Error.NotSupported;
+        var options = extended ? ctx.Arg32(4) : 0;
+        if ((options & ~1u) != 0) return Win32Error.NotSupported;
         var access = extended ? ctx.Arg32(5) : KeyAllAccess;
         var error = NormalizeAccess(ref access);
         if (error != 0) return error;
@@ -234,13 +307,20 @@ public static partial class ImaginedRegistry
         if (!ValidPath(path)) return Win32Error.InvalidParameter;
         var className = extended ? ReadPath(ctx, 3) : "";
         if (className.Length > 255) return Win32Error.InvalidParameter;
-        return WithKey(ctx, CreateSubKey, key =>
+        return WithKey(ctx, 0, key =>
         {
-            var target = key.Store.Create(key.Key, path, className, out var created);
+            var token = ctx.Thread.EffectiveToken;
+            if (!ctx.Process.FileSystem.AllowWrites || key.Key.Hive.ReadOnly ||
+                !CanAccessKey(ctx, key, CreateSubKey) || !CanCreateSubKey(key.Key, token))
+                return Win32Error.AccessDenied;
+            var target = key.Store.Create(key.Key, path, className, out var created, volatileKey: (options & 1) != 0,
+                canCreate: parent => CanCreateSubKey(parent, token));
             if (target.Hive.ReadOnly && (access & (SetValue | CreateSubKey | Delete | 0x000C0020)) != 0)
                 return Win32Error.AccessDenied;
             var inherit = extended && ctx.Arg(6) != 0 && ctx.Read<int>(ctx.Arg(6) + 16) != 0;
-            ctx.Write(result, NewHandle(ctx, key, target, path, access, inherit));
+            var handle = NewHandle(ctx, key, target, path, access, inherit);
+            if (handle == 0) return Win32Error.AccessDenied;
+            ctx.Write(result, handle);
             if (extended) ctx.WriteUInt32IfNotNull(ctx.Arg(8), created ? 1u : 2u);
             return 0;
         });
@@ -318,6 +398,16 @@ public static partial class ImaginedRegistry
                     ctx.Runtime.Trace.Info($"service registry value missing: pid={ctx.Process.Id}, key={key.Path}, name={name}", ctx.Process.Id, ctx.Thread.Id);
                 return Win32Error.FileNotFound;
             }
+            if (ctx.Process.ImagePath.EndsWith("svchost.exe", StringComparison.OrdinalIgnoreCase) &&
+                key.Path.Contains("Svchost", StringComparison.OrdinalIgnoreCase))
+            {
+                var preview = value.Type is 1 or 2 or 7
+                    ? Encoding.Unicode.GetString(value.Data).TrimEnd('\0').Replace('\0', '|')
+                    : $"len={value.Data.Length}";
+                if (preview.Length > 240) preview = preview[..240] + "…";
+                ctx.Runtime.Trace.Info($"svchost group query: key={key.Path}, name={name}, type={value.Type}, len={value.Data.Length}, data={preview}",
+                    ctx.Process.Id, ctx.Thread.Id);
+            }
             if (key.Path.Contains(@"\Services\RpcSs", StringComparison.OrdinalIgnoreCase) ||
                 key.Path.Contains(@"\Services\RpcEptMapper", StringComparison.OrdinalIgnoreCase) ||
                 key.Path.Contains(@"\Services\LSM", StringComparison.OrdinalIgnoreCase))
@@ -354,6 +444,16 @@ public static partial class ImaginedRegistry
                     key.Path.Contains(@"\Services\LSM", StringComparison.OrdinalIgnoreCase))
                     ctx.Runtime.Trace.Info($"service registry value missing: pid={ctx.Process.Id}, key={key.Path}\\{path}, name={name}", ctx.Process.Id, ctx.Thread.Id);
                 return Win32Error.FileNotFound;
+            }
+            if (ctx.Process.ImagePath.EndsWith("svchost.exe", StringComparison.OrdinalIgnoreCase) &&
+                path.Contains("Svchost", StringComparison.OrdinalIgnoreCase))
+            {
+                var preview = value.Type is 1 or 2 or 7
+                    ? Encoding.Unicode.GetString(value.Data).TrimEnd('\0').Replace('\0', '|')
+                    : $"len={value.Data.Length}";
+                if (preview.Length > 300) preview = preview[..300] + "…";
+                ctx.Runtime.Trace.Info($"svchost group get: path='{path}', name={name}, type={value.Type}, len={value.Data.Length}, data={preview}",
+                    ctx.Process.Id, ctx.Thread.Id);
             }
             if (IsStringType(value.Type))
             {
@@ -494,6 +594,24 @@ public static partial class ImaginedRegistry
         return WithKey(ctx, QueryValue, key =>
         {
             var values = key.Key.Values.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (ctx.Process.ImagePath.EndsWith("svchost.exe", StringComparison.OrdinalIgnoreCase) &&
+                key.Path.Contains(@"\Svchost", StringComparison.OrdinalIgnoreCase))
+            {
+                var index = (int)ctx.Arg32(1);
+                var entry = index < values.Length ? values[index] : default;
+                var preview = "(no more)";
+                if (index < values.Length)
+                {
+                    var data = ValueBytes(ctx, entry.Value);
+                    preview = entry.Value.Type is 1 or 2 or 7
+                        ? Encoding.Unicode.GetString(data).TrimEnd('\0').Replace('\0', '|')
+                        : $"len={data.Length}";
+                    if (preview.Length > 200) preview = preview[..200] + "…";
+                }
+                ctx.Runtime.Trace.Info($"svchost group value: key={key.Path}, index={index}/{values.Length}, " +
+                    $"name={(index < values.Length ? entry.Key : "")}, type={(index < values.Length ? entry.Value.Type : 0)}, data={preview}",
+                    ctx.Process.Id, ctx.Thread.Id);
+            }
             if (ctx.Arg32(1) >= values.Length) return NoMoreItems;
             var value = values[(int)ctx.Arg32(1)];
             var error = WriteString(ctx, value.Key, ctx.Arg(2), ctx.Arg(3));

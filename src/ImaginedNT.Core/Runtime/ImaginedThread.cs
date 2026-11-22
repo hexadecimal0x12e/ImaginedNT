@@ -22,6 +22,8 @@ public sealed class ImaginedThread : IDisposable
 {
     private readonly object _gate = new();
     private readonly ManualResetEventSlim _exitedSignal = new(initialState: false);
+    private readonly ManualResetEventSlim _alertSignal = new(initialState: false);
+    private int _alertPending;
     internal nint ExitWaitHandle => _exitedSignal.WaitHandle.SafeWaitHandle.DangerousGetHandle();
     private readonly Dictionary<int, ulong> _tlsValues = new();
     private readonly Thread? _managedThread;
@@ -38,7 +40,8 @@ public sealed class ImaginedThread : IDisposable
     private int _terminationExitCode;
     private volatile bool _exitRequested;
     private ulong _teb, _hostRpcState, _guestRpcState;
-    private bool _rpcIsGuest;
+    private uint _hostImpersonationState;
+    private bool _tebIsGuest;
     private readonly Func<ImaginedProcessContext, CancellationToken, Task<int>>? _entryPoint;
     private readonly CancellationTokenSource? _cancellation;
 
@@ -334,6 +337,49 @@ public sealed class ImaginedThread : IDisposable
             if (_handle != IntPtr.Zero) NativeMethods.CancelSynchronousIo(_handle);
     }
 
+    // ---- threadpool alerts (NtAlertThreadByThreadId / NtWaitForAlertByThreadId) ----------------
+    // ntdll's thread pool wakes a worker by alerting its thread id; the worker then blocks in
+    // NtWaitForAlertByThreadId.  A one-shot pending flag keeps the worker genuinely asleep instead
+    // of spinning on an unimplemented syscall.
+
+    /// <summary>Queues a threadpool alert for this thread; returns true when none was pending.</summary>
+    internal bool Alert()
+    {
+        var first = Interlocked.Exchange(ref _alertPending, 1) == 0;
+        _alertSignal.Set();
+        return first;
+    }
+
+    /// <summary>Consumes a pending alert without blocking.</summary>
+    internal bool TryConsumeAlert()
+    {
+        if (Interlocked.Exchange(ref _alertPending, 0) == 0) return false;
+        _alertSignal.Reset();
+        return true;
+    }
+
+    /// <summary>Waits for an alert for up to <paramref name="timeout"/> ms (uint.MaxValue = infinite).</summary>
+    internal bool WaitForAlert(uint timeout)
+    {
+        if (TryConsumeAlert()) return true;
+        var infinite = timeout == uint.MaxValue;
+        var start = Environment.TickCount64;
+        const int slice = 25;
+        while (true)
+        {
+            if (TerminationRequested || Process.IsTerminating) return false;
+            int wait;
+            if (infinite) wait = slice;
+            else
+            {
+                var remaining = (long)timeout - (Environment.TickCount64 - start);
+                if (remaining <= 0) return TryConsumeAlert();
+                wait = (int)Math.Min(remaining, slice);
+            }
+            if (_alertSignal.Wait(wait) && TryConsumeAlert()) return true;
+        }
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -371,20 +417,54 @@ public sealed class ImaginedThread : IDisposable
         var previousAddress = GuestCallAddress;
         GuestCallAddress = address;
         GuestCallDepth++;
+        if (GuestCallDepth == 1)
+        {
+            // Guard: a guest entry that is not mapped to an image can only crash the host, and a
+            // crash here kills the CLR instead of just the guest thread.
+            var mapped = Process.Memory.IsReadable(address, 1);
+            Process.Trace.Info($"invoke guest entry: pid={Process.Id}, thread={Id}, start=0x{address:X} ({Process.DescribeAddress(address)}), mapped={mapped}, phase={InitializationPhase}",
+                Process.Id, Id);
+            if (!mapped)
+            {
+                GuestCallDepth--;
+                GuestCallAddress = previousAddress;
+                Process.Trace.Error($"guest entry 0x{address:X16} is not executable in this process; terminating the guest thread",
+                    Process.Id, Id);
+                throw new GuestThreadExitException(unchecked((int)0xC0000005));
+            }
+        }
         if (GuestCallDepth >= 8 && (GuestCallDepth & (GuestCallDepth - 1)) == 0 &&
             Interlocked.Exchange(ref _maxLoggedGuestCallDepth, GuestCallDepth) < GuestCallDepth)
             Process.Trace.Warn($"guest native call nesting: depth={GuestCallDepth}, address={Process.DescribeAddress(address)}, phase={InitializationPhase}", Process.Id, Id);
         int? lastError = null;
-        var previousRpc = SwitchRpcState(true);
+        var previousTeb = SwitchTebState(true);
         try
         {
             var launcher = (delegate* unmanaged<ulong, ulong*, ulong*, ulong*, ulong>)(nint)Process.Runtime.Thunks.LauncherAddress;
-            var result = launcher(address, args, (ulong*)_launcherContext, faultInfo);
+            ulong result;
+            try
+            {
+                result = launcher(address, args, (ulong*)_launcherContext, faultInfo);
+            }
+            catch (SEHException ex)
+            {
+                // A structured exception that escaped the launcher's own fault handler would take the
+                // whole host down together with the CLR; contain it to the guest thread instead.
+                Process.Trace.Error($"guest call 0x{address:X16} ({Process.DescribeAddress(address)}) raised SEH 0x{ex.HResult:X8}; " +
+                    $"containing it in the guest thread, phase={InitializationPhase}", Process.Id, Id);
+                if (Environment.GetEnvironmentVariable("IMAGINEDNT_NO_GUEST_PROCESS_TERMINATION") != "1")
+                    Process.Terminate(unchecked((int)0xC0000005));
+                throw new GuestProcessFaultException(unchecked((int)0xC0000005));
+            }
+            if (GuestCallDepth == 1)
+                Process.Trace.Info($"guest entry returned: pid={Process.Id}, thread={Id}, start=0x{address:X}, result=0x{result:X}, fault=0x{faultInfo[0]:X8}, phase={InitializationPhase}",
+                    Process.Id, Id);
             lastError = NativeMethods.GetLastError();
             if (faultInfo[0] != 0)
             {
                 Process.Trace.Error($"unhandled guest exception 0x{faultInfo[0]:X8} at {Process.DescribeAddress(faultInfo[1])}; phase={InitializationPhase}; stopping virtual process", Process.Id, Id);
-                Process.Terminate(unchecked((int)faultInfo[0]));
+                if (Environment.GetEnvironmentVariable("IMAGINEDNT_NO_GUEST_PROCESS_TERMINATION") != "1")
+                    Process.Terminate(unchecked((int)faultInfo[0]));
                 throw new GuestProcessFaultException(unchecked((int)faultInfo[0]));
             }
             if (Process.FaultExitCode is int code) throw new GuestProcessFaultException(code);
@@ -394,7 +474,7 @@ public sealed class ImaginedThread : IDisposable
         }
         finally
         {
-            SwitchRpcState(previousRpc);
+            SwitchTebState(previousTeb);
             *(ulong*)_launcherContext = previous;
             GuestCallAddress = previousAddress;
             GuestCallDepth--;
@@ -402,9 +482,9 @@ public sealed class ImaginedThread : IDisposable
         }
     }
 
-    internal unsafe bool SwitchRpcState(bool guest)
+    internal unsafe bool SwitchTebState(bool guest)
     {
-        var previous = _rpcIsGuest;
+        var previous = _tebIsGuest;
         if (previous == guest || Process.Runtime.Installation is null) return previous;
         if (_teb == 0)
         {
@@ -415,17 +495,21 @@ public sealed class ImaginedThread : IDisposable
         }
         // RPCRT4 stores version-specific thread data here; host thread detach must never consume the guest block.
         var slot = (ulong*)(_teb + 0x1698);
+        var impersonating = (uint*)(_teb + 0x179c);
         if (guest)
         {
             _hostRpcState = *slot;
             *slot = _guestRpcState;
+            _hostImpersonationState = *impersonating;
+            *impersonating = ImpersonationToken is null ? 0u : 1u;
         }
         else
         {
             _guestRpcState = *slot;
             *slot = _hostRpcState;
+            *impersonating = _hostImpersonationState;
         }
-        _rpcIsGuest = guest;
+        _tebIsGuest = guest;
         return previous;
     }
 
@@ -498,6 +582,7 @@ public sealed class ImaginedThread : IDisposable
         }
         finally
         {
+            Process.StaticTls.ReleaseThread(this);
             Process.Trace.Emit(TraceKind.Thread, $"guest thread stopped: native={NativeId}, state={State}, exit=0x{unchecked((uint)(ExitCode ?? -1)):X8}, phase={InitializationPhase}",
                 Process.Id, Id);
             InitializationPhase = null;

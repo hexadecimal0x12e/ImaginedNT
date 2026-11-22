@@ -50,8 +50,12 @@ public static class ThreadPriorityApis
                 if (status != NtStatus.Success) return status;
                 if (obj is not TokenObject t || !t.Impersonation) return 0xC00000A8;
                 token = t.Token;
-                if (token.User.Sid != c.Thread.EffectiveToken.User.Sid && !c.Thread.EffectiveToken.IsSystem &&
-                    !c.Thread.EffectiveToken.HasPrivilege("SeImpersonatePrivilege")) return NtStatus.PrivilegeNotHeld;
+                var caller = c.Thread.EffectiveToken;
+                var primary = c.Process.Token;
+                var restoringOwnIdentity = thread!.Process == c.Process && token.User.Sid == primary.User.Sid &&
+                    token.AuthenticationId == primary.AuthenticationId;
+                if (!restoringOwnIdentity && token.User.Sid != caller.User.Sid && !caller.IsSystem &&
+                    !caller.HasPrivilege("SeImpersonatePrivilege")) return NtStatus.PrivilegeNotHeld;
             }
             thread!.ImpersonationToken = token;
             return NtStatus.Success;

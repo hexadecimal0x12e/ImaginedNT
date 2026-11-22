@@ -57,6 +57,10 @@ public static partial class PackageApis
     [VirtualApi("kernel32", "GetCurrentPackageId", ApiCategory.Package)]
     private static ulong GetCurrentPackageId(ApiCallContext c) =>
         c.Process.PackageIdentity is { } p ? WriteId(c, p, 0) : NoPackage;
+    [VirtualApi("kernel.appcore.dll", "GetCurrentPackageId", ApiCategory.Package)]
+    private static ulong AppCoreGetCurrentPackageId(ApiCallContext c) => NoPackage;
+    [VirtualApi("kernel.appcore.dll", "GetCurrentPackageInfo", ApiCategory.Package)]
+    private static ulong AppCoreGetCurrentPackageInfo(ApiCallContext c) => NoPackage;
     [VirtualApi("kernel32", "GetPackageId", ApiCategory.Package)]
     private static ulong GetPackageId(ApiCallContext c)
     {

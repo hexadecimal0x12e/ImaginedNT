@@ -1,7 +1,8 @@
 {
   "profiles": {
     "Package": {
-      "commandName": "MsixPackage"
+      "commandName": "MsixPackage",
+      "nativeDebugging": false
     },
     "Unpackaged": {
       "commandName": "Project"

@@ -2,6 +2,7 @@ using ImaginedNT.FullTrustApp.Hosting;
 using ImaginedNT.Core.Io;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Windows.Storage;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
@@ -147,5 +148,91 @@ public sealed partial class SandboxPage : Page
             await Windows.System.Launcher.LaunchFolderPathAsync(AppRuntime.SandboxRoot);
         }
         catch (Exception ex) { AppRuntime.ReportError("打开沙盒目录", ex); }
+    }
+
+    private async void OnExportLocalStateClicked(object sender, RoutedEventArgs args)
+    {
+        try
+        {
+            var destination = await PickFolderAsync();
+            if (destination is null) return;
+
+            var source = Path.GetFullPath(AppRuntime.DiagnosticDirectory);
+            destination = Path.GetFullPath(destination);
+            if (IsSameOrDescendantPath(destination, source))
+            {
+                AppRuntime.SetMessage("目标文件夹不能是 LocalState 或其子文件夹。");
+                return;
+            }
+
+            ExportLocalStateButton.IsEnabled = false;
+            var sourceFolder = await StorageFolder.GetFolderFromPathAsync(source);
+            var (filesCopied, foldersCopied, failures) = await CopyFolderContentsAsync(sourceFolder, destination);
+
+            if (failures.Count == 0)
+            {
+                AppRuntime.SetMessage($"LocalState 导出完成：已复制 {filesCopied} 个文件和 {foldersCopied} 个文件夹。");
+                AppRuntime.Log.Info($"LocalState exported: source={source}, destination={destination}, files={filesCopied}, folders={foldersCopied}");
+            }
+            else
+            {
+                foreach (var failure in failures) AppRuntime.Log.Error($"LocalState export item failed: {failure}");
+                AppRuntime.SetMessage($"LocalState 部分导出完成：已复制 {filesCopied} 个文件和 {foldersCopied} 个文件夹，{failures.Count} 项失败。");
+            }
+        }
+        catch (Exception ex) { AppRuntime.ReportError("导出 LocalState", ex); }
+        finally { ExportLocalStateButton.IsEnabled = true; }
+    }
+
+    private static async Task<(int FilesCopied, int FoldersCopied, List<string> Failures)> CopyFolderContentsAsync(
+        StorageFolder source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        var filesCopied = 0;
+        var foldersCopied = 0;
+        var failures = new List<string>();
+
+        foreach (var file in await source.GetFilesAsync())
+        {
+            var targetPath = Path.Combine(destination, file.Name);
+            try
+            {
+                await using var input = await file.OpenStreamForReadAsync();
+                await using var output = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                await input.CopyToAsync(output);
+                filesCopied++;
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{file.Path}: {ex.Message}");
+            }
+        }
+
+        foreach (var folder in await source.GetFoldersAsync())
+        {
+            var targetPath = Path.Combine(destination, folder.Name);
+            try
+            {
+                Directory.CreateDirectory(targetPath);
+                foldersCopied++;
+                var result = await CopyFolderContentsAsync(folder, targetPath);
+                filesCopied += result.FilesCopied;
+                foldersCopied += result.FoldersCopied;
+                failures.AddRange(result.Failures);
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{folder.Path}: {ex.Message}");
+            }
+        }
+
+        return (filesCopied, foldersCopied, failures);
+    }
+
+    private static bool IsSameOrDescendantPath(string candidate, string parent)
+    {
+        var parentWithSeparator = Path.TrimEndingDirectorySeparator(parent) + Path.DirectorySeparatorChar;
+        return candidate.Equals(parent, StringComparison.OrdinalIgnoreCase) ||
+            candidate.StartsWith(parentWithSeparator, StringComparison.OrdinalIgnoreCase);
     }
 }

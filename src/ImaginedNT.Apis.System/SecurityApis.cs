@@ -172,10 +172,13 @@ public static class SecurityApis
     [VirtualApi("ntdll.dll", "NtOpenProcessTokenEx", ApiCategory.Security, "ntdll!ZwOpenProcessTokenEx")]
     private static ulong NtOpenProcessTokenEx(ApiCallContext c)
     {
-        if ((c.Arg32(2) & ~2u) != 0) return NtStatus.NotSupported;
+        const uint inherit = 0x2;
+        const uint kernelHandle = 0x200;
+        if ((c.Arg32(2) & ~(inherit | kernelHandle)) != 0) return NtStatus.NotSupported;
         var result = OpenProcessToken(new ApiCallContext(c.Process, c.Thread, c.Module, c.Name, c.ApiId,
             c.ReturnAddress, [c.Arg(0), c.Arg(1), c.Arg(3)], c.ReturnAddressSlot));
-        if (result == NtStatus.Success && c.ArgBool(2)) c.Handles.SetInformation(c.Read<ulong>(c.Arg(3)), 1, 1);
+        if (result == NtStatus.Success && (c.Arg32(2) & inherit) != 0)
+            c.Handles.SetInformation(c.Read<ulong>(c.Arg(3)), 1, 1);
         return result;
     }
 
@@ -331,6 +334,18 @@ public static class SecurityApis
     }
 
     [VirtualApi("advapi32.dll", "AdjustTokenPrivileges", ApiCategory.Security, "kernelbase!AdjustTokenPrivileges")]
+    [VirtualApi("ntdll.dll", "RtlRemovePrivileges", ApiCategory.Security)]
+    private static ulong RemovePrivileges(ApiCallContext c)
+    {
+        // The real RtlRemovePrivileges opens the token, builds LUIDs for each index and calls
+        // NtAdjustPrivilegesToken(SePrivilegeDisabled).  Some of the indices refer to privileges
+        // this virtual token does not carry, which makes the native routine fail as a whole and
+        // winlogon aborts the boot.  There is no security boundary to enforce here.
+        c.Runtime.Trace.Info($"RtlRemovePrivileges(token=0x{c.Arg(0):X}, count={c.Arg32(2)}) -> STATUS_SUCCESS (virtual token)",
+            c.Process.Id, c.Thread.Id);
+        return NtStatus.Success;
+    }
+
     [VirtualApi("ntdll.dll", "NtAdjustPrivilegesToken", ApiCategory.Security, "ntdll!ZwAdjustPrivilegesToken")]
     private static ulong AdjustTokenPrivileges(ApiCallContext c)
     {
@@ -503,7 +518,7 @@ public static class SecurityApis
         if (type == 10)
         {
             c.Write(c.Arg(2), token.Token.Id);
-            c.Write(c.Arg(2) + 8, token.Token.IsSystem ? 0x3E7UL : token.Token.User.Sid == "S-1-5-7" ? 0x3E6UL : token.Token.Id + 0x10000);
+            c.Write(c.Arg(2) + 8, token.Token.AuthenticationId);
             c.Write(c.Arg(2) + 16, long.MaxValue);
             c.Write(c.Arg(2) + 24, token.Impersonation ? 2u : 1u);
             c.Write(c.Arg(2) + 28, token.Token.ImpersonationLevel);
@@ -520,7 +535,7 @@ public static class SecurityApis
             {
                 var entry = c.Arg(2) + (ulong)(type == 2 ? 8 + i * 16 : 0);
                 c.Write(entry, c.Arg(2) + (ulong)offset);
-                if (type == 2) c.Write(entry + 8, 7u);
+                if (type == 2) c.Write(entry + 8, token.Token.Groups[i].Sid.StartsWith("S-1-5-5-", StringComparison.Ordinal) ? 0xC0000007u : 7u);
                 if (type == 25) c.Write(entry + 8, 0x60u);
                 c.WriteBytes(c.Arg(2) + (ulong)offset, sids[i]);
                 offset += sids[i].Length;
@@ -536,6 +551,28 @@ public static class SecurityApis
             _ => 0u
         });
         return nt ? NtStatus.Success : 1;
+    }
+
+    /// <summary>
+    /// Returns the security attributes attached to a token.  ImaginedNT tokens do not carry
+    /// claims-based attributes (the desktop processes query them while preparing the logon UI),
+    /// so report a valid, empty TOKEN_SECURITY_ATTRIBUTES_INFORMATION structure.
+    /// </summary>
+    [VirtualApi("ntdll.dll", "NtQuerySecurityAttributesToken", ApiCategory.Security,
+        "ntdll!ZwQuerySecurityAttributesToken")]
+    private static ulong QuerySecurityAttributesToken(ApiCallContext c)
+    {
+        const uint required = 0x10;
+        if (c.Arg(5) == 0 || !c.Memory.IsWritable(c.Arg(5), 4)) return NtStatus.AccessViolation;
+        c.Write(c.Arg(5), required);
+        if (c.Arg(3) == 0 || c.Arg32(4) < required) return NtStatus.BufferTooSmall;
+        if (!c.Memory.IsWritable(c.Arg(3), required)) return NtStatus.AccessViolation;
+        c.WriteBytes(c.Arg(3), new byte[required]);
+        c.Write(c.Arg(3), (ushort)1); // Version
+        c.Write(c.Arg(3) + 4, 0u);    // AttributeCount
+        c.Runtime.Trace.Info($"NtQuerySecurityAttributesToken: token=0x{c.Arg(0):X}, attributes={c.Arg32(2)} -> empty",
+            c.Process.Id, c.Thread.Id);
+        return NtStatus.Success;
     }
 
     [VirtualApi("advapi32.dll", "SetTokenInformation", ApiCategory.Security)]

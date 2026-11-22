@@ -1,3 +1,4 @@
+using ImaginedNT.FullTrustApp.Hosting;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 
@@ -10,6 +11,10 @@ public sealed partial class MainWindow : Window
 
     public MainWindow()
     {
+        AppDomain.CurrentDomain.ProcessExit += (s, e) =>
+        {
+            AppRuntime.Log.Flush();
+        };
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);

@@ -10,3 +10,5 @@ artifacts/
 
 # sample object files (the .exe fixtures are rebuilt by samples/build-samples.ps1)
 samples/bin/*.obj
+
+/memory.md

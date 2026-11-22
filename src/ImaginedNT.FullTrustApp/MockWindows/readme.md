@@ -2,15 +2,17 @@
 
 FullTrustApp 默认使用 `D:\code\playground\ImaginedNT\OSRoot` 中的 Windows 10 LTSC 2021。旧配置首次加载时切换到此源；随后仍可在沙盒页面选择其他根目录。根目录包含 Windows 安装时启用真实映像启动路径，否则使用下述托管模拟模式。
 
-安装模式由托管 SMSS/CSRSS 边界初始化会话，再通过 PE 加载器启动真实 `wininit.exe`、`winlogon.exe` 和 `LogonUI.exe`。桌面由宿主的 XAML 合成器呈现，不启动真实 DWM。真实 LogonUI 在 `WinSta0\Winlogon` 上运行，其 GDI 窗口由现有合成器显示；它使用的 `logoncontroller.dll` 作为来宾进程内 COM 服务器注册。工具栏可向当前来宾窗口注入 Ctrl+Alt+Del 按键序列，供登录界面响应 SAS 提示。安装模式不显示宿主模拟登录面板，也不使用 `ConsoleHost` 承载 GUI 程序。
+安装模式由托管 SMSS/CSRSS 边界初始化会话，再通过 PE 加载器启动真实 `wininit.exe`、`services.exe`、`lsass.exe`、`winlogon.exe` 和 `LogonUI.exe`。登录界面来自镜像中的真实组件：`LogonUI.exe` 通过 COM 激活 `logoncontroller.dll`，不经过宿主 XAML 面板，也不使用托管控制台 TUI。桌面由宿主的 XAML 合成器呈现来宾 USER32/GDI 窗口，不启动真实 DWM。
+
+当前启动链已能走到 `winlogon` 加载 `uxinit.dll`/`dwminit.dll` 并拉起 `fontdrvhost.exe`。仍在补齐的边界是 LSM（`svchost -k DcomLaunch -s LSM`）的启动：它对 `\RPC Control\lsasspirpc` 的 LSA policy 查询在来宾 LSASS 中返回 `STATUS_NOT_SUPPORTED`，LSM 因此注销 `\RPC Control\LSMApi` 并退出；winlogon 随后收到 `RPC_S_UNKNOWN_IF`，走 `DwmpTerminateSessionProcess` 结束会话，LogonUI 随之退出。`LsaPolicyApis`/`LsaLookupApis` 已在运行时侧提供托管策略与名称查询，但 LSM 仍通过 guest sechost 的内部路径发起 RPC，下一步需要让这些请求命中托管策略实现（或补齐该 RPC 服务），LSM 才能完成启动并让 LogonUI 建窗。
 
 系统 DLL、API Set v6 映射及 ntdll/win32u 系统调用编号取自源安装，不为缺失的系统接口回退到宿主。系统注册表加载 `Windows\System32\config` 中的 SYSTEM、SOFTWARE、SAM、SECURITY、DEFAULT；修改写入应用本地目录 `Windows/<源路径哈希>/registry`，用户 hive 按 ProfileList 加载。`CurrentControlSet` 跟随 SYSTEM 的 Select\Current。组件导入清单位于同目录上一级的 `windows-images.json`，包含延迟导入及托管绑定标记；未被托管实现覆盖的导入不等于缺失，也不代表其原生实现可以正常运行。
 
 已实现按会话分配的 USER CSR 共享区、LTSC AMD64 的 0x240 连接数据、登录进程登记和 UserpLogon。USER32 的 PEB 访问按已验证的映像哈希重定向到进程私有块，GDI 初始化连接现有虚拟合成器。RPC 命名管道使用运行时独立的宿主名称。
 
-来宾 Windows 原生登录链路仍不完整。当前仍缺少完整的来宾 PEB/TEB、设备接口、LPC/ALPC 消息协议、LSASS/RPC 和 Winlogon 私有协议；启动真实 LogonUI 不代表凭据认证、登录切换和桌面启动已跑通。未知 CSR API 仍明确失败并记录日志；连接数据布局只支持已核对的 LTSC USER32。源安装中的账户不会被导入托管用户库。
+来宾 Windows 原生登录链路仍不完整。当前缺少 LSM/LSA policy 的完整 RPC 服务面、来宾 XAML/DirectComposition 呈现等；启动真实 LogonUI 不代表凭据认证、登录切换和桌面启动已跑通。未知 CSR API 仍明确失败并记录日志；连接数据布局只支持已核对的 LTSC USER32。源安装中的账户不会被导入托管用户库。
 
-诊断文件在应用 LocalState 的 `app.jsonl` 和 `runtime.jsonl`；重新打开日志时，上一次内容保留为 `.previous`。日志记录宿主 PID、托管线程 ID、事件序号、启动配置、DLL/TLS 初始化开始与结束、模块 RVA 和耗时；库/进程 API 记录进入与返回。托管未处理异常及启动失败会追加进程、线程、活动调用和模块映射快照。原生崩溃时，最后一条没有对应 completed/leave 的记录可帮助确定故障边界，完整原因仍需结合转储。
+诊断文件在应用 LocalState 的 `app.jsonl` 和 `runtime.jsonl`；重新打开日志时，上一次内容保留为 `.previous`。日志记录宿主 PID、托管线程 ID、事件序号、启动配置、DLL/TLS 初始化开始与结束、模块 RVA 和耗时；库/进程 API 记录进入与返回。托管未处理异常及启动失败会追加进程、线程、活动调用和模块映射快照。原生崩溃时，最后一条没有对应 completed/leave 的记录可帮助确定故障边界，完整原因仍需结合转储。`artifacts/boot-loop/trace.cjs` 可按 pid/seq/kind/关键字流式查看 jsonl。
 
 `StopWithBugCheck` 写完运行时快照后，宿主记录退出原因，完成会话清理并自动退出，退出码为 1。
 
@@ -29,9 +31,9 @@ smss（系统根进程）
                  └─ userinit → explorer
 ```
 
-启动后尝试显示源安装提供的真实 LogonUI。来宾登录完成后，`userinit` 负责会话环境设置和 Shell 启动；当前登录链路仍受上文所列原生接口缺口限制。宿主配置的初始来宾程序等待成功登录后，以该用户身份启动。来宾程序退出后，系统会话继续运行。
+启动后由真实 `LogonUI.exe` 在 `WinSta0\Winlogon` 上创建登录界面；登录成功后切换到用户桌面并启动 Shell。`LsaPolicyApis`/`LsaLookupApis` 提供运行时账户、内置组和会话虚拟账户（`Window Manager\DWM-n`、`Font Driver Host\UMFD-n`）的本地策略/名称解析。
 
-`VirtualWindowsSession.xaml` 是独立 Window，提供桌面合成、程序启动、新建/切换会话、锁定、解锁、注销和停止运行时。关闭桌面窗口后，可从主窗口的“窗口桌面”重新打开；关闭主窗口会停止所有组件。
+`VirtualWindowsSession.xaml` 是独立 Window，提供桌面合成、程序启动、新建/切换会话、锁定、解锁、注销和停止运行时。关闭桌面窗口后，可从主窗口的“窗口桌面”重新打开；关闭主窗口会停止所有组件。安装模式不再创建任何原生控制台覆盖窗口，合成区只显示来宾自己绘制的窗口。
 
 每个交互会话拥有 `WinSta0\Default`、`Winlogon`、`Disconnect` 桌面；登录和锁定使用 Winlogon 桌面，用户程序使用 Default 桌面。Session 0 的服务组件使用非交互窗口站。
 

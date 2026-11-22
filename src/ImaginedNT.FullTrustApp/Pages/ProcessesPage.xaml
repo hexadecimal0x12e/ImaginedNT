@@ -12,7 +12,10 @@
             <ColumnDefinition Width="2*" />
             <ColumnDefinition Width="3*" />
         </Grid.ColumnDefinitions>
-        <Button x:Name="AddProcessButton" Grid.ColumnSpan="2" Content="添加进程" Click="OnAddProcessClicked" IsEnabled="False" />
+        <StackPanel Orientation="Horizontal">
+            <Button x:Name="AddProcessButton" Content="添加进程" Click="OnAddProcessClicked" IsEnabled="False" />
+            <ToggleButton x:Name="AutoRefreshToggle" Content="自动刷新" Margin="12,0,0,0" IsChecked="True"/>
+        </StackPanel>
         <ListView Grid.Row="1" x:Name="ProcessList" SelectionChanged="OnProcessSelected">
             <ListView.ItemContainerStyle>
                 <Style TargetType="ListViewItem">

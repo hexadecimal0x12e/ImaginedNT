@@ -89,14 +89,20 @@ public static class EtwApis
     private static ulong EventUnregister(ApiCallContext c) =>
         c.Runtime.Etw.UnregisterProvider(c.Arg(0), c.Process.Id) ? 0UL : 6UL;
 
+    [VirtualApi("ntdll.dll", "EtwEventSetInformation", ApiCategory.System)]
     [VirtualApi("advapi32.dll", "EventSetInformation", ApiCategory.System)]
     [VirtualApi("api-ms-win-eventing-provider-l1-1-0.dll", "EventSetInformation", ApiCategory.System)]
     private static ulong EventSetInformation(ApiCallContext c)
     {
         if (!c.Runtime.Etw.IsProviderRegistered(c.Arg(0), c.Process.Id)) return 6;
+        if (c.Arg32(1) == 3)
+        {
+            if (c.Arg32(3) != 1 || !c.Memory.IsReadable(c.Arg(2), 1)) return 87;
+            return c.Runtime.Etw.SetUseDescriptorType(c.Arg(0), c.Process.Id, c.Read<byte>(c.Arg(2)) != 0) ? 0UL : 6UL;
+        }
         if (c.Arg32(1) != 2) return c.Arg32(1) == 1 ? 0UL : 87UL;
         var length = c.Arg32(3);
-        if (length == 0 || length > 0x10000 || !c.Memory.IsReadable(c.Arg(2), length)) return 87;
+        if (length < 3 || length > ushort.MaxValue || !c.Memory.IsReadable(c.Arg(2), length)) return 87;
         return c.Runtime.Etw.SetProviderTraits(c.Arg(0), c.Process.Id, c.ReadBytes(c.Arg(2), (int)length)) ? 0UL : 6UL;
     }
 
@@ -127,6 +133,16 @@ public static class EtwApis
     private static ulong EventWriteTransfer(ApiCallContext c) => WriteEvent(c, c.Arg(0), c.Arg(1), c.Arg(2), c.Arg(3),
         c.Arg32(4), c.Arg(5));
 
+    [VirtualApi("advapi32.dll", "EventWriteEx", ApiCategory.System)]
+    [VirtualApi("api-ms-win-eventing-provider-l1-1-0.dll", "EventWriteEx", ApiCategory.System)]
+    [VirtualApi("ntdll.dll", "EtwEventWriteEx", ApiCategory.System)]
+    private static ulong EventWriteEx(ApiCallContext c) => WriteEvent(c, c.Arg(0), c.Arg(1), c.Arg(4), c.Arg(5),
+        c.Arg32(6), c.Arg(7));
+
+    [VirtualApi("ntdll.dll", "EtwEventWriteFull", ApiCategory.System)]
+    private static ulong EventWriteFull(ApiCallContext c) => WriteEvent(c, c.Arg(0), c.Arg(1), c.Arg(3), c.Arg(4),
+        c.Arg32(5), c.Arg(6), (ushort)c.Arg32(2));
+
     [VirtualApi("advapi32.dll", "EventWriteString", ApiCategory.System)]
     [VirtualApi("api-ms-win-eventing-provider-l1-1-0.dll", "EventWriteString", ApiCategory.System)]
     [VirtualApi("ntdll.dll", "EtwEventWriteString", ApiCategory.System)]
@@ -136,23 +152,30 @@ public static class EtwApis
         var text = c.ReadUnicodeString(c.Arg(3));
         if (!c.Runtime.Etw.IsProviderRegistered(c.Arg(0), c.Process.Id)) return 6;
         c.Runtime.Etw.Write(c.Arg(0), c.Process.Id, c.Thread.Id, c.Thread.EtwActivityId, Guid.Empty, 0, 0, (byte)c.Arg32(1), 0, 0,
-            c.Arg(2), System.Text.Encoding.Unicode.GetBytes(text));
+            c.Arg(2), System.Text.Encoding.Unicode.GetBytes(text + "\0"), headerFlags: 0x44);
         return 0;
     }
 
     private static ulong WriteEvent(ApiCallContext c, ulong handle, ulong descriptor, ulong activityId,
-        ulong relatedActivityId, uint count, ulong data)
+        ulong relatedActivityId, uint count, ulong data, ushort eventProperty = 0)
     {
         if (!c.Memory.IsReadable(descriptor, 16) || count > 128 || (count != 0 && !c.Memory.IsReadable(data, count * 16UL))) return 87;
         if (!c.Runtime.Etw.IsProviderRegistered(handle, c.Process.Id)) return 6;
         var payload = new List<byte>();
+        byte[]? eventMetadata = null, providerTraits = null;
+        var useTypes = c.Runtime.Etw.UsesDescriptorType(handle, c.Process.Id);
+        var totalLength = 0L;
         for (var i = 0; i < count; i++)
         {
             var item = data + (ulong)(i * 16);
             var address = c.Read<ulong>(item);
             var length = c.Read<uint>(item + 8);
-            if (length > 0x10000 || payload.Count + length > 0x10000 || (length != 0 && !c.Memory.IsReadable(address, length))) return 13;
-            if (length != 0) payload.AddRange(c.ReadBytes(address, (int)length));
+            if (length > 0x10000 || (totalLength += length) > 0xFFFF || (length != 0 && !c.Memory.IsReadable(address, length))) return 13;
+            byte[] bytes = length == 0 ? [] : c.ReadBytes(address, (int)length);
+            var type = useTypes ? c.Read<byte>(item + 12) : (byte)0;
+            if (type == 1) eventMetadata = bytes;
+            else if (type == 2) providerTraits = bytes;
+            else if (type == 0) payload.AddRange(bytes);
         }
         var eventId = c.Read<ushort>(descriptor);
         var version = c.Read<byte>(descriptor + 2);
@@ -160,12 +183,17 @@ public static class EtwApis
         var opcode = c.Read<byte>(descriptor + 5);
         var task = c.Read<ushort>(descriptor + 6);
         var keyword = c.Read<ulong>(descriptor + 8);
+        if ((activityId != 0 && !c.Memory.IsReadable(activityId, 16)) ||
+            (relatedActivityId != 0 && !c.Memory.IsReadable(relatedActivityId, 16))) return 87;
         var activity = activityId == 0 ? c.Thread.EtwActivityId : new Guid(c.ReadBytes(activityId, 16));
         var related = relatedActivityId == 0 ? Guid.Empty : new Guid(c.ReadBytes(relatedActivityId, 16));
         var success = c.Runtime.Etw.Write(handle, c.Process.Id, c.Thread.Id, activity, related, eventId, version,
-            level, opcode, task, keyword, payload.ToArray());
+            level, opcode, task, keyword, payload.ToArray(), c.Read<byte>(descriptor + 3), eventMetadata, providerTraits, eventProperty: eventProperty);
         if (success) c.Runtime.Trace.Emit(TraceKind.Api,
-            $"ETW event: id={eventId}, level={level}, bytes={payload.Count}", c.Process.Id, c.Thread.Id);
+            $"ETW event: id={eventId}, level={level}, opcode={opcode}, task={task}, bytes={payload.Count}, " +
+            $"descriptor={c.Process.DescribeAddress(descriptor)}, caller={c.Process.DescribeAddress(c.ReturnAddress)}, " +
+            $"payload={Convert.ToHexString(payload.ToArray(), 0, Math.Min(64, payload.Count))}",
+            c.Process.Id, c.Thread.Id);
         return 0;
     }
 }

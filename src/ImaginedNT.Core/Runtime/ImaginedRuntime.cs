@@ -11,6 +11,7 @@ using ImaginedNT.Core.Objects;
 using ImaginedNT.Core.Pe;
 using ImaginedNT.Core.Thunks;
 using ImaginedNT.Core.Security;
+using System.Diagnostics;
 
 namespace ImaginedNT.Core.Runtime;
 
@@ -107,6 +108,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                     Console.Error.WriteLine($"WARNING: CET shadow-stack/context validation is enabled (flags=0x{policy:X8}).");
                     Console.Error.WriteLine($"CET shadow-stack/context can cause some feature in guest trampolines incompatibility (like fail-fast catching).");
                     Console.ForegroundColor = color;
+                    Trace.Emit(Diagnostics.TraceKind.Warning, $"CET shadow-stack/context is enabled (flags=0x{policy:X8}). CET shadow-stack/context can cause some feature in guest trampolines incompatibility (like fail-fast catching).");
+
                 }
                 else
                 {
@@ -121,14 +124,17 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         else if (Marshal.GetLastWin32Error() != 87) // Policy unavailable on older Windows versions.
             Trace.Warn($"could not query the host CET policy, {Marshal.GetLastWin32Error()}");
 
-       
+        if (Debugger.IsAttached && !(options?.AllowWithDebugger ?? false))
+        {
+            throw new PlatformNotSupportedException("ImaginedNT guest processes cannot run in a debugger-attached host process, as heavy native-interop may break some debugger features. Use RuntimeOptions.AllowWithDebugger to continue.");
+        }
 
         Apis = new ApiRegistry();
         NativeDeclarations = new NativeApiRegistry();
         NativeApis = Options.NativeForwarderFactory?.Invoke(Trace) ?? new NativeForwarder(Trace, 0);
         Thunks = new IatThunkAllocator(Trace);
-        Thunks.EnterHostContext = () => GetCurrentThread()?.SwitchRpcState(false) ?? false;
-        Thunks.LeaveHostContext = () => { GetCurrentThread()?.SwitchRpcState(true); };
+        Thunks.EnterHostContext = () => GetCurrentThread()?.SwitchTebState(false) ?? false;
+        Thunks.LeaveHostContext = () => { GetCurrentThread()?.SwitchTebState(true); };
         Objects = new ObjectManager(Trace);
         WindowStations = new WindowStationManager(this);
         CreateSession(0, "Services");
@@ -246,6 +252,47 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     public IatThunkAllocator Thunks { get; }
     public SyscallDispatcher Syscalls { get; }
 
+    private readonly TaskCompletionSource _lsmSessionNegotiated =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// Completes once winlogon's LSMApi session-negotiation call has been answered by the
+    /// runtime (or the virtual LSM).  The logon UI is only started after this point.
+    /// </summary>
+    public Task LsmSessionNegotiated => _lsmSessionNegotiated.Task;
+
+    public void NoteLsmSessionNegotiated() => _lsmSessionNegotiated.TrySetResult();
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> _sessionCsrStarted = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, TaskCompletionSource> _sessionCsrStartSignals = new();
+
+    /// <summary>Records that LSM asked the session manager to start the CSRSS of a session.</summary>
+    public void NoteSessionCsrStarted(uint sessionId)
+    {
+        _sessionCsrStarted[sessionId] = Environment.TickCount64;
+        // Wake the session's CSRSS immediately: LSM retires a session whose winstation pipe is not
+        // connected within a few hundred milliseconds, so losing the poll interval matters.
+        _sessionCsrStartSignals.GetOrAdd(sessionId, _ => new(TaskCreationOptions.RunContinuationsAsynchronously))
+            .TrySetResult();
+        Trace.Info($"session CSR start requested: session={sessionId}");
+    }
+
+    /// <summary>
+    /// True once LSM has asked the session manager to start the session's CSRSS.  LSM stops a
+    /// session that does not report its CSR pipe quickly, so the CSRSS side connects immediately
+    /// after the start request instead of waiting for an extra settle delay.
+    /// </summary>
+    public bool IsSessionCsrReady(uint sessionId) => _sessionCsrStarted.ContainsKey(sessionId);
+
+    /// <summary>
+    /// Completes as soon as LSM requests the session's CSRSS start (immediately when it already
+    /// did).  Lets CSRSS react to <c>SmpStartCsr</c> instead of polling for it.
+    /// </summary>
+    public Task WaitForSessionCsrStartAsync(uint sessionId) =>
+        IsSessionCsrReady(sessionId)
+            ? Task.CompletedTask
+            : _sessionCsrStartSignals.GetOrAdd(sessionId, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+
     /// <summary>Managed COM subsystem (apartments, class factories, guest vtables, partial forwarding).</summary>
     public ComRuntime Com { get; }
 
@@ -289,6 +336,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 Objects.EnsureDirectory(session.BaseNamedObjectsPath);
             Objects.CreateSymbolicLink($@"{session.BaseNamedObjectsPath}\Global", @"\BaseNamedObjects");
             Objects.CreateSymbolicLink($@"{session.BaseNamedObjectsPath}\Local", session.BaseNamedObjectsPath);
+            Objects.EnsureDirectory(session.AppContainerNamedObjectsPath);
+            Objects.EnsureDirectory(session.AppContainerNamedPipesPath);
             _sessions.Add(id, session);
             WindowStations.InitializeSession(id);
             Trace.Emit(TraceKind.Process, $"created session {id} '{session.Name}'");
@@ -325,6 +374,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             WindowStations.DeleteSession(id);
             Csr.RemoveSession(id);
             Objects.DeleteTree(session.ObjectDirectory);
+            Objects.DeleteTree(@"\Device\NamedPipe" + session.ObjectDirectory);
             _sessions.Remove(id);
             Trace.Emit(TraceKind.Process, $"deleted session {id}");
             return true;
@@ -522,7 +572,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             var commandLine = options.CommandLine ?? $"\"{fullPath}\"";
             var process = new ImaginedProcess(this, pid, fullPath, commandLine, currentDirectory,
                 options.ParentId, sandboxRoot, environment, isRoot, session, desktop,
-                token, entryPoint);
+                token, entryPoint, options.StandardInput, options.StandardOutput, options.StandardError);
             _processes.Add(process);
             Trace.Emit(TraceKind.Process,
                 $"runtime now owns {_processes.Count} imagined process(es); pid={pid} parent={(options.ParentId?.ToString() ?? "host")}", pid);
@@ -659,6 +709,88 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }, 0)?.Address ?? 0;
     }
 
+    /// <summary>
+    /// A delay import of a partially imagined module must bind directly to the managed thunk.
+    /// Leaving it to the guest's delay-load helper or the host loader would hand out the native
+    /// export entry (or a host module copy) and silently bypass the Partially Imagined override.
+    /// </summary>
+    internal PeExportRedirector RedirectExports(PeMappedImage mapped, ImaginedProcess process)
+    {
+        var redirects = new PeExportRedirector(Trace);
+        var securityServer = IsSecurityServer(process);
+        try
+        {
+            foreach (var group in mapped.Image.Exports.GroupBy(e => e.Rva))
+            {
+                if (_disposed || IsBugChecked) throw new OperationCanceledException("runtime is stopping during export redirection");
+                var export = group.First();
+                var registration = FindExportOverride(process, mapped, export);
+                if (registration is null || export.Forwarder is not null) continue;
+                if (securityServer && IsLsaClientRegistration(registration)) continue;
+                if (!mapped.Image.Sections.Any(s => s.IsExecutable && s.ContainsRva(export.Rva)))
+                    throw new BadImageFormatException($"{registration.DisplayName}: runtime override requires a function export");
+                redirects.Add(mapped.BaseAddress + export.Rva, ManagedImport(registration).Address);
+                Trace.Emit(TraceKind.Import, $"managed export for {Path.GetFileName(process.ImagePath)}: {registration.DisplayName} at 0x{mapped.BaseAddress + export.Rva:X16}");
+            }
+            return redirects;
+        }
+        catch
+        {
+            redirects.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// True for guest processes that implement the LSA policy server.  Their own calls to the
+    /// Lsa* client helpers must keep using the real sechost implementation: redirecting them to
+    /// the runtime's account-backed policy breaks LSASS initialization (and with it SAM/CRYPT32).
+    /// </summary>
+    internal static bool IsSecurityServer(ImaginedProcess? process) =>
+        process is not null && Path.GetFileName(process.ImagePath).Equals("lsass.exe", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsLsaClientRegistration(ApiRegistration registration)
+    {
+        if (!registration.Name.StartsWith("Lsa", StringComparison.Ordinal)) return false;
+        var module = ApiRegistry.NormalizeModule(registration.Module);
+        return module == "sechost" || module == "lsasrv" || module.StartsWith("api-ms-win-security-lsa", StringComparison.Ordinal) ||
+            module.StartsWith("ext-ms-win-security-lsa", StringComparison.Ordinal);
+    }
+
+    internal static bool IsLsaModule(string module)
+    {
+        var normalized = ApiRegistry.NormalizeModule(module);
+        return normalized is "sechost" or "lsasrv" || normalized.StartsWith("api-ms-win-security-lsa", StringComparison.Ordinal) ||
+            normalized.StartsWith("ext-ms-win-security-lsa", StringComparison.Ordinal);
+    }
+
+    private static bool CanRedirectApi(ImaginedProcess? process, ApiRegistration registration)
+    {
+        if (registration.Module is not ("sspicli" or "secur32") ||
+            registration.Name is not ("LsaConnectUntrusted" or "LsaRegisterLogonProcess" or "LsaDeregisterLogonProcess" or
+                "LsaLookupAuthenticationPackage" or "LsaCallAuthenticationPackage" or "LsaLogonUser" or
+                "LsaFreeReturnBuffer" or "LsaGetLogonSessionData"))
+            return true;
+        return process is { SessionId: > 0 } && process.Runtime.Installation is not null &&
+            (Path.GetFileName(process.ImagePath).Equals("winlogon.exe", StringComparison.OrdinalIgnoreCase) ||
+             Path.GetFileName(process.ImagePath).Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// A delay import of a partially imagined module must bind directly to the managed thunk.
+    /// Leaving it to the guest's delay-load helper or the host loader would hand out the native
+    /// export entry (or a host module copy) and silently bypass the Partially Imagined override.
+    /// </summary>
+    internal ImportResolution? TryResolvePartialDelayImport(PeImport import, string? importingPath, ImaginedProcess process)
+    {
+        if (IsSecurityServer(process) && IsLsaModule(import.ModuleName)) return null;
+        var resolved = ResolveLibraryName(import.ModuleName, importingPath);
+        if (!Apis.IsPartiallyImagined(resolved)) return null;
+        if (!Apis.TryGetExact(resolved, import.DisplayName, out var registration) || registration is null)
+            Apis.TryGet(resolved, import.DisplayName, out registration);
+        return registration is { IsPartiallyImagined: true } && CanRedirectApi(process, registration) ? ManagedImport(registration) : null;
+    }
+
     private ImportResolution ManagedImport(ApiRegistration registration)
     {
         lock (_gate)
@@ -674,14 +806,14 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }
     }
 
-    internal ApiRegistration? FindExportOverride(PeMappedImage mapped, PeExport export)
+    private ApiRegistration? FindExportOverride(ImaginedProcess process, PeMappedImage mapped, PeExport export)
     {
         ApiRegistration? result = null;
         foreach (var e in mapped.Image.Exports.Where(e => e.Rva == export.Rva))
         {
             foreach (var name in e.Name is null ? new[] { $"#{e.Ordinal}" } : new[] { e.Name, $"#{e.Ordinal}" })
             {
-                if (!Apis.TryGet(mapped.Image.FileName, name, out var r) || r is null) continue;
+                if (!Apis.TryGet(mapped.Image.FileName, name, out var r) || r is null || !CanRedirectApi(process, r)) continue;
                 if (result is not null && result.Handler != r.Handler)
                     throw new InvalidOperationException($"conflicting runtime implementations for {mapped.Image.FileName}+0x{export.Rva:X}: {result.Name}, {r.Name}");
                 result ??= r;
@@ -690,38 +822,15 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         return result;
     }
 
-    internal PeExportRedirector RedirectExports(PeMappedImage mapped)
-    {
-        var redirects = new PeExportRedirector(Trace);
-        try
-        {
-            foreach (var group in mapped.Image.Exports.GroupBy(e => e.Rva))
-            {
-                if (_disposed || IsBugChecked) throw new OperationCanceledException("runtime is stopping during export redirection");
-                var export = group.First();
-                var registration = FindExportOverride(mapped, export);
-                if (registration is null || export.Forwarder is not null) continue;
-                if (!mapped.Image.Sections.Any(s => s.IsExecutable && s.ContainsRva(export.Rva)))
-                    throw new BadImageFormatException($"{registration.DisplayName}: runtime override requires a function export");
-                redirects.Add(mapped.BaseAddress + export.Rva, ManagedImport(registration).Address);
-                Trace.Emit(TraceKind.Import, $"managed export {registration.DisplayName} at 0x{mapped.BaseAddress + export.Rva:X16}");
-            }
-            return redirects;
-        }
-        catch
-        {
-            redirects.Dispose();
-            throw;
-        }
-    }
-
-    private ImportResolution? ResolveMappedExport(ImaginedProcess process, PeMappedImage mapped, PeImport import, int depth)
+    private ImportResolution? ResolveMappedExport(ImaginedProcess process, PeMappedImage mapped, PeImport import, int depth,
+        bool ignoreManagedOverrides = false)
     {
         var export = mapped.Image.Exports.FirstOrDefault(e => import.Name is null
             ? e.Ordinal == import.Ordinal : e.Name == import.Name);
-        var registration = export is null ? null : FindExportOverride(mapped, export);
+        var registration = ignoreManagedOverrides || export is null ? null : FindExportOverride(process, mapped, export);
         if (registration is not null) return ManagedImport(registration);
-        if (Apis.TryGet(mapped.Image.FileName, import.DisplayName, out registration) && registration is not null)
+        if (!ignoreManagedOverrides && Apis.TryGet(mapped.Image.FileName, import.DisplayName, out registration) &&
+            registration is not null && CanRedirectApi(process, registration))
             return ManagedImport(registration);
         if (export is null) return null;
         if (export.Forwarder is { } forwarder)
@@ -793,7 +902,18 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             module = null;
         }
         var policy = Options.ImportPolicy;
+        if (Installation is not null && import.Name is { } rpcName && ApiRegistry.NormalizeModule(import.ModuleName) == "rpcrt4" &&
+            ((rpcName is "RpcBindingCreateW" or "RpcMgmtIsServerListening") && process is { SessionId: > 0 } &&
+             string.Equals(Path.GetFileName(importingPath), "winlogon.exe", StringComparison.OrdinalIgnoreCase) ||
+             rpcName == "RpcServerUseProtseqExW" &&
+             string.Equals(Path.GetFileName(importingPath), "sessenv.dll", StringComparison.OrdinalIgnoreCase)) &&
+            Apis.TryGet("imagined.rpc.dll", rpcName, out var rpcBroker) && rpcBroker is not null)
+            return ManagedImport(rpcBroker);
         Apis.TryGet(import.ModuleName, import.DisplayName, out var registration);
+        // The security server itself must keep the real sechost client helpers.  Its own
+        // policy calls are not client traffic for the simulator to answer.
+        var blockLsa = IsSecurityServer(process) && IsLsaModule(import.ModuleName);
+        if (blockLsa || (registration is not null && !CanRedirectApi(process, registration))) registration = null;
         if (registration is { IsPartiallyImagined: false })
             return ManagedImport(registration);
 
@@ -801,7 +921,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         // managed layer does not implement, instead of mapping an uninitialized guest copy of
         // ntdll/kernel32 into the address space (which ReactOS binaries hit quickly).
         if (Options.PreferHostSystemDlls && Options.AllowNativeForwarding && policy != ImportPolicy.ManagedOnly &&
-            IsHostSystemModule(import.ModuleName) &&
+            !blockLsa && IsHostSystemModule(import.ModuleName) &&
             ApiRegistry.NormalizeModule(import.ModuleName) is not ("msvcrt" or "ucrtbase"))
         {
             if (registration is not null) return ManagedImport(registration);
@@ -831,7 +951,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 mapped = process.LoadManagedLibrary(path) ?? throw new BadImageFormatException($"could not load guest DLL '{path}'");
             }
         }
-        if (mapped is not null) return ResolveMappedExport(process!, mapped, import, depth);
+        if (mapped is not null) return ResolveMappedExport(process!, mapped, import, depth, ignoreManagedOverrides: blockLsa);
         if (registration is not null) return ManagedImport(registration);
         if (partial && !NativeDeclarations.IsDeclared(import.ModuleName, import.DisplayName)) return null;
 
@@ -911,7 +1031,25 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                     Trace.Warn($"API not redirected: {api}; target={thread?.Process.DescribeAddress(target) ?? $"0x{target:X16}"}; " +
                         $"caller={thread?.Process.DescribeAddress(frame->ReturnAddress)}, phase={thread?.InitializationPhase}",
                         thread?.Process.Id ?? 0, thread?.Id ?? 0);
-                if (Options.TraceNativeCalls)
+                // RPCRT4 registers named ncalrpc endpoints through this call; the strings tell us
+                // which port the component expects to publish (for example LSM's LSMApi).
+                if (api.Contains("useprotseqep", StringComparison.OrdinalIgnoreCase) && thread is not null)
+                {
+                    string ReadWide(ulong address)
+                    {
+                        if (address == 0) return "<null>";
+                        try { return thread.Process.Memory.ReadUnicodeString(address); }
+                        catch { return $"<bad 0x{address:X}>"; }
+                    }
+                    Trace.Info($"RPC endpoint registration: protseq='{ReadWide(frame->Rcx)}', maxCalls={frame->Rdx}, " +
+                        $"endpoint='{ReadWide(frame->R8)}', security={frame->R9:X}, phase={thread.InitializationPhase}",
+                        thread.Process.Id, thread.Id);
+                }
+                var traceNative = Options.TraceNativeCalls ||
+                    (thread?.Process is { } tracedProcess && Options.MatchesTraceCommand(tracedProcess) &&
+                     (api.Contains("Wait", StringComparison.OrdinalIgnoreCase) ||
+                      api.Contains("Sleep", StringComparison.OrdinalIgnoreCase)));
+                if (traceNative)
                 {
                     // Logged before the native call: a blocking forward has no completion line.
                     // The guest return address sits at the forwarder frame's original rsp, 0xA8
@@ -947,7 +1085,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         var copied = new ulong[16];
         for (var i = 0; i < copied.Length && i < args.Count; i++) copied[i] = args[i];
         var context = new ApiCallContext(process, thread!, module, name, 0, returnAddress, copied, returnAddressSlot);
-        var restoreGuest = thread!.SwitchRpcState(false);
+        var restoreGuest = thread!.SwitchTebState(false);
         try
         {
             if (thread!.TerminationRequested && !thread.IsImaginedEntry)
@@ -964,12 +1102,14 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             if (thread!.TerminationRequested && !thread.IsImaginedEntry)
                 context.PendingThreadExitCode = thread.TerminationExitCode;
             var lastError = ImaginedNT.Core.Native.NativeMethods.GetLastError();
+            if (lastError == 2 && Options.MatchesTraceCommand(process))
+                Trace.Info($"API lastError=2: {registration.DisplayName}, result=0x{result:X}", process.Id, thread.Id);
             context.Complete(result);
             ImaginedNT.Core.Native.NativeMethods.SetLastError(lastError);
             if (context.PendingThreadExitCode is int exitCode)
             {
                 if (context.TryRedirectThreadExit()) result = unchecked((uint)exitCode);
-                else if (!thread!.IsImaginedEntry) ImaginedNT.Core.Native.NativeMethods.ExitThread(unchecked((uint)exitCode));
+                else if (!thread!.IsImaginedEntry && Environment.GetEnvironmentVariable("IMAGINEDNT_NO_THREAD_REDIRECT") != "1") ImaginedNT.Core.Native.NativeMethods.ExitThread(unchecked((uint)exitCode));
             }
             // Nt* syscall handlers return an NTSTATUS in rax; that value is the syscall result.
             return (uint)result;
@@ -998,7 +1138,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 context.PendingThreadExitCode = thread.TerminationExitCode;
             if (process.FaultExitCode is int code) context.PendingThreadExitCode = code;
             if (context.PendingThreadExitCode is not null) context.TryRedirectThreadExit();
-            if (restoreGuest) thread.SwitchRpcState(true);
+            if (restoreGuest) thread.SwitchTebState(true);
         }
     }
 
@@ -1030,6 +1170,9 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         var returnAddressSlot = frame->StackArgs >= 0x28 ? frame->StackArgs - 0x28 : 0;
         var context = new ApiCallContext(process, thread, registration.Module, registration.Name, frame->ApiId,
             frame->ReturnAddress, args, returnAddressSlot);
+        // Guest code cannot be instrumented from outside safely, so diagnostic probes ride on the
+        // first API call each thread makes (that is where the thread is known to be in managed code).
+        GuestBreakpoints.TryInstall(this, process, thread);
         var previousApi = thread.ActiveApi;
         var previousCaller = thread.ActiveApiCaller;
         thread.ActiveApi = registration;
@@ -1069,6 +1212,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             // Tracing writes files/console and would otherwise clobber the host thread's
             // last-error slot between the handler and the guest's next GetLastError.
             var lastError = ImaginedNT.Core.Native.NativeMethods.GetLastError();
+            if (lastError == 2 && Options.MatchesTraceCommand(process))
+                Trace.Info($"API lastError=2: {registration.DisplayName}, result=0x{result:X}", process.Id, thread.Id);
             if (registration.Category is ApiCategory.Library or ApiCategory.Process)
                 Trace.Emit(TraceKind.Api, $"API leave: {registration.DisplayName}, result=0x{result:X}, lastError={lastError}", process.Id, thread.Id);
             var completed = context.Complete(result);
@@ -1096,7 +1241,21 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }
         catch (Memory.NtMemoryException ex)
         {
-            Trace.Emit(TraceKind.Api, $"{registration.DisplayName} memory failure: {Nt.NtStatus.NameOf(ex.Status)} ({ex.Message})", process.Id, thread!.Id);
+            var stack = ex.StackTrace;
+            var frames = string.Empty;
+            if (!string.IsNullOrEmpty(stack))
+            {
+                var builder = new System.Text.StringBuilder();
+                foreach (var line in stack.Split('\n'))
+                {
+                    var trimmed = line.Trim();
+                    if (trimmed.Length == 0) continue;
+                    builder.Append(trimmed).Append(" <- ");
+                    if (builder.Length > 320) break;
+                }
+                frames = " [" + builder.ToString().TrimEnd(' ', '<', '-') + "]";
+            }
+            Trace.Emit(TraceKind.Api, $"{registration.DisplayName} memory failure: {Nt.NtStatus.NameOf(ex.Status)} ({ex.Message}){frames}", process.Id, thread!.Id);
             return ex.Status;
         }
         catch (Exception ex)
@@ -1138,25 +1297,28 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }
     }
 
-    /// <summary>Patch direct syscalls in a newly loaded image; the process owns the interceptor.</summary>
+    /// <summary>Install instruction handling before the image's entry point or TLS callbacks run.</summary>
     internal SyscallInterceptor? InstallSyscallInterceptor(ImaginedProcess process, PeMappedImage image)
     {
-        if (!Options.InterceptSyscalls && Installation is null) return null;
+        var interceptSyscalls = Installation is not null || (Options.InterceptSyscalls && ReferenceEquals(image, process.Image));
+        var hasStaticTls = image.Image.Tls is { AddressOfIndex: > 0 };
+        if (!interceptSyscalls && !hasStaticTls) return null;
         try
         {
-            var interceptor = new SyscallInterceptor(process, image, Trace);
+            var interceptor = new SyscallInterceptor(process, image, Trace, interceptSyscalls);
             var count = interceptor.PatchedCount;
-            Trace.Emit(TraceKind.Syscall,
-                count == 0
-                    ? $"syscall interception armed for process {process.Id}; no syscall opcodes found in executable sections"
-                    : $"syscall interception armed for process {process.Id}; patched {count} syscall instruction(s) in {image.Image.FileName}",
-                process.Id);
+            if (interceptSyscalls)
+                Trace.Emit(TraceKind.Syscall,
+                    count == 0
+                        ? $"syscall interception armed for process {process.Id}; no syscall opcodes found in executable sections"
+                        : $"syscall interception armed for process {process.Id}; patched {count} syscall instruction(s) in {image.Image.FileName}",
+                    process.Id);
             return interceptor;
         }
         catch (Exception ex)
         {
-            Trace.Warn($"syscall interception could not be installed for process {process.Id}: {ex.Message}", process.Id);
-            if (Installation is not null) throw;
+            Trace.Warn($"instruction interception failed: image={image.Image.FileName}, pid={process.Id}: {ex}", process.Id);
+            if (Installation is not null || hasStaticTls) throw;
             return null;
         }
     }
@@ -1177,6 +1339,10 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         return info.ExitCode;
     }
 
+    /// <summary>Exceptions already reported, so a probing loop cannot flood the trace.</summary>
+    private static readonly Dictionary<(uint Code, ulong Address), int> ReportedExceptions = new();
+    private static readonly Lock ExceptionReportGate = new();
+
     [UnmanagedCallersOnly]
     private static int TraceGuestFault(SyscallInterceptor.EXCEPTION_POINTERS* pointers)
     {
@@ -1186,15 +1352,59 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             var record = pointers->ExceptionRecord;
             var context = pointers->ContextRecord;
             if (runtime is null || record is null || context is null) return 0;
+            // Diagnostic hardware breakpoints consume their own single-step exception and let the
+            // instrumented instruction run; everything else falls through to the fault tracing.
+            if (GuestBreakpoints.TryHandle(runtime, pointers)) return -1; // EXCEPTION_CONTINUE_EXECUTION
             var code = record->ExceptionCode;
-            if (code is not (0xC0000005 or 0xC00000FD or 0xC000001D or 0xC0000094 or 0xC0000096)) return 0;
+            var known = code is 0xC0000005 or 0xC00000FD or 0xC000001D or 0xC0000094 or 0xC0000096;
 
             var address = (ulong)record->ExceptionAddress;
             var thread = runtime.GetCurrentThread();
+            var faultProcess = thread?.Process;
+            // Faults that are not the usual crash codes are only interesting while the logon session
+            // is being set up: rpcrt4 converts the exceptions its client calls raise into RPC errors,
+            // so they never reach a crash handler and would otherwise go unrecorded.
+            if (!known)
+            {
+                var image = faultProcess is null ? null : Path.GetFileName(faultProcess.ImagePath);
+                if (image is not ("winlogon.exe" or "LogonUI.exe")) return 0;
+                if (code is 0x80000003 or 0x80000004)
+                {
+                    // Breakpoints are the syscall interceptor's own instrumentation.
+                    runtime.Trace.Info($"guest exception 0x{code:X8} at {faultProcess!.DescribeAddress(address)} (interceptor)",
+                        faultProcess.Id, thread!.Id);
+                    return 0;
+                }
+                lock (ExceptionReportGate)
+                {
+                    var key = (code, address);
+                    ReportedExceptions.TryGetValue(key, out var count);
+                    if (count >= 4) return 0;
+                    ReportedExceptions[key] = count + 1;
+                }
+            }
             runtime.Trace.Emit(TraceKind.Error,
-                $"guest fault 0x{code:X8} at 0x{address:X16} rip=0x{context->Rip:X16} rsp=0x{context->Rsp:X16} " +
+                $"guest fault 0x{code:X8} at {(faultProcess is null ? $"0x{address:X16}" : faultProcess.DescribeAddress(address))} " +
+                $"rip=0x{context->Rip:X16} rsp=0x{context->Rsp:X16} " +
                 $"rbp=0x{context->Rbp:X16} info0=0x{record->ExceptionInformation[0]:X} info1=0x{record->ExceptionInformation[1]:X}",
-                thread?.Process.Id ?? 0, thread?.Id ?? 0);
+                faultProcess?.Id ?? 0, thread?.Id ?? 0);
+            if (faultProcess is { } faulting)
+            {
+                // Faulting stack helps identify the caller that handed a bad pointer to the
+                // faulting helper (e.g. a WIL memcpy during LogonUI startup).
+                var frames = new System.Text.StringBuilder();
+                for (var i = 0; i < 24; i++)
+                {
+                    try
+                    {
+                        var frame = faulting.Memory.Read<ulong>(context->Rsp + (ulong)i * 8);
+                        frames.Append(' ').Append(frame.ToString("X")).Append('=')
+                            .Append(faulting.DescribeAddress(frame));
+                    }
+                    catch { break; }
+                }
+                runtime.Trace.Emit(TraceKind.Error, $"guest fault stack:{frames}", faulting.Id, thread!.Id);
+            }
 
             // Keep this handler allocation-light: it runs on the faulting thread and must not
             // rely on LINQ/iterator machinery while the CLR is unwinding an access violation.

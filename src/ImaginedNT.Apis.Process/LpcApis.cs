@@ -55,6 +55,9 @@ public static unsafe partial class AlpcApis
         if ((length & 1) != 0 || length > c.Read<ushort>(c.Arg(1) + 2)) return NtStatus.InvalidParameter;
         if (!c.Memory.IsReadable(buffer, length)) return NtStatus.AccessViolation;
         var name = Encoding.Unicode.GetString(c.ReadBytes(buffer, length));
+        if (c.Runtime.Options.MatchesTraceCommand(c.Process))
+            c.Runtime.Trace.Info($"NtConnectPort name='{name}' qos=0x{c.Arg(2):X} view=0x{c.Arg(3):X} srv=0x{c.Arg(4):X}",
+                c.Process.Id, c.Thread.Id);
         if (string.Equals(name, @"\SeRmCommandPort", StringComparison.OrdinalIgnoreCase)) return SrmPortApis.ConnectMonitor(c);
         if (c.Arg(3) != 0 || c.Arg(4) != 0) return NtStatus.NotSupported;
         NativeAlpcPort? server;

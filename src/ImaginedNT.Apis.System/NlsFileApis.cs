@@ -60,4 +60,44 @@ public static partial class CodePageApis
         c.Write(c.Arg(1), DefaultLocale(c, c.ArgBool(0)));
         return NtStatus.Success;
     }
+
+    /// <summary>
+    /// Winlogon calls RtlpVerifyAndCommitUILanguageSettings right after the console session
+    /// connects.  That routine flushes the pending install UI language through this syscall and
+    /// treats any failure as fatal (it returns STATUS_INVALID_PARAMETER, and WinMain then tears
+    /// the session down and shuts the system down).  The virtual image has no install-language
+    /// state to flush, so the operation trivially succeeds.
+    /// </summary>
+    [VirtualApi("ntdll.dll", "NtFlushInstallUILanguage", ApiCategory.System, "ntdll!ZwFlushInstallUILanguage")]
+    private static ulong FlushInstallUiLanguage(ApiCallContext c) => NtStatus.Success;
+
+    /// <summary>MUI registry settings are not present in the virtual image; report an empty block.</summary>
+    [VirtualApi("ntdll.dll", "NtGetMUIRegistryInfo", ApiCategory.System, "ntdll!ZwGetMUIRegistryInfo")]
+    private static ulong GetMuiRegistryInfo(ApiCallContext c)
+    {
+        if (c.Arg(1) != 0 && c.Memory.IsWritable(c.Arg(1), 4)) c.Write(c.Arg(1), 0u);
+        return NtStatus.Success;
+    }
+
+    [VirtualApi("ntdll.dll", "NtIsUILanguageComitted", ApiCategory.System, "ntdll!ZwIsUILanguageComitted")]
+    private static ulong IsUiLanguageCommitted(ApiCallContext c) => NtStatus.Success;
+
+    [VirtualApi("ntdll.dll", "NtSetDefaultUILanguage", ApiCategory.System, "ntdll!ZwSetDefaultUILanguage")]
+    [VirtualApi("ntdll.dll", "NtSetInstallUILanguage", ApiCategory.System, "ntdll!ZwSetInstallUILanguage")]
+    private static ulong SetUiLanguage(ApiCallContext c) => NtStatus.Success;
+
+    /// <summary>
+    /// Winlogon calls this right after the console session connects.  The real routine validates
+    /// the pending install UI language against the SKU/language registry state and returns
+    /// STATUS_INVALID_PARAMETER on any mismatch, which winlogon treats as a fatal boot error
+    /// (it tears the session down and shuts the system down).  The virtual image has a fixed,
+    /// already-committed language configuration, so there is nothing to verify or commit.
+    /// </summary>
+    [VirtualApi("ntdll.dll", "RtlpVerifyAndCommitUILanguageSettings", ApiCategory.System)]
+    private static ulong VerifyAndCommitUiLanguageSettings(ApiCallContext c)
+    {
+        c.Runtime.Trace.Info($"RtlpVerifyAndCommitUILanguageSettings(force={c.Arg32(0)}) -> STATUS_SUCCESS (virtual NLS)",
+            c.Process.Id, c.Thread.Id);
+        return NtStatus.Success;
+    }
 }

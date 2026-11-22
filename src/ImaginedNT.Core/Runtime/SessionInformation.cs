@@ -16,4 +16,6 @@ public sealed record SessionInformation
     public DateTimeOffset StartTime { get; init; } = DateTimeOffset.UtcNow;
     public string ObjectDirectory => $@"\Sessions\{Id}";
     public string BaseNamedObjectsPath => Id == 0 ? @"\BaseNamedObjects" : $@"\Sessions\{Id}\BaseNamedObjects";
+    public string AppContainerNamedObjectsPath => $@"{ObjectDirectory}\AppContainerNamedObjects";
+    public string AppContainerNamedPipesPath => @"\Device\NamedPipe" + AppContainerNamedObjectsPath;
 }

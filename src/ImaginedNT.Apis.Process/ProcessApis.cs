@@ -43,9 +43,21 @@ public static class ProcessApis
         if (status != NtStatus.Success) return BoolResult(ctx, false, Win32FromStatus(status));
         if (obj is not TokenObject token) return BoolResult(ctx, false, Win32Error.InvalidHandle);
         if (token.Impersonation) return BoolResult(ctx, false, 1349);
-        if (token.Token.User.Sid != ctx.Process.Token.User.Sid && !ctx.Thread.EffectiveToken.IsSystem &&
-            !ctx.Thread.EffectiveToken.HasPrivilege("SeAssignPrimaryTokenPrivilege"))
-            return BoolResult(ctx, false, Win32Error.PrivilegeNotHeld);
+        const string assignPrimaryToken = "SeAssignPrimaryTokenPrivilege";
+        var primary = ctx.Process.Token;
+        var effective = ctx.Thread.EffectiveToken;
+        if (token.Token.User.Sid != primary.User.Sid && !effective.IsSystem &&
+            !effective.HasPrivilege(assignPrimaryToken))
+        {
+            // A service can start a process for the client it is impersonating.
+            var canAssignAsClient = effective.ImpersonationLevel >= 2 &&
+                effective.User.Sid == token.Token.User.Sid &&
+                effective.AuthenticationId == token.Token.AuthenticationId &&
+                primary.Privileges.Contains(assignPrimaryToken, StringComparer.OrdinalIgnoreCase) &&
+                primary.Privileges.Contains("SeIncreaseQuotaPrivilege", StringComparer.OrdinalIgnoreCase);
+            if (!canAssignAsClient)
+                return BoolResult(ctx, false, Win32Error.PrivilegeNotHeld);
+        }
         var args = Enumerable.Range(1, 10).Select(ctx.Arg).ToArray();
         return CreateProcessCore(new ApiCallContext(ctx.Process, ctx.Thread, ctx.Module, ctx.Name, ctx.ApiId,
             ctx.ReturnAddress, args, ctx.ReturnAddressSlot), ctx.Name.EndsWith('W'), token.Token);
@@ -88,6 +100,7 @@ public static class ProcessApis
                 ParentId = ctx.Process.Id,
                 IsRoot = false
             });
+            ConsoleOutputBridge.BindStandardHandles(child);
             child.LoadImage(imagePath);
             var main = child.EnsureMainThread(suspended: true);
             if (!main.Start())
@@ -183,6 +196,7 @@ public static class ProcessApis
                 Environment = environment
             });
 
+            ConsoleOutputBridge.BindStandardHandles(child);
             child.LoadImage(imagePath);
             child.ApplyStartupHandles(ctx.Process, inheritHandles, startupInfo.UseStandardHandles,
                 startupInfo.StandardInput, startupInfo.StandardOutput, startupInfo.StandardError);

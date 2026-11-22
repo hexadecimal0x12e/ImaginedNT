@@ -56,6 +56,7 @@ public sealed unsafe class ApiCallContext
     public bool TryRedirectThreadExit()
     {
         if (PendingThreadExitCode is not int exitCode || !CanRedirectThreadExit) return false;
+        if (Environment.GetEnvironmentVariable("IMAGINEDNT_NO_THREAD_REDIRECT") == "1") return false;
         try
         {
             Thread.RequestExit();
@@ -102,6 +103,44 @@ public sealed unsafe class ApiCallContext
     public void WriteBytes(ulong address, ReadOnlySpan<byte> bytes) => Memory.WriteBytes(address, bytes);
     public string ReadUnicodeString(ulong address) => Memory.ReadUnicodeString(address);
     public string ReadAnsiString(ulong address) => Memory.ReadAnsiString(address);
+
+    /// <summary>
+    /// Calls an export from one of this process's mapped
+    /// modules on the current guest thread.  Managed shims use it when they only need to
+    /// observe or conditionally bypass an API and must otherwise keep the real behaviour (for
+    /// example RPC management calls that the endpoint mapper bootstrap depends on).  Returns
+    /// false (with <paramref name="error"/>) when the export cannot be resolved or the current
+    /// thread cannot enter guest code, so callers can fall back to a non-success default
+    /// instead of accidentally reporting success.
+    /// </summary>
+    public unsafe bool TryInvokeGuestExport(string moduleFileName, string exportName, ulong[] arguments,
+        out ulong result, out string? error)
+    {
+        result = 0;
+        error = null;
+        var module = Process.FindModuleByName(moduleFileName);
+        if (module is null)
+        {
+            error = $"module '{moduleFileName}' is not loaded";
+            return false;
+        }
+        var address = Runtime.ResolveExport(Process, module.BaseAddress, exportName);
+        if (address == 0)
+        {
+            error = $"export '{exportName}' was not found in '{moduleFileName}'";
+            return false;
+        }
+        try
+        {
+            result = Thread.InvokeGuest(address, arguments);
+            return true;
+        }
+        catch (InvalidOperationException ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
 
     public void SetLastError(int error)
     {
@@ -154,11 +193,14 @@ public sealed unsafe class ApiCallContext
 
     public ulong Complete(ulong result)
     {
-        if (Runtime.Options.TraceApiArguments)
+        if (Runtime.Options.ShouldTraceApi(Module) || Runtime.Options.ShouldTraceFailure(Process.ImagePath, result, LastError) ||
+            (result >= 0x80000000UL && Runtime.Options.MatchesTraceCommand(Process)) ||
+            Runtime.Options.ShouldTraceCall(Process.ImagePath, Module))
         {
             var a = $"{Arg(0):X},{Arg(1):X},{Arg(2):X},{Arg(3):X}";
+            var error = Runtime.Options.ShouldTraceCall(Process.ImagePath, Module) ? $", lastError={LastError}" : "";
             Runtime.Trace.Emit(Diagnostics.TraceKind.Api,
-                $"{Module}!{Name}({a}) -> 0x{result:X} caller=0x{ReturnAddress:X16}",
+                $"{Module}!{Name}({a}) -> 0x{result:X} caller=0x{ReturnAddress:X16}{error}",
                 Process.Id, Thread.Id);
         }
         return result;

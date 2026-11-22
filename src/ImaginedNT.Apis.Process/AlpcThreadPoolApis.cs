@@ -15,7 +15,9 @@ public static class AlpcThreadPoolApis
             c.ReturnAddress, args, c.ReturnAddressSlot);
         var status = AlpcApis.SendWaitReceive(send);
         c.Runtime.Trace.Emit(TraceKind.Api,
-            $"threadpool ALPC reply sent: pid={c.Process.Id}, tid={c.Thread.Id}, status=0x{status:X8}",
+            $"threadpool ALPC reply sent: pid={c.Process.Id}, tid={c.Thread.Id}, status=0x{status:X8}, " +
+            $"instance=0x{c.Arg(0):X}, port=0x{c.Arg(1):X}, flags=0x{c.Arg(2):X}, message=0x{c.Arg(3):X}, " +
+            $"messageTotal={(c.Arg(3) != 0 && c.Memory.IsReadable(c.Arg(3), 4) ? c.Memory.Read<ushort>(c.Arg(3) + 2) : 0)}",
             c.Process.Id, c.Thread.Id);
         return status;
     }

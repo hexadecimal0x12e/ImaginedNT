@@ -52,17 +52,14 @@
             </Setter>
         </Style>
     </UserControl.Resources>
-    <Grid Background="#E8EBEF">
+    <Grid Background="Black">
         <Canvas x:Name="Surface" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
         <ScrollViewer HorizontalAlignment="Stretch" VerticalAlignment="Bottom" HorizontalScrollBarVisibility="Auto"
                       VerticalScrollBarVisibility="Disabled" IsTabStop="False">
             <StackPanel x:Name="MinimizedWindows" Orientation="Horizontal" Spacing="4" />
         </ScrollViewer>
-        <StackPanel x:Name="EmptyHint" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6"
-                    IsHitTestVisible="False">
-            <TextBlock Text="来宾窗口将在这里合成" FontSize="12" Foreground="#59636F"
-                       HorizontalAlignment="Center" />
-            <TextBlock Text="拖动标题栏移动窗口，拖动边缘调整大小，用键盘输入" FontSize="10" Foreground="#66717D"
+        <StackPanel x:Name="EmptyHint" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6" IsHitTestVisible="False">
+            <TextBlock Text="目前没有任何来宾窗口；请启动一些应用程序" FontSize="20" Foreground="#59636F"
                        HorizontalAlignment="Center" />
         </StackPanel>
     </Grid>

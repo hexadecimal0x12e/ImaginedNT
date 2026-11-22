@@ -30,6 +30,8 @@ public sealed partial class ProcessesPage : Page
 
     public ProcessesPage() => InitializeComponent();
 
+    internal bool IsAutoRefreshEnabled => AutoRefreshToggle.IsChecked ?? true;
+
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
         AppRuntime.Changed += UpdateState;
@@ -37,6 +39,11 @@ public sealed partial class ProcessesPage : Page
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs args) => AppRuntime.Changed -= UpdateState;
+
+    private void OnAutoRefreshToggled(object sender, RoutedEventArgs args)
+    {
+        if (IsAutoRefreshEnabled) Refresh();
+    }
 
     private void UpdateState()
     {
@@ -87,7 +94,7 @@ public sealed partial class ProcessesPage : Page
         var selected = ProcessList.SelectedIndex >= 0 && ProcessList.SelectedIndex < _processes.Length ? _processes[ProcessList.SelectedIndex].Id : -1;
         _processes = AppRuntime.Session?.Runtime.Processes.ToArray() ?? [];
         var rows = _processes.Select(p => new ProcessRow(p,
-            $"{p.Id}　{Path.GetFileName(p.ImagePath)}　·　{(p.ExitCode is int code ? $"已退出 ({code})" : p.CancellationRequested ? "正在结束" : p.MainThread?.State.ToString() ?? "正在加载")}\n父进程 {p.ParentId?.ToString() ?? "宿主"}　线程 {p.Threads.Count}　句柄 {p.Handles.Count}",
+            $"{p.Id}　{Path.GetFileName(p.ImagePath)} ({(p.IsImaginedProcess ? "Imagined" : "Real")})　·　{(p.ExitCode is int code ? $"已退出 ({code})" : p.CancellationRequested ? "正在结束" : p.MainThread?.State.ToString() ?? "正在加载")}\n父进程 {p.ParentId?.ToString() ?? "宿主"}　线程 {p.Threads.Count}　句柄 {p.Handles.Count}",
             p.ExitCode is null && !p.IsTerminating && !p.CancellationRequested)).ToArray();
         if (ProcessList.ItemsSource is not ProcessRow[] old || !old.SequenceEqual(rows)) ProcessList.ItemsSource = rows;
         ProcessList.SelectedIndex = _processes.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(_processes, p => p.Id == selected));

@@ -97,6 +97,15 @@ internal sealed class CsrServer : IDisposable
         lock (_gate)
         {
             if (!_servers.TryGetValue(c.Process.SessionId, out var session)) return 0xC0000037;
+            if (c.Arg32(2) == 0x0001000C)
+            {
+                // BasepSetProcessShutdownParameters (basesrv slot 12).  Components such as
+                // fontdrvhost notify CSR after SetProcessShutdownParameters; the request has no
+                // payload that CSR must persist for the virtual subsystem.
+                c.Runtime.Trace.Info($"CSR process shutdown parameters accepted: session={c.Process.SessionId}, caller=0x{c.ReturnAddress:X16}, length=0x{c.Arg32(3):X}",
+                    c.Process.Id, c.Thread.Id);
+                return NtStatus.Success;
+            }
             if (c.Arg32(2) != 0x30402) return NtStatus.NotSupported;
             if (c.Arg32(3) != 4 || c.Arg(1) != 0) return NtStatus.InvalidParameter;
             if (!c.Thread.EffectiveToken.IsSystem) return NtStatus.AccessDenied;

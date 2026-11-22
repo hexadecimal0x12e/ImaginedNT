@@ -62,6 +62,15 @@ public static class SessionApis
             case 4: // WTSSessionId
                 data = BitConverter.GetBytes(session.Id);
                 break;
+            case 5: // WTSDomainName
+            case 7: // WTSUserName
+                // A session that has not completed an interactive logon has no user: Windows still
+                // succeeds and reports an empty string.  logoncontroller's GetInSessionUserFromTS
+                // asks for both before it builds the credential request, and treats a failure as
+                // "this platform cannot report the session user" (HRESULT_FROM_WIN32(
+                // ERROR_NOT_SUPPORTED)) which then makes WluirRequestCredentials fail.
+                data = GetEncoding(ctx).GetBytes("\0");
+                break;
             case 6: // WTSWinStationName
                 data = GetEncoding(ctx).GetBytes(session.Name + '\0');
                 break;

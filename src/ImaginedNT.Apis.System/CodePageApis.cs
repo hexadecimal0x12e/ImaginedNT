@@ -109,6 +109,18 @@ public static partial class CodePageApis
             !c.Memory.IsReadable(c.Arg(0), firstLength * 2) || !c.Memory.IsReadable(c.Arg(2), secondLength * 2))
             return BoolResult(c, false, 998);
         var result = HostCompareStringOrdinal((nint)c.Arg(0), c.ArgInt32(1), (nint)c.Arg(2), c.ArgInt32(3), c.ArgBool(4));
+        if (c.Process.ImagePath.EndsWith("svchost.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var a = c.ArgInt32(1) == -1 ? c.ReadUnicodeString(c.Arg(0)) : System.Text.Encoding.Unicode.GetString(c.ReadBytes(c.Arg(0), c.ArgInt32(1) * 2));
+                var b = c.ArgInt32(3) == -1 ? c.ReadUnicodeString(c.Arg(2)) : System.Text.Encoding.Unicode.GetString(c.ReadBytes(c.Arg(2), c.ArgInt32(3) * 2));
+                if (a.Length is > 0 and < 80 && b.Length is > 0 and < 80)
+                    c.Runtime.Trace.Info($"CompareStringOrdinal: '{a}' vs '{b}' -> {result}, ignoreCase={c.ArgBool(4)}, caller=0x{c.ReturnAddress:X16}",
+                        c.Process.Id, c.Thread.Id);
+            }
+            catch { }
+        }
         return result == 0 ? BoolResult(c, false, Marshal.GetLastPInvokeError()) : (uint)result;
     }
 

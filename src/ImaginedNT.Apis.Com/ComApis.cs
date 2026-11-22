@@ -61,6 +61,9 @@ public static class ComApis
 
         var hr = context.Runtime.Com.CreateInstance(context.Thread, classId, context.Arg(1), context.Arg32(2),
             interfaceId, out var pointer);
+        if (!ComHResult.Succeeded(hr))
+            context.Runtime.Trace.Warn($"CoCreateInstance failed: clsid={classId:B}, iid={interfaceId:B}, context=0x{context.Arg32(2):X}, hr=0x{hr:X8}",
+                context.Process.Id, context.Thread.Id);
         try { context.Memory.Write(output, ComHResult.Succeeded(hr) ? pointer : 0UL); }
         catch { return ComHResult.AsReturnValue(ComHResult.E_POINTER); }
         return ComHResult.AsReturnValue(hr);
@@ -195,6 +198,9 @@ public static class ComApis
             var oldSize = context.Runtime.Memory.GetHostBlockSize(0, pointer);
             if (!context.Runtime.Memory.PrepareHostAllocation(size, oldSize)) return 0;
             var result = HostCoTaskMemRealloc((nint)pointer, (nuint)size);
+            if (Path.GetFileName(context.Process.ImagePath).Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase))
+                context.Runtime.Trace.Info($"CoTaskMemRealloc: ptr=0x{pointer:X}, size=0x{size:X}, oldSize=0x{oldSize:X}, result=0x{(ulong)result:X}",
+                    context.Process.Id, context.Thread.Id);
             if (result != 0) context.Runtime.Memory.TrackHostAllocation(context.Process.Id, 0, pointer, (ulong)result,
                 RuntimeMemory.ChargeSize(size), HostMemoryKind.ComTask);
             else if (size == 0) context.Runtime.Memory.ForgetHostAllocation(0, pointer);
@@ -214,6 +220,26 @@ public static class ComApis
 
     [DllImport("ole32.dll", EntryPoint = "CoTaskMemRealloc")]
     private static extern nint HostCoTaskMemRealloc(nint memory, nuint size);
+
+    [DllImport("ole32.dll", EntryPoint = "CoGetMalloc")]
+    private static extern int HostCoGetMalloc(uint context, out nint malloc);
+
+    /// <summary>
+    /// The virtual task allocator (CoTaskMemAlloc/Free/Realloc) is backed by the host OLE
+    /// allocator.  CoGetMalloc must hand out that same allocator: guests ask its IMalloc for
+    /// GetSize while growing COM arrays, and a guest-heap allocator would report an unrelated
+    /// (larger) block size and make the caller memset past the allocation.
+    /// </summary>
+    [VirtualApi("ole32.dll", "CoGetMalloc", ApiCategory.Com, "combase.dll!CoGetMalloc")]
+    private static ulong CoGetMalloc(ApiCallContext context)
+    {
+        if (context.Arg(1) == 0) return ComHResult.AsReturnValue(ComHResult.E_POINTER);
+        var hr = HostCoGetMalloc(context.Arg32(0), out var malloc);
+        context.Write(context.Arg(1), (ulong)malloc);
+        if (hr < 0)
+            context.Runtime.Trace.Warn($"CoGetMalloc: context={context.Arg32(0)} -> 0x{hr:X8}", context.Process.Id, context.Thread.Id);
+        return ComHResult.AsReturnValue(hr);
+    }
 
     [VirtualApi("ole32.dll", "CoCreateGuid", ApiCategory.Com, "combase.dll!CoCreateGuid")]
     private static ulong CoCreateGuid(ApiCallContext context)

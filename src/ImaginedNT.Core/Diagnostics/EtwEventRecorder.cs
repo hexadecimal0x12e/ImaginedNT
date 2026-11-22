@@ -13,7 +13,14 @@ public sealed record EtwEventRecord(
     byte Opcode,
     ushort Task,
     ulong Keyword,
-    byte[] Payload);
+    byte[] Payload)
+{
+    public byte Channel { get; init; }
+    public ushort EventProperty { get; init; }
+    public ushort HeaderFlags { get; init; } = 0x40;
+    public byte[] EventMetadata { get; init; } = [];
+    public byte[] ProviderTraits { get; init; } = [];
+}
 
 public sealed record EtwSessionInfo(Guid Id, ulong Handle, string Name, bool IsActive, long EventsWritten);
 
@@ -31,7 +38,10 @@ public sealed class EtwEventRecorder
         public HashSet<Guid> DisabledProviders { get; } = new();
     }
 
-    private sealed record Provider(Guid Id, int ProcessId, byte[] Traits);
+    private sealed record Provider(Guid Id, int ProcessId, byte[] Traits)
+    {
+        public bool UseDescriptorType { get; init; }
+    }
 
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Session> _sessions = new();
@@ -47,7 +57,8 @@ public sealed class EtwEventRecorder
         lock (_gate)
         {
             var handle = ++_nextHandle;
-            _providers.Add(handle, new(id, processId, _providerTraits.TryGetValue(id, out var traits) ? traits : []));
+            var traits = _providerTraits.GetValueOrDefault(id) ?? [];
+            _providers.Add(handle, new(id, processId, traits) { UseDescriptorType = traits.Length != 0 });
             return handle;
         }
     }
@@ -77,7 +88,7 @@ public sealed class EtwEventRecorder
         lock (_gate)
         {
             if (!_providers.TryGetValue(handle, out var provider) || provider.ProcessId != processId) return false;
-            _providers[handle] = provider with { Traits = traits };
+            _providers[handle] = provider with { Traits = traits, UseDescriptorType = true };
             return true;
         }
     }
@@ -88,12 +99,29 @@ public sealed class EtwEventRecorder
         {
             _providerTraits[id] = traits;
             foreach (var (handle, provider) in _providers.Where(p => p.Value.Id == id).ToArray())
-                _providers[handle] = provider with { Traits = traits };
+                _providers[handle] = provider with { Traits = traits, UseDescriptorType = true };
         }
     }
 
+    public bool SetUseDescriptorType(ulong handle, int processId, bool enabled)
+    {
+        lock (_gate)
+        {
+            if (!_providers.TryGetValue(handle, out var provider) || provider.ProcessId != processId) return false;
+            _providers[handle] = provider with { UseDescriptorType = enabled };
+            return true;
+        }
+    }
+
+    public bool UsesDescriptorType(ulong handle, int processId)
+    {
+        lock (_gate) return _providers.TryGetValue(handle, out var provider) &&
+            provider.ProcessId == processId && provider.UseDescriptorType;
+    }
+
     public bool Write(ulong handle, int processId, int threadId, Guid activityId, Guid relatedActivityId,
-        ushort eventId, byte version, byte level, byte opcode, ushort task, ulong keyword, byte[] payload)
+        ushort eventId, byte version, byte level, byte opcode, ushort task, ulong keyword, byte[] payload,
+        byte channel = 0, byte[]? eventMetadata = null, byte[]? providerTraits = null, ushort headerFlags = 0x40, ushort eventProperty = 0)
     {
         lock (_gate)
         {
@@ -101,7 +129,12 @@ public sealed class EtwEventRecorder
             var sessions = _sessions.Values.Where(s => s.IsActive && IsEnabled(s, provider.Id, level, keyword)).ToArray();
             if (sessions.Length == 0) return false;
             _events.Add(new(DateTimeOffset.Now, provider.Id, processId, threadId, activityId, relatedActivityId,
-                eventId, version, level, opcode, task, keyword, payload));
+                eventId, version, level, opcode, task, keyword, payload)
+            {
+                Channel = channel, HeaderFlags = headerFlags, EventProperty = eventProperty,
+                EventMetadata = eventMetadata ?? [],
+                ProviderTraits = provider.Traits.Length != 0 ? provider.Traits : providerTraits ?? []
+            });
             foreach (var session in sessions) session.EventsWritten++;
             if (_events.Count > 10000) _events.RemoveRange(0, _events.Count - 10000);
             return true;

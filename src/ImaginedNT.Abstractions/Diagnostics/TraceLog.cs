@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace ImaginedNT.Core.Diagnostics;
 
 public enum TraceKind
@@ -29,6 +31,7 @@ public readonly record struct TraceEvent(
 /// A thread-safe, in-memory and optionally on-disk trace of everything the NT layer observed.
 /// The host turns this into a human-readable log; tests assert against <see cref="Snapshot"/>.
 /// </summary>
+[DebuggerNonUserCode]
 public sealed class TraceLog : IDisposable
 {
     private readonly object _gate = new();
@@ -75,8 +78,14 @@ public sealed class TraceLog : IDisposable
             {
                 _file.WriteLine($"{{\"ts\":\"{ev.Timestamp:O}\",\"seq\":{sequence},\"hostPid\":{Environment.ProcessId},\"managedTid\":{Environment.CurrentManagedThreadId},\"pid\":{ev.ProcessId},\"tid\":{ev.ThreadId},\"kind\":\"{kind}\",\"msg\":{JsonEscape(message)}}}");
             }
+            if (Debugger.IsAttached)
+            {
+                Debug.WriteLine($"[p{ev.ProcessId}:t{ev.ThreadId}] {kind,-9} {message}");
+            }
+
         }
     }
+    
 
     public void Info(string message, int pid = 0, int tid = 0) => Emit(TraceKind.Info, message, pid, tid);
     public void Warn(string message, int pid = 0, int tid = 0) => Emit(TraceKind.Warning, message, pid, tid);

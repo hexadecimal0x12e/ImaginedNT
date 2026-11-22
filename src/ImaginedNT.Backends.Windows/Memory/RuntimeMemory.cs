@@ -226,6 +226,12 @@ public sealed class RuntimeMemory(ulong maximumPhysicalBytes = 0, ulong maximumV
             }
     }
 
+    /// <summary>True when the address is one of the host-heap blocks tracked by this runtime.</summary>
+    public bool OwnsHostAllocation(ulong address)
+    {
+        lock (Gate) return _hostBlocks.ContainsKey(address);
+    }
+
     public void ForgetHostAllocations(int pid)
     {
         lock (Gate)

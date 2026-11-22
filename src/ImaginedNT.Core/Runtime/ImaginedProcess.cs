@@ -47,6 +47,9 @@ public sealed class ImaginedProcess : IDisposable
     private int _libraryLoadDepth;
     private volatile ConcurrentDictionary<string, string> _environment = new(StringComparer.OrdinalIgnoreCase);
     private readonly RuntimeOptions _options;
+    private readonly Stream _standardInput;
+    private readonly Stream _standardOutput;
+    private readonly Stream _standardError;
     private readonly int _pid;
     private readonly JobObjectController? _job;
     private readonly bool _isRoot;
@@ -64,7 +67,8 @@ public sealed class ImaginedProcess : IDisposable
 
     internal ImaginedProcess(ImaginedRuntime runtime, int id, string imagePath, string commandLine, string currentDirectory,
         int? parentId, string sandboxRoot, IReadOnlyDictionary<string, string> environment, bool isRoot, SessionInformation session,
-        DesktopObject desktop, Security.AccessToken token, Func<ImaginedProcessContext, CancellationToken, Task<int>>? entryPoint = null)
+        DesktopObject desktop, Security.AccessToken token, Func<ImaginedProcessContext, CancellationToken, Task<int>>? entryPoint = null,
+        Stream? standardInput = null, Stream? standardOutput = null, Stream? standardError = null)
     {
         _entryPoint = entryPoint;
         Runtime = runtime;
@@ -76,6 +80,9 @@ public sealed class ImaginedProcess : IDisposable
         BaseNamedObjectsPath = session.BaseNamedObjectsPath;
         _pid = id;
         _options = runtime.Options;
+        _standardInput = standardInput ?? _options.StandardInput;
+        _standardOutput = standardOutput ?? _options.StandardOutput;
+        _standardError = standardError ?? _options.StandardError;
         PackageIdentity = parentId is int parent
             ? runtime.GetProcessById(parent)?.PackageIdentity
             : _options.IsPackaged ? _options.PackageIdentity ?? throw new ArgumentException("package identity is required") : null;
@@ -90,6 +97,7 @@ public sealed class ImaginedProcess : IDisposable
 
         Trace = runtime.Trace;
         Memory = new VirtualMemoryManager(Trace, id, runtime.Memory);
+        StaticTls = new GuestStaticTls(this);
         Heap = new GuestHeap(Trace, id, memory: runtime.Memory);
         _heaps.Add(Heap);
         ObjectManager = runtime.Objects;
@@ -118,9 +126,9 @@ public sealed class ImaginedProcess : IDisposable
         _environment["USERPROFILE"] = Token.IsSystem ? @"C:\Windows\System32\config\systemprofile" :
             ExpandEnvironmentVariables(RegistryStore.Get(runtime, sandboxRoot).ReadProfilePath(Token.User.Sid) ?? $@"C:\Users\{Token.User.Name}");
 
-        InitializeStandardHandles();
+        InitializeStandardHandles(_standardInput, _standardOutput, _standardError);
         Trace.Emit(TraceKind.Process,
-            $"created imagined process {id} session={SessionId} image='{ImagePath}' sandbox='{FileSystem.Root}' parent={(parentId?.ToString() ?? "<host>")} root={isRoot} package='{PackageIdentity?.FullName ?? "<none>"}'", id);
+            $"created imagined process {id} session={SessionId} image='{ImagePath}' sandbox='{FileSystem.Root}' parent={(parentId?.ToString() ?? "<host>")} root={isRoot} package='{PackageIdentity?.FullName ?? "<none>"}' commandLine='{CommandLine}'", id);
     }
 
     public ImaginedRuntime Runtime { get; }
@@ -166,6 +174,7 @@ public sealed class ImaginedProcess : IDisposable
     public DateTimeOffset StartTime { get; }
     public TraceLog Trace { get; }
     public VirtualMemoryManager Memory { get; }
+    internal GuestStaticTls StaticTls { get; }
     public GuestHeap Heap { get; }
 
     public GuestHeap? FindHeap(ulong handle)
@@ -321,7 +330,11 @@ public sealed class ImaginedProcess : IDisposable
                 return existing;
             }
             var image = PeImage.Load(fullPath);
-            if (!image.IsDll) throw new BadImageFormatException($"{fullPath} is not a DLL image");
+            // Some system images are EXEs that also export functions consumed by DLLs: netlogon.dll
+            // imports Lsa* helpers from lsass.exe.  Map such providers as modules (DllMain is skipped
+            // in InitializeLibrary) so the guest imports can resolve.
+            var exportProvider = Path.GetFileName(fullPath).Equals("lsass.exe", StringComparison.OrdinalIgnoreCase);
+            if (!image.IsDll && !exportProvider) throw new BadImageFormatException($"{fullPath} is not a DLL image");
             Trace.Emit(TraceKind.Image, $"DLL load begin: path={fullPath}, depth={_libraryLoadDepth}, imports={image.Imports.Count}",
                 Id, Runtime.GetCurrentThread()?.Id ?? 0);
             var outer = _libraryLoadDepth++ == 0;
@@ -335,6 +348,7 @@ public sealed class ImaginedProcess : IDisposable
                 mapped = loader.Load(image, beforeImports: m =>
                 {
                     mapped = m;
+                    StaticTls.RegisterImage(m);
                     lock (_threadGate) _modules.Add(m);
                     _loadTransaction!.Add(m);
                     Runtime.Thunks.RegisterGuestImage(m.BaseAddress, m.Image.SizeOfImage);
@@ -344,17 +358,24 @@ public sealed class ImaginedProcess : IDisposable
                 loaded = true;
                 Runtime.Installation?.InitializeNativeState(this, mapped);
                 _failFastInterceptors.Add(mapped, new GuestFailFastInterceptor(this, mapped));
-                _exportRedirectors.Add(mapped, Runtime.RedirectExports(mapped));
-                if (Runtime.Installation is not null && Runtime.InstallSyscallInterceptor(this, mapped) is { } interceptor)
+                _exportRedirectors.Add(mapped, Runtime.RedirectExports(mapped, this));
+                if (Runtime.InstallSyscallInterceptor(this, mapped) is { } interceptor)
                     _syscallInterceptors.Add(mapped, interceptor);
                 if (outer && Runtime.GetCurrentThread()?.Process == this) InitializeLibraries();
                 Trace.Emit(TraceKind.Image, $"loaded guest module {image.FileName} base=0x{mapped.BaseAddress:X16}", Id);
+                if (image.FileName.Equals("logoncontroller.dll", StringComparison.OrdinalIgnoreCase) &&
+                    Environment.GetEnvironmentVariable("IMAGINEDNT_DEBUG_WAIT_LOGONCONTROLLER") == "1")
+                {
+                    Trace.Emit(TraceKind.Image, $"waiting 30s for debugger: logoncontroller base=0x{mapped.BaseAddress:X16}", Id);
+                    System.Threading.Thread.Sleep(30000);
+                }
                 return mapped;
             }
             catch (Exception ex)
             {
                 if (!loaded && mapped is not null)
                 {
+                    StaticTls.UnregisterImage(mapped);
                     lock (_threadGate) _modules.Remove(mapped);
                     Runtime.Thunks.UnregisterGuestImage(mapped.BaseAddress);
                     _loadTransaction!.Remove(mapped); // PeLoader already freed this allocation.
@@ -377,6 +398,7 @@ public sealed class ImaginedProcess : IDisposable
     private ImportResolution ResolveImageImport(PeImport import, string? importingPath)
     {
         if (!import.IsDelayLoad) return Runtime.ResolveImport(import, this, importingPath);
+        if (Runtime.TryResolvePartialDelayImport(import, importingPath, this) is { } partial) return partial;
         ulong target = 0;
         var address = Runtime.Thunks.RegisterLazyForwarder(() =>
         {
@@ -404,6 +426,7 @@ public sealed class ImaginedProcess : IDisposable
             if (_exportRedirectors.Remove(mapped, out var redirects)) redirects.Dispose();
             if (_failFastInterceptors.Remove(mapped, out var traps)) traps.Dispose();
             if (_syscallInterceptors.Remove(mapped, out var interceptor)) interceptor.Dispose();
+            StaticTls.UnregisterImage(mapped);
             lock (_threadGate) _modules.Remove(mapped);
             _initializedLibraries.Remove(mapped);
             Memory.TryFree(mapped.BaseAddress, 0, FreeType.Release);
@@ -484,6 +507,13 @@ public sealed class ImaginedProcess : IDisposable
         Trace.Emit(TraceKind.Image, $"DLL initialization begin: {mapped.Image.FileName}", Id, thread?.Id ?? 0);
         try
         {
+            if (!mapped.Image.IsDll)
+            {
+                // An EXE mapped only as an export provider (lsass.exe): never run its entry point.
+                _initializedLibraries.Add(mapped);
+                Trace.Emit(TraceKind.Image, $"module initialization skipped for EXE export provider: {mapped.Image.FileName}", Id, thread?.Id ?? 0);
+                return;
+            }
             foreach (var name in mapped.Image.Imports.Where(i => !i.IsDelayLoad).Select(i => i.ModuleName).Distinct(StringComparer.OrdinalIgnoreCase))
                 if (FindModuleByName(name) is { } dependency && dependency.Image.IsDll) InitializeLibrary(dependency);
             RunTlsCallbacks(mapped, 1 /* DLL_PROCESS_ATTACH */);
@@ -608,14 +638,18 @@ public sealed class ImaginedProcess : IDisposable
         obj.Release();
     }
 
-    private void InitializeStandardHandles()
+    internal void BindConsole(Stream input, Stream output) =>
+        InitializeStandardHandles(input, output, output, attachInput: true);
+
+    private void InitializeStandardHandles(Stream input, Stream output, Stream error, bool attachInput = false)
     {
-        var stdin = new ConsoleFileObject("\\Device\\ConDrv\\Input", _options.StandardInput, canRead: true, canWrite: false);
-        var stdout = new ConsoleFileObject("\\Device\\ConDrv\\Output", _options.StandardOutput, canRead: false, canWrite: true);
-        var stderr = new ConsoleFileObject("\\Device\\ConDrv\\Error", _options.StandardError, canRead: false, canWrite: true);
+        var stdin = new ConsoleFileObject("\\Device\\ConDrv\\Input", input, canRead: true, canWrite: false);
+        var stdout = new ConsoleFileObject("\\Device\\ConDrv\\Output", output, canRead: false, canWrite: true);
+        var stderr = new ConsoleFileObject("\\Device\\ConDrv\\Error", error, canRead: false, canWrite: true);
         Handles.Seed(0, stdin, 0x0012_019F, inheritable: true);
         Handles.Seed(1, stdout, 0x0012_019F, inheritable: true);
         Handles.Seed(2, stderr, 0x0012_019F, inheritable: true);
+        if (attachInput) Handles.Create(stdin, 0x0012_019F);
         stdin.Release();
         stdout.Release();
         stderr.Release();
@@ -678,6 +712,7 @@ public sealed class ImaginedProcess : IDisposable
                 Image = loader.Load(image, forcedBase, mapped =>
                 {
                     Image = mapped;
+                    StaticTls.RegisterImage(mapped);
                     Runtime.Thunks.RegisterGuestImage(mapped.BaseAddress, mapped.Image.SizeOfImage);
                 });
                 _failFastInterceptors.Add(Image, new GuestFailFastInterceptor(this, Image));
@@ -691,6 +726,7 @@ public sealed class ImaginedProcess : IDisposable
                 if (Image is not null) Runtime.Thunks.UnregisterGuestImage(Image.BaseAddress);
                 if (Image is not null && _failFastInterceptors.Remove(Image, out var traps)) traps.Dispose();
                 if (Image is not null && _syscallInterceptors.Remove(Image, out var interceptor)) interceptor.Dispose();
+                if (Image is not null) StaticTls.UnregisterImage(Image);
                 Image = null;
                 RollbackLibraries();
                 throw;
@@ -1073,7 +1109,7 @@ public sealed class ImaginedProcess : IDisposable
             Runtime.StopWithBugCheck($"The root process exited unexpectedly with code {status} because '{message}' (status=0x{status:X8} at 0x{address:X16}, from {source})");
         }
 
-        _options.StandardError.Write(System.Text.Encoding.UTF8.GetBytes(
+        _standardError.Write(System.Text.Encoding.UTF8.GetBytes(
             $"ImaginedNT: Guest process {Path.GetFileName(ImagePath) ?? "<unknown>"} called a fail-fast because '{message}' (status=0x{status:X8} at 0x{address:X16}, from {source})\r\n"));
     }
 

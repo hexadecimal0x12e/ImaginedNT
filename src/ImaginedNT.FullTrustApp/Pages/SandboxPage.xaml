@@ -57,6 +57,9 @@
                     <controls:SettingsCard Header="沙盒目录" Description="在文件资源管理器中打开当前沙盒根目录。">
                         <Button Content="打开沙盒目录" Click="OnOpenSandboxClicked" />
                     </controls:SettingsCard>
+                    <controls:SettingsCard Header="导出 LocalState" Description="逐个打开并复制应用 LocalState 下的文件和文件夹。">
+                        <Button x:Name="ExportLocalStateButton" Content="选择目标并导出" Click="OnExportLocalStateClicked" />
+                    </controls:SettingsCard>
                 </StackPanel>
             </Grid>
         </ContentControl>

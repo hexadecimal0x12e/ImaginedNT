@@ -1,6 +1,9 @@
 using ImaginedNT.Core.Io;
+using ImaginedNT.Core.Nt;
+using ImaginedNT.Core.Security;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Security.Principal;
 using System.Text;
 
 namespace ImaginedNT.Core.Runtime;
@@ -81,6 +84,7 @@ internal sealed class RegistryStore
                     $@"SYSTEM\CurrentControlSet\Hardware Profiles\{BitConverter.ToUInt32(current.Data):D4}") is { } hardware)
                 _roots[0x80000005] = hardware;
         }
+        EnsureTerminalServerDefaults();
         var users = Path.Combine(_directory, "Users");
         if (HostFileSystem.DirectoryExists(users))
             foreach (var item in HostFileSystem.EnumerateInfos(users))
@@ -88,8 +92,27 @@ internal sealed class RegistryStore
                     Root(0x80000003).SubKeys[item.Name] = OpenHive(Path.Combine("Users", item.Name, "NTUSER.DAT"));
     }
 
+    /// <summary>
+    /// The supplied SYSTEM hive is a stripped image; termsrv!CService::Advertise treats a
+    /// missing "TSAdvertise" DWORD under Terminal Server as fatal and exits before it can
+    /// publish session state.  Supply the value the retail image normally carries.
+    /// </summary>
+    private void EnsureTerminalServerDefaults()
+    {
+        var terminalServer = Find(Root(0x80000002), @"SYSTEM\CurrentControlSet\Control\Terminal Server");
+        if (terminalServer is null) return;
+        if (!terminalServer.Values.ContainsKey("TSAdvertise"))
+            terminalServer.Values["TSAdvertise"] = new RegistryValueData
+            {
+                Type = 4,
+                Data = BitConverter.GetBytes(0u)
+            };
+    }
+
+
     private RegistryKeyData OpenHive(string name, string? source = null)
     {
+        
         var path = Path.Combine(_directory, name);
         RegistryHiveFile hive;
         try { hive = RegistryHiveFile.Open(path); }
@@ -112,6 +135,23 @@ internal sealed class RegistryStore
     internal object Gate { get; } = new();
     internal event Action<RegistryKeyData, uint>? Changed;
     internal RegistryKeyData Root(uint handle) => _roots[handle];
+
+    internal (string Domain, uint Rid)? ReadImageAccount(string name)
+    {
+        lock (Gate)
+        {
+            if (_installation is null) return null;
+            var machine = Root(0x80000002);
+            var domain = Find(machine, @"SECURITY\Policy\PolAcDmS");
+            var user = Find(machine, @"SAM\SAM\Domains\Account\Users\Names\" + name);
+            if (domain?.Values.GetValueOrDefault("")?.Data is not { Length: 24 } sid ||
+                sid[0] != 1 || sid[1] != 4 ||
+                user?.Values.GetValueOrDefault("") is not { Type: >= 1000 and < uint.MaxValue, Data.Length: 0 } rid)
+                return null;
+            var domainSid = new SecurityIdentifier(sid, 0).Value;
+            return domainSid.StartsWith("S-1-5-21-", StringComparison.Ordinal) ? (domainSid, rid.Type) : null;
+        }
+    }
 
     internal string? ReadProfilePath(string userSid)
     {
@@ -154,20 +194,38 @@ internal sealed class RegistryStore
         }
     }
 
-    internal uint LoadHive(RegistryKeyData parent, string name, string filePath)
+    internal uint LoadHive(RegistryKeyData parent, string name, string filePath, bool profile = false)
     {
-        if (parent.SubKeys.ContainsKey(name)) return 183;
-        if (_hives.ContainsKey(filePath)) return 32;
-        RegistryHiveFile hive;
-        try { hive = RegistryHiveFile.Open(filePath); }
-        catch (FileNotFoundException)
+        var fileName = Path.GetFileName(filePath);
+        var useOverlay = profile && _installation is not null &&
+            (fileName.Equals("NTUSER.DAT", StringComparison.OrdinalIgnoreCase) ||
+             fileName.Equals("UsrClass.dat", StringComparison.OrdinalIgnoreCase)) &&
+            name.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase) &&
+            name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+        var storage = useOverlay ? Path.Combine(_directory, "Users", name, fileName) : filePath;
+        if (parent.SubKeys.TryGetValue(name, out var existing))
         {
-            hive = new(filePath, name);
-            hive.Save(overwrite: false);
+            if (!useOverlay || !existing.Hive.FilePath.Equals(storage, StringComparison.OrdinalIgnoreCase)) return 183;
+            _mounts.TryAdd(existing, (parent, name));
+            return 0;
+        }
+        if (_hives.ContainsKey(storage)) return 32;
+        RegistryHiveFile hive;
+        try { hive = RegistryHiveFile.Open(storage); }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            if (useOverlay)
+                hive = RegistryHiveFile.Open(filePath, storage);
+            else
+            {
+                if (ex is DirectoryNotFoundException) throw;
+                hive = new(storage, name);
+                hive.Save(overwrite: false);
+            }
         }
         parent.SubKeys.Add(name, hive.Root);
         _mounts.Add(hive.Root, (parent, name));
-        _hives.Add(filePath, hive);
+        _hives.Add(storage, hive);
         return 0;
     }
 
@@ -241,7 +299,8 @@ internal sealed class RegistryStore
         return key;
     }
 
-    internal RegistryKeyData Create(RegistryKeyData key, string path, string className, out bool created)
+    internal RegistryKeyData Create(RegistryKeyData key, string path, string className, out bool created,
+        bool volatileKey = false, Func<RegistryKeyData, bool>? canCreate = null)
     {
         var parts = path.Split('\\', StringSplitOptions.RemoveEmptyEntries);
         for (var i = 0; i < parts.Length; i++)
@@ -252,17 +311,21 @@ internal sealed class RegistryStore
                 continue;
             }
 
-            var first = new RegistryKeyData(key.Hive) { SecurityDescriptor = key.SecurityDescriptor };
+            if (canCreate is not null && !canCreate(key))
+                throw new UnauthorizedAccessException("The parent key does not grant KEY_CREATE_SUB_KEY");
+            if (key.Volatile && !volatileKey)
+                throw new NtFileException(NtStatus.ChildMustBeVolatile, "A volatile key requires volatile children");
+            var first = new RegistryKeyData(key.Hive) { SecurityDescriptor = key.SecurityDescriptor, Volatile = volatileKey };
             var last = first;
             for (var j = i + 1; j < parts.Length; j++)
             {
-                child = new(key.Hive) { SecurityDescriptor = key.SecurityDescriptor };
+                child = new(key.Hive) { SecurityDescriptor = key.SecurityDescriptor, Volatile = volatileKey };
                 last.SubKeys.Add(parts[j], child);
                 last = child;
             }
             last.ClassName = className;
             var name = parts[i];
-            Change(key, () => key.SubKeys.Add(name, first), () => key.SubKeys.Remove(name), 1);
+            Change(key, () => key.SubKeys.Add(name, first), () => key.SubKeys.Remove(name), 1, persist: !volatileKey);
             created = true;
             return last;
         }
@@ -280,6 +343,21 @@ internal sealed class RegistryStore
         });
     }
 
+    internal void SetDacl(RegistryKeyData key, byte[] descriptor, ResourceSecurity? dacl)
+    {
+        var previous = key.SecurityDescriptor;
+        var previousDacl = key.UpdatedDacl;
+        Change(key, () =>
+        {
+            key.SecurityDescriptor = descriptor;
+            key.UpdatedDacl = dacl;
+        }, () =>
+        {
+            key.SecurityDescriptor = previous;
+            key.UpdatedDacl = previousDacl;
+        }, 8);
+    }
+
     internal void DeleteValue(RegistryKeyData key, string name)
     {
         var old = key.Values[name];
@@ -290,7 +368,7 @@ internal sealed class RegistryStore
     {
         var old = parent.SubKeys[name];
         if (ContainsMount(old, parent.Hive)) throw new UnauthorizedAccessException("Unload the mounted hive before deleting its key");
-        Change(parent, () => parent.SubKeys.Remove(name), () => parent.SubKeys[name] = old, 1);
+        Change(parent, () => parent.SubKeys.Remove(name), () => parent.SubKeys[name] = old, 1, persist: !old.Volatile);
         MarkDeleted(old);
     }
 
@@ -321,13 +399,13 @@ internal sealed class RegistryStore
     private static bool ContainsMount(RegistryKeyData key, RegistryHiveFile hive) =>
         key.Hive != hive || key.SubKeys.Values.Any(c => ContainsMount(c, hive));
 
-    private void Change(RegistryKeyData key, Action apply, Action undo, uint filter = 4)
+    private void Change(RegistryKeyData key, Action apply, Action undo, uint filter = 4, bool persist = true)
     {
         if (key.Hive.ReadOnly) throw new UnauthorizedAccessException("The hive was loaded read-only");
         var time = key.LastWriteTime;
         apply();
         key.LastWriteTime = DateTime.UtcNow.ToFileTimeUtc();
-        try { key.Hive.Save(); }
+        try { if (persist && !key.Volatile) key.Hive.Save(); }
         catch
         {
             undo();
@@ -347,6 +425,8 @@ internal sealed class RegistryKeyData(RegistryHiveFile hive)
 {
     internal RegistryHiveFile Hive { get; } = hive;
     internal byte[]? SecurityDescriptor { get; set; }
+    internal ResourceSecurity? UpdatedDacl { get; set; }
+    internal bool Volatile { get; init; }
     internal ushort Flags { get; set; }
     public string ClassName { get; set; } = "";
     public long LastWriteTime { get; set; } = DateTime.UtcNow.ToFileTimeUtc();

@@ -178,7 +178,7 @@ public static class NtdllInitializationApis
         ctx.Write(ctx.Arg(0) + 48, ctx.Arg32(2));
         ctx.Write(ctx.Arg(0) + 52, status);
         if (status == NtStatus.NotSupported && ctx.Runtime.Csr.ReportUnsupported(ctx.Process.SessionId, ctx.Arg32(2)))
-            ctx.Runtime.Trace.Warn($"CSR API is not implemented: session={ctx.Process.SessionId}, api=0x{ctx.Arg32(2):X8}",
+            ctx.Runtime.Trace.Warn($"CSR API is not implemented: session={ctx.Process.SessionId}, api=0x{ctx.Arg32(2):X8}, caller=0x{ctx.ReturnAddress:X16}, length=0x{ctx.Arg32(3):X}, data={Convert.ToHexString(ctx.ReadBytes(ctx.Arg(0) + 64, Math.Min((int)ctx.Arg32(3), 64)))}",
                 ctx.Process.Id, ctx.Thread.Id);
         return status;
     }

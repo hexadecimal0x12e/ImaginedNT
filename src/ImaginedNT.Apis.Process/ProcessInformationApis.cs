@@ -61,6 +61,41 @@ public static class ProcessInformationApis
         return token.IsSystem || token.User.Sid == process.Token.User.Sid || token.HasPrivilege("SeDebugPrivilege");
     }
 
+    /// <summary>
+    /// Opens a thread handle from a CLIENT_ID.  Sechost's service-status notifications call
+    /// kernelbase!OpenThread on the caller's own thread to build the wait; without this the
+    /// SCM notification path fails with STATUS_NOT_IMPLEMENTED and winlogon treats the
+    /// post-LogonUI service-start step as fatal (and ends the session).
+    /// </summary>
+    [VirtualApi("ntdll.dll", "NtOpenThread", ApiCategory.Process, "ntdll!ZwOpenThread")]
+    private static ulong NtOpenThread(ApiCallContext ctx)
+    {
+        if (ctx.Arg(0) == 0 || ctx.Arg(3) == 0) return NtStatus.InvalidParameter;
+        ctx.Write(ctx.Arg(0), 0UL);
+        var processId = ctx.Read<ulong>(ctx.Arg(3));
+        var threadId = (uint)ctx.Read<ulong>(ctx.Arg(3) + 8);
+        var process = processId is 0 || processId > int.MaxValue
+            ? ctx.Process
+            : ctx.Runtime.GetProcessById((int)processId) ?? ctx.Process;
+        ImaginedThread? thread = threadId == 0xFFFF_FFFF ? ctx.Thread : process.FindThreadByVirtualId((int)threadId);
+        thread ??= process.Threads.FirstOrDefault(t => t.NativeId == threadId);
+        if (thread is null || process.IsTerminating)
+        {
+            ctx.Runtime.Trace.Info($"NtOpenThread: pid={processId}, tid={threadId} -> STATUS_INVALID_CID",
+                ctx.Process.Id, ctx.Thread.Id);
+            return NtStatus.InvalidCid;
+        }
+        var inherit = ctx.Arg(2) != 0 && (ctx.Read<uint>(ctx.Arg(2) + 24) & 2) != 0;
+        using var obj = new ThreadObject(thread);
+        // The guest only formats/duplicates the handle after opening it, so grant the full
+        // thread access mask instead of replaying the requested subset.
+        var handle = ctx.Handles.Create(obj, 0x001F_03FF, inheritable: inherit);
+        ctx.Write(ctx.Arg(0), handle);
+        ctx.Runtime.Trace.Info($"NtOpenThread: pid={process.Id}, tid={thread.Id} (native={thread.NativeId}), " +
+            $"access=0x{ctx.Arg32(1):X} -> handle=0x{handle:X}", ctx.Process.Id, ctx.Thread.Id);
+        return NtStatus.Success;
+    }
+
     [VirtualApi("kernel32.dll", "QueryFullProcessImageNameW", ApiCategory.Process, "kernelbase!QueryFullProcessImageNameW")]
     [VirtualApi("kernel32.dll", "QueryFullProcessImageNameA", ApiCategory.Process, "kernelbase!QueryFullProcessImageNameA")]
     private static ulong QueryFullProcessImageName(ApiCallContext ctx)

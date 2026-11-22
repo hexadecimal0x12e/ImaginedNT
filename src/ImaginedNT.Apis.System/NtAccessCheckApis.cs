@@ -21,23 +21,33 @@ public static class NtAccessCheckApis
 
         AccessToken? token = ResolveToken(c);
         if (token is null) return NtStatus.InvalidHandle;
-        var control = c.Read<ushort>(c.Arg(0) + 2);
-        if ((control & 0x8000) == 0) return NtStatus.NotSupported;
-        var daclOffset = c.Read<uint>(c.Arg(0) + 16);
-        var daclPresent = (control & 4) != 0;
+        var descriptor = c.Arg(0);
+        if (c.Read<byte>(descriptor) != 1) return NtStatus.InvalidSecurityDescriptor;
+        var control = c.Read<ushort>(descriptor + 2);
+        var selfRelative = (control & 0x8000) != 0;
+        if (!selfRelative && !c.Memory.IsReadable(descriptor, 40)) return NtStatus.AccessViolation;
+        ulong acl = 0;
+        if ((control & 4) != 0)
+        {
+            if (selfRelative)
+            {
+                var offset = c.Read<uint>(descriptor + 16);
+                if (offset != 0) acl = descriptor + offset;
+            }
+            else acl = c.Read<ulong>(descriptor + 32);
+        }
         var desired = c.Arg32(2);
         var maximum = (desired & MaximumAllowed) != 0;
         var explicitAccess = MapGeneric(desired & ~MaximumAllowed, c, c.Arg(3));
         uint allowed = 0, denied = 0;
         var daclAces = new List<string>();
 
-        if (!daclPresent || daclOffset == 0)
+        if (acl == 0)
         {
             allowed = uint.MaxValue;
         }
-        else if (daclOffset != 0)
+        else
         {
-            var acl = c.Arg(0) + daclOffset;
             if (!c.Memory.IsReadable(acl, 8)) return NtStatus.AccessViolation;
             var aclSize = c.Read<ushort>(acl + 2);
             if (aclSize < 8 || !c.Memory.IsReadable(acl, aclSize)) return NtStatus.InvalidSecurityDescriptor;
@@ -86,7 +96,7 @@ public static class NtAccessCheckApis
         c.Write(c.Arg(7), accessStatus);
         if (accessStatus != NtStatus.Success)
             c.Runtime.Trace.Emit(TraceKind.Security,
-                $"NtAccessCheck user={token.User.Sid}, desired=0x{desired:X}, owner={ReadSid(c, c.Arg(0) + 8)}, granted=0x{granted:X}, dacl=[{string.Join(';', daclAces)}], status=0x{accessStatus:X8}",
+                $"NtAccessCheck user={token.User.Sid}, desired=0x{desired:X}, owner={ReadOwnerSid(c, descriptor, selfRelative)}, granted=0x{granted:X}, dacl=[{string.Join(';', daclAces)}], status=0x{accessStatus:X8}",
                 c.Process.Id, c.Thread.Id);
         return NtStatus.Success;
     }
@@ -117,13 +127,11 @@ public static class NtAccessCheckApis
         return access;
     }
 
-    private static string? ReadSid(ApiCallContext c, ulong address)
+    private static string? ReadOwnerSid(ApiCallContext c, ulong descriptor, bool selfRelative)
     {
-        var control = c.Read<ushort>(c.Arg(0) + 2);
-        var relative = (control & 0x8000) != 0;
-        var owner = relative ? c.Read<uint>(c.Arg(0) + 4) : c.Read<ulong>(c.Arg(0) + 8);
+        var owner = selfRelative ? c.Read<uint>(descriptor + 4) : c.Read<ulong>(descriptor + 8);
         if (owner == 0) return null;
-        var sid = relative ? c.Arg(0) + owner : owner;
+        var sid = selfRelative ? descriptor + owner : owner;
         if (!c.Memory.IsReadable(sid, 8)) return null;
         var size = 8 + c.Read<byte>(sid + 1) * 4;
         return size <= 68 && c.Memory.IsReadable(sid, checked((ulong)size))

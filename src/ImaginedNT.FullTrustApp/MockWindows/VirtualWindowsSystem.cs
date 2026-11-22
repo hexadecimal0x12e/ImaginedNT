@@ -15,14 +15,19 @@ internal sealed class VirtualInteractiveSession(uint id)
     internal VirtualSessionState State { get; set; } = VirtualSessionState.Starting;
     internal ImaginedProcess? Winlogon { get; set; }
     internal ImaginedProcess? LogonUI { get; set; }
+    internal Task? LogonUiStartup { get; set; }
     internal ImaginedProcess? Dwm { get; set; }
     internal ImaginedProcess? Shell { get; set; }
+    internal ExternalConsoleShell? ConsoleShell { get; set; }
+    internal VirtualConsole? Console { get; set; }
+    internal VirtualConsole? UserConsole { get; set; }
+    internal ulong UserConsoleLogon { get; set; }
     internal DesktopObject Desktop { get; set; } = null!;
     internal DesktopObject SecureDesktop { get; set; } = null!;
     internal Channel<SessionCommand> Commands { get; } = Channel.CreateUnbounded<SessionCommand>(new() { SingleReader = true });
 }
 
-internal sealed record VirtualSessionSnapshot(uint Id, string UserName, VirtualSessionState State, int? ShellId);
+internal sealed record VirtualSessionSnapshot(uint Id, string UserName, VirtualSessionState State, int? ShellId, string? ShellName);
 internal sealed record SessionCommand(Func<ImaginedProcessContext, CancellationToken, Task> Execute,
     TaskCompletionSource Completion);
 
@@ -39,6 +44,7 @@ internal sealed partial class VirtualWindowsSystem
     private readonly Channel<SessionCommand> _lsaCommands = Channel.CreateUnbounded<SessionCommand>(new() { SingleReader = true });
     private TaskCompletionSource _logonChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private ImaginedProcess? _lsass;
+    private int _smssStarted;
     private int _stopping;
     private Task? _boot;
     private Task? _stop;
@@ -47,11 +53,15 @@ internal sealed partial class VirtualWindowsSystem
     {
         _runtime = runtime;
         VirtualSessionApis.Systems.Add(runtime, this);
+        ConsoleOutputBridge.Register(runtime, p => GetProcessConsole(p) is { } console
+            ? (console.InputSource, console.OutputStream) : null);
         runtime.ProcessExited += OnProcessExited;
     }
 
     internal bool SecurityReady => _lsass is { ExitCode: null } && Volatile.Read(ref _stopping) == 0;
     internal bool IsStopping => Volatile.Read(ref _stopping) != 0;
+    /// <summary>True once the root Imagined SMSS process has been started (boot phase 1 done).</summary>
+    internal bool SmssStarted => Volatile.Read(ref _smssStarted) != 0;
     internal bool NeedsAccount => !UsesWindowsImages && !_runtime.Security.Users.Any(u => u.Sid != "S-1-5-18");
     internal IReadOnlyList<VirtualSessionSnapshot> Sessions
     {
@@ -60,8 +70,10 @@ internal sealed partial class VirtualWindowsSystem
             lock (_gate)
             {
                 if (UsesWindowsImages) RefreshWindowsSessions();
-                return _sessions.Select(s => new VirtualSessionSnapshot(s.Id, s.UserName, s.State,
-                    s.Shell is { ExitCode: null } p ? p.Id : null)).ToArray();
+                return _sessions.Select(s => s.Shell is { ExitCode: null } p
+                    ? new VirtualSessionSnapshot(s.Id, s.UserName, s.State, p.Id, Path.GetFileName(p.ImagePath))
+                    : new VirtualSessionSnapshot(s.Id, s.UserName, s.State, s.ConsoleShell?.ProcessId,
+                        s.ConsoleShell is null ? null : "cmd.exe")).ToArray();
             }
         }
     }
@@ -106,7 +118,12 @@ internal sealed partial class VirtualWindowsSystem
 
     private async Task CreateSessionAsync(ImaginedProcessContext c, CancellationToken token)
     {
-        if (UsesWindowsImages) { await CreateWindowsSessionAsync(c, token); return; }
+        if (UsesWindowsImages)
+        {
+            var console = await PrepareWindowsSessionAsync(c, token);
+            await CompleteWindowsSessionAsync(console, c, token);
+            return;
+        }
         token.ThrowIfCancellationRequested();
         var session = new VirtualInteractiveSession(_runtime.CreateSession(name: "Console").Id);
         lock (_gate) _sessions.Add(session);
@@ -146,7 +163,137 @@ internal sealed partial class VirtualWindowsSystem
         {
             Require(VirtualSessionApis.Call(c, VirtualSessionApis.Module, "CsrInitializeSession"));
             return Task.CompletedTask;
-        }, true, ct: token);
+        }, true, ct: token, body: CsrssBodyAsync);
+
+    /// <summary>
+    /// Real csrss hosts the winstation API server (winsrv/winsrvext) and connects it to the
+    /// Local Session Manager's <c>\SmSsWinStationApiPort</c>.  LSM uses that connection to
+    /// learn that the session's CSRSS is up, which drives the session state transitions that
+    /// winlogon waits for in <c>_WinStationWaitForConnect</c>.
+    /// </summary>
+    private async Task CsrssBodyAsync(ImaginedProcessContext c, CancellationToken token)
+    {
+        // csrss connects to the LSM winstation port by default; set
+        // IMAGINEDNT_LSM_WINSTA_CONNECT=0 to keep the session handshake static.
+        if (Environment.GetEnvironmentVariable("IMAGINEDNT_LSM_WINSTA_CONNECT") == "0")
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return;
+        }
+        const string winstationPort = @"\SmSsWinStationApiPort";
+        var session = c.Process.SessionId;
+        ulong port = 0;
+        var notified = 0UL;
+        var skipNotify = Environment.GetEnvironmentVariable("IMAGINEDNT_SKIP_CSR_NOTIFY") == "1";
+        long lastIteration = 0;
+        bool? lastListener = null, lastCsrStart = null;
+        for (var attempt = 0; attempt < 2400 && !token.IsCancellationRequested; attempt++)
+        {
+            var iterationStart = Environment.TickCount64;
+            var gap = lastIteration == 0 ? 0 : iterationStart - lastIteration;
+            lastIteration = iterationStart;
+            bool listener, csrStart;
+            string listeners;
+            lock (_runtime.StateGate)
+            {
+                var matching = _runtime.AlpcPorts
+                    .Where(p => p.IsServer && string.Equals(p.FullPath, winstationPort, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                listener = matching.Any(p => !p.IsDisconnected);
+                listeners = matching.Length == 0
+                    ? "none"
+                    : string.Join(",", matching.Select(p => $"0x{p.GetNativeHandle():X}:{(p.IsDisconnected ? "closed" : "open")}:owner={p.Owner.Id}"));
+            }
+            csrStart = _runtime.IsSessionCsrReady(session);
+            if (lastListener != listener || lastCsrStart != csrStart)
+            {
+                _runtime.Trace.Info($"csrss winstation wait state: session={session}, attempt={attempt}, " +
+                    $"listener={(listener ? "up" : "down")} [{listeners}], csrStart={(csrStart ? "requested" : "pending")}",
+                    c.Process.Id, c.Thread.Id);
+                lastListener = listener;
+                lastCsrStart = csrStart;
+            }
+            if (gap > 200)
+                _runtime.Trace.Warn($"csrss winstation wait stall: session={session}, attempt={attempt}, gap={gap}ms, " +
+                    $"listener={listener}, csrStart={csrStart}, onPool={Thread.CurrentThread.IsThreadPoolThread}, " +
+                    $"poolThreads={ThreadPool.ThreadCount}, poolPending={ThreadPool.PendingWorkItemCount}", c.Process.Id, c.Thread.Id);
+            if (listener && csrStart)
+            {
+                port = VirtualSessionApis.Call(c, VirtualSessionApis.Module, "CsrConnectTerminalServer");
+                if (port != 0)
+                {
+                    _runtime.Trace.Info($"csrss connected to the LSM winstation port: session={session}, handle=0x{port:X}", c.Process.Id, c.Thread.Id);
+
+                    // winsrvext sends the initial CSR initialization notification on the freshly
+                    // connected winstation pipe; LSM marks the pipe initialized (EvCsrInitialized)
+                    // and only then does the session advance instead of being torn down.
+                    notified = skipNotify ? 1UL : VirtualSessionApis.Call(c, VirtualSessionApis.Module, "CsrSendInitializedNotification", port);
+                    _runtime.Trace.Info($"csrss winstation initialization notification result: session={session}, result=0x{notified:X}", c.Process.Id, c.Thread.Id);
+                    if (notified != 0) break;
+                    // The port can drop the notification while LSM is still wiring its pipe: close
+                    // and connect again instead of giving up (LSM retires the session otherwise).
+                    VirtualSessionApis.Call(c, "ntdll.dll", "NtClose", port);
+                    port = 0;
+                }
+            }
+            // LSM retires a session whose CSR pipe does not connect shortly after its start
+            // request, so poll briskly instead of in 200 ms steps.  The wait returns as soon as
+            // the session manager records the start request, so the connect is not delayed by a
+            // poll interval (LSM's window is only a few hundred milliseconds).
+            if (csrStart) await Task.Delay(10, token);
+            else
+            {
+                try { await _runtime.WaitForSessionCsrStartAsync(session).WaitAsync(TimeSpan.FromMilliseconds(10), token); }
+                catch (TimeoutException) { }
+            }
+        }
+        if (port == 0 || notified == 0)
+        {
+            _runtime.Trace.Warn($"csrss could not establish the LSM winstation pipe: session={session}, connected={port != 0}, notified=0x{notified:X}", c.Process.Id, c.Thread.Id);
+            await Task.Delay(Timeout.Infinite, token);
+            return;
+        }
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                var result = VirtualSessionApis.Call(c, VirtualSessionApis.Module, "CsrReceiveTerminalServerRequest", port);
+                if (result == ulong.MaxValue)
+                {
+                    _runtime.Trace.Warn($"csrss winstation port disconnected; reconnecting: session={c.Process.SessionId}", c.Process.Id, c.Thread.Id);
+                    port = 0;
+                    break;
+                }
+                if (result == 0) await Task.Delay(100, token);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                _runtime.Trace.Warn($"csrss winstation receive failed: session={c.Process.SessionId}: {ex.Message}", c.Process.Id, c.Thread.Id);
+                await Task.Delay(500, token);
+            }
+        }
+        while (!token.IsCancellationRequested)
+        {
+            port = VirtualSessionApis.Call(c, VirtualSessionApis.Module, "CsrConnectTerminalServer");
+            if (port != 0)
+            {
+                _runtime.Trace.Info($"csrss reconnected to the LSM winstation port: session={c.Process.SessionId}, handle=0x{port:X}", c.Process.Id, c.Thread.Id);
+                while (!token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        var result = VirtualSessionApis.Call(c, VirtualSessionApis.Module, "CsrReceiveTerminalServerRequest", port);
+                        if (result == ulong.MaxValue) { port = 0; break; }
+                        if (result == 0) await Task.Delay(100, token);
+                    }
+                    catch (OperationCanceledException) { return; }
+                    catch { await Task.Delay(500, token); }
+                }
+            }
+            else await Task.Delay(200, token);
+        }
+    }
 
     private Task<ImaginedProcess> StartDwmAsync(VirtualInteractiveSession s, ImaginedProcessContext c, CancellationToken token) =>
         StartAsync("dwm", c.Process, s.Id, "WinSta0\\Default", (dwm, _) =>
@@ -203,6 +350,9 @@ internal sealed partial class VirtualWindowsSystem
         try
         {
             if (!process.EnsureMainThread().Start()) throw new InvalidOperationException($"无法启动 {name}。");
+            // The boot splash starts its progress ring only after the guest boot has actually
+            // begun: the root SMSS process is the first Imagined NT component to run.
+            if (parent is null && name == "smss") Volatile.Write(ref _smssStarted, 1);
             await ready.Task.WaitAsync(ct);
             if (transient)
             {
@@ -259,6 +409,10 @@ internal sealed partial class VirtualWindowsSystem
     private Task<AccessToken> AuthenticateAsync(string user, string password)
     {
         if (!SecurityReady) throw new InvalidOperationException("身份验证服务尚未就绪。");
+        // The image-mode LSASS is the real guest process; the managed LSA command host exists
+        // only for the simulated boot.  Validate console credentials against the runtime account
+        // store directly instead of enqueueing to a channel nobody reads.
+        if (UsesWindowsImages) return Task.FromResult(_runtime.Security.Logon(user, password));
         return EnqueueAsync(_lsaCommands, (c, token) => Task.FromResult(_runtime.Security.Logon(user, password)));
     }
 
@@ -330,7 +484,7 @@ internal sealed partial class VirtualWindowsSystem
         SetState(s, VirtualSessionState.Locked);
     });
 
-    internal Task SignOutAsync(uint id) => SendAsync(id, async (s, c, token) =>
+    internal Task SignOutAsync(uint id) => UsesWindowsImages ? SignOutConsoleSessionAsync(id) : SendAsync(id, async (s, c, token) =>
     {
         if (s.State is not (VirtualSessionState.Active or VirtualSessionState.Locked or VirtualSessionState.SigningOut)) return;
         SetState(s, VirtualSessionState.SigningOut);
@@ -374,6 +528,10 @@ internal sealed partial class VirtualWindowsSystem
     private async Task ShowLogonAsync(VirtualInteractiveSession s, ImaginedProcessContext c, CancellationToken token)
     {
         if (s.LogonUI is { ExitCode: null }) return;
+        // The text-mode logon UI (ConsoleLogonUX) draws into the session console: its worker thread
+        // queries the screen buffer before the per-thread "make sure a console exists" callback runs,
+        // so the console has to be there before LogonUI starts.
+        if (UsesWindowsImages) AttachConsole(s.Id);
         s.LogonUI = await StartAsync("LogonUI", c.Process, s.Id, "WinSta0\\Winlogon", EmptyAsync, ct: token);
     }
 
@@ -381,6 +539,56 @@ internal sealed partial class VirtualWindowsSystem
     {
         lock (_gate) return _sessions.FirstOrDefault(s => s.Desktop == desktop && s.State == VirtualSessionState.Active)?.Shell
             is { ExitCode: null } p ? p : null;
+    }
+
+    internal VirtualConsole? GetConsole(uint sessionId)
+    {
+        lock (_gate)
+        {
+            var s = _sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (s is null || s.State == VirtualSessionState.Stopped) return null;
+            if (UsesWindowsImages && s.ConsoleShell is null && _runtime.WindowStations.GetInputDesktop(sessionId) == s.Desktop &&
+                s.State is VirtualSessionState.Active or VirtualSessionState.SigningIn)
+                return s.UserConsole;
+            return s.Console;
+        }
+    }
+
+    internal VirtualConsole? GetProcessConsole(ImaginedProcess process)
+    {
+        lock (_gate)
+        {
+            var s = _sessions.FirstOrDefault(s => s.Id == process.SessionId);
+            if (s is null || s.State == VirtualSessionState.Stopped) return null;
+            return UsesWindowsImages ? GetImageProcessConsole(s, process) : s.Console;
+        }
+    }
+
+    internal bool AttachConsole(uint sessionId)
+    {
+        lock (_gate)
+        {
+            var session = _sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (session is null || session.Console is not null) return false;
+            session.Console = new VirtualConsole();
+            return true;
+        }
+    }
+
+    internal void DetachConsole(uint sessionId)
+    {
+        lock (_gate)
+        {
+            var session = _sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (session?.Console is not { } console || session.ConsoleShell is not null) return;
+            console.Detach();
+            session.Console = null;
+        }
+    }
+
+    internal string ConsoleUserName(uint sessionId)
+    {
+        lock (_gate) return _sessions.FirstOrDefault(s => s.Id == sessionId)?.UserName ?? "";
     }
 
     internal bool CanManageUsers(uint id)
@@ -517,7 +725,10 @@ internal sealed partial class VirtualWindowsSystem
         }
         if (session is not null)
         {
-            if (UsesWindowsImages) _runtime.Trace.Warn($"Windows session process exited: session={session.Id}, image={image}, exit=0x{unchecked((uint)(p.ExitCode ?? -1)):X8}");
+            if (UsesWindowsImages)
+            {
+                _runtime.Trace.Warn($"Windows session process exited: session={session.Id}, image={image}, exit=0x{unchecked((uint)(p.ExitCode ?? -1)):X8}");
+            }
             else _ = RestartSessionProcessAsync(session, p);
             return;
         }
@@ -569,6 +780,21 @@ internal sealed partial class VirtualWindowsSystem
         if (_boot is not null)
             try { await _boot; }
             catch (Exception ex) { _runtime.Trace.Info($"virtual boot interrupted: {ex.Message}"); }
+        ExternalConsoleShell[] shells;
+        Task[] logonUiStarts;
+        lock (_gate)
+        {
+            shells = _sessions.Select(s => s.ConsoleShell).OfType<ExternalConsoleShell>().ToArray();
+            logonUiStarts = _sessions.Select(s => s.LogonUiStartup).OfType<Task>().ToArray();
+            foreach (var s in _sessions)
+            {
+                s.ConsoleShell = null;
+                s.Console?.Complete();
+                ResetUserConsole(s);
+            }
+        }
+        await Task.WhenAll(logonUiStarts);
+        foreach (var shell in shells) await shell.StopAsync();
         var processes = _runtime.Processes.Reverse().ToArray();
         foreach (var p in processes)
         {
@@ -579,7 +805,14 @@ internal sealed partial class VirtualWindowsSystem
         if (!_runtime.IsBugChecked)
             foreach (var s in Sessions) _runtime.DeleteSession(s.Id);
         lock (_gate)
-            foreach (var s in _sessions) { s.Commands.Writer.TryComplete(); s.UserToken = null; s.Shell = null; s.State = VirtualSessionState.Stopped; }
+            foreach (var s in _sessions)
+            {
+                s.Commands.Writer.TryComplete();
+                s.UserToken = null;
+                s.Shell = null;
+                s.LogonUI = null;
+                s.State = VirtualSessionState.Stopped;
+            }
         VirtualSessionApis.Systems.Remove(_runtime);
         _runtime.Trace.Info("virtual Windows stopped");
     }
@@ -596,12 +829,18 @@ internal sealed partial class VirtualWindowsSystem
         await Task.Run(process.Dispose);
     }
 
-    private static Task WaitForExitAsync(ImaginedProcess process) => Task.Run(() =>
+    private Task WaitForExitAsync(ImaginedProcess process) => Task.Run(() =>
     {
+        // A guest thread can be blocked in a host callback that cannot observe the shutdown
+        // token (for example a service worker parked on a completion port).  Stopping the
+        // session must still complete, so record the straggler instead of failing the stop.
         var started = Environment.TickCount64;
         foreach (var thread in process.Threads)
-            if (!thread.Wait(TimeSpan.FromMilliseconds(Math.Max(0, 5000 - (Environment.TickCount64 - started))), out _))
-                throw new TimeoutException($"虚拟进程未能退出：{Path.GetFileName(process.ImagePath)} ({process.Id})，线程 {thread.Id} (native {thread.NativeId})");
+        {
+            var remaining = Math.Max(0, 5000 - (Environment.TickCount64 - started));
+            if (!thread.Wait(TimeSpan.FromMilliseconds(remaining), out _))
+                _runtime.Trace.Warn($"virtual process thread did not stop: {Path.GetFileName(process.ImagePath)} ({process.Id}), thread {thread.Id} (native {thread.NativeId})");
+        }
     });
 
     private static Task EmptyAsync(ImaginedProcessContext c, CancellationToken token) => Task.CompletedTask;

@@ -58,28 +58,38 @@ public static class ObjectSecurityApis
     private static ulong SetSecurity(ApiCallContext c)
     {
         var info = c.Arg32(1);
-        if (info == 0 || (info & ~7u) != 0) return NtStatus.NotSupported;
-        var status = c.Handles.TryGet(c.Arg(0), ((info & 4) != 0 ? 0x40000u : 0) | ((info & 3) != 0 ? 0x80000u : 0), out var obj);
+        if (info == 0 || (info & ~0x17u) != 0) return NtStatus.NotSupported;
+        var status = c.Handles.TryGet(c.Arg(0), ((info & 4) != 0 ? 0x40000u : 0) | ((info & 0x13) != 0 ? 0x80000u : 0), out var obj);
         if (status != NtStatus.Success) return status;
         if (obj is null) return NtStatus.InvalidHandle;
         if (!c.Memory.IsReadable(c.Arg(2), 20)) return NtStatus.AccessViolation;
         if (c.Read<byte>(c.Arg(2)) != 1) return NtStatus.InvalidParameter;
-        var relative = (c.Read<ushort>(c.Arg(2) + 2) & 0x8000) != 0;
+        var control = c.Read<ushort>(c.Arg(2) + 2);
+        var relative = (control & 0x8000) != 0;
         if (!relative && !c.Memory.IsReadable(c.Arg(2), 40)) return NtStatus.AccessViolation;
-        ulong Part(uint offset)
+        ulong Part(uint offset, uint absoluteOffset)
         {
-            if (!relative) return c.Read<ulong>(c.Arg(2) + (offset == 4 ? 8u : offset == 8 ? 16u : 32u));
+            if (!relative) return c.Read<ulong>(c.Arg(2) + absoluteOffset);
             var p = c.Read<uint>(c.Arg(2) + offset);
             return p == 0 ? 0 : c.Arg(2) + p;
         }
         try
         {
-            var owner = (info & 1) != 0 ? ReadSid(c, Part(4)) : null;
-            var group = (info & 2) != 0 ? ReadSid(c, Part(8)) : null;
+            if (obj.ObjectType == ObjectType.RegistryKey && info == 4)
+                return ImaginedRegistry.SetKeyDacl(c, obj, (control & 4) != 0 ? ReadAcl(c, Part(16, 32)) : null,
+                    (ControlFlags)control);
+            var owner = (info & 1) != 0 ? ReadSid(c, Part(4, 8)) : null;
+            var group = (info & 2) != 0 ? ReadSid(c, Part(8, 16)) : null;
             if (!c.Thread.EffectiveToken.IsSystem && (owner is not null && c.Thread.EffectiveToken.Match(owner) < 0 ||
-                group is not null && c.Thread.EffectiveToken.Match(group) < 0)) return NtStatus.InvalidOwner;
+                group is not null && c.Thread.EffectiveToken.Match(group) < 0))
+            {
+                c.Runtime.Trace.Warn($"NtSetSecurityObject owner/group rejected: user={c.Thread.EffectiveToken.User.Sid}, " +
+                    $"owner='{owner}', group='{group}', info=0x{info:X}, object={obj.TypeName} '{obj.FullPath ?? obj.Name}', caller=0x{c.ReturnAddress:X16}",
+                    c.Process.Id, c.Thread.Id);
+                return NtStatus.InvalidOwner;
+            }
             ResourceSecurity? security = null;
-            if ((info & 4) != 0 && (c.Read<ushort>(c.Arg(2) + 2) & 4) != 0 && Part(16) is var acl && acl != 0)
+            if ((info & 4) != 0 && (control & 4) != 0 && Part(16, 32) is var acl && acl != 0)
             {
                 if (!c.Memory.IsReadable(acl, 8)) return NtStatus.AccessViolation;
                 var size = c.Read<ushort>(acl + 2);
@@ -97,7 +107,9 @@ public static class ObjectSecurityApis
                         var sidLength = 8 + 4 * c.Read<byte>(ace + 9);
                         if (sidLength > length - 8) return NtStatus.InvalidParameter;
                         var mask = c.Read<uint>(ace + 4);
-                        if ((mask & 0xF0000000) != 0)
+                        if (obj is DirectoryObject)
+                            mask = DirectoryObject.MapAccess(mask);
+                        else if ((mask & 0xF0000000) != 0)
                         {
                             if (obj is not EventObject) return NtStatus.NotSupported;
                             mask = (mask & 0x0FFFFFFF) | ((mask & 0x10000000) != 0 ? 0x1F0003u : 0) |
@@ -109,6 +121,22 @@ public static class ObjectSecurityApis
                     offset += length;
                 }
                 security = new(rules);
+            }
+            if ((info & 0x10) != 0)
+            {
+                if (obj is not DirectoryObject) return NtStatus.NotSupported;
+                if (!c.Thread.EffectiveToken.IsSystem && !c.Thread.EffectiveToken.HasPrivilege("SeRelabelPrivilege"))
+                    return NtStatus.PrivilegeNotHeld;
+                var sacl = (control & 0x10) != 0 ? ReadAcl(c, Part(12, 24)) : null;
+                if (sacl is not { Count: 1 } || sacl[0] is not CustomAce label || (byte)label.AceType != 0x11 ||
+                    label.GetOpaque() is not { Length: 16 } data)
+                    return NtStatus.InvalidParameter;
+                var sid = new SecurityIdentifier(data, 4).Value;
+                var policy = BitConverter.ToUInt32(data);
+                if ((policy & ~7u) != 0 || !sid.StartsWith("S-1-16-", StringComparison.Ordinal) ||
+                    !uint.TryParse(sid.AsSpan(7), out var level)) return NtStatus.InvalidParameter;
+                obj.IntegrityLevel = level;
+                obj.IntegrityPolicy = policy;
             }
             if ((info & 1) != 0) obj.OwnerSid = owner;
             if ((info & 2) != 0) obj.GroupSid = group;

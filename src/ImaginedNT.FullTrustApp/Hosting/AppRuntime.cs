@@ -17,6 +17,8 @@ internal static class AppRuntime
 
     public static TraceLog Log { get; }
     public static RuntimeSettings Settings { get; }
+    /// <summary>LocalState folder that holds the trace logs and file-based diagnostic switches.</summary>
+    public static string DiagnosticDirectory { get; }
     public static Dictionary<char, string> Drives { get; } = new();
     public static string SandboxRoot { get; set; }
     public static string RootProcessPath { get; private set; } = Path.Combine(AppContext.BaseDirectory, "conhost.exe");
@@ -38,6 +40,7 @@ internal static class AppRuntime
     {
         var data = Microsoft.Windows.Storage.ApplicationData.GetDefault().LocalPath;
         Directory.CreateDirectory(data);
+        DiagnosticDirectory = data;
         Log = new TraceLog(filePath: Path.Combine(data, "app.jsonl"));
         Log.Info($"application start: hostPid={Environment.ProcessId}, framework={System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}, " +
             $"hostOS={Environment.OSVersion}, architecture={System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}, base={AppContext.BaseDirectory}");
@@ -113,13 +116,71 @@ internal static class AppRuntime
     public static async Task StartAsync(string? imagePath = null, string? arguments = null)
     {
         if (!CanConfigure) return;
+        // Every guest thread blocks in await-based API emulation, and the scheduler runs guest
+        // code from thread-pool continuations.  With the default minimum (one per core) a busy
+        // boot starved such continuations for hundreds of milliseconds, which is longer than the
+        // session manager's CSRSS handshake window; keep a generous pool instead.
+        ThreadPool.GetMinThreads(out var minWorkers, out var minIo);
+        if (minWorkers < 64) ThreadPool.SetMinThreads(64, Math.Max(minIo, 64));
         HostSession? session = null;
+        var fatal = false;
         try
         {
             imagePath = (imagePath ?? RootProcessPath).Trim();
             arguments ??= RootProcessArguments;
             SaveConfig();
             var options = Settings.CreateOptions(SandboxRoot, Drives);
+            // Per-call argument tracing is useful when diagnosing a specific failure but the
+            // Windows image boot performs millions of calls; keep it off by default so the
+            // runtime log remains navigable and startup is not I/O bound.
+            options.TraceApiArguments = false;
+            if (Environment.GetEnvironmentVariable("IMAGINEDNT_TRACE_API_MODULES") is { Length: > 0 } modules)
+                foreach (var module in modules.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    options.TraceApiModules.Add(module);
+            if (Environment.GetEnvironmentVariable("IMAGINEDNT_TRACE_API_IMAGES") is { Length: > 0 } images)
+            {
+                options.TraceApiFailures = Environment.GetEnvironmentVariable("IMAGINEDNT_TRACE_API_FAILURES") == "1";
+                foreach (var imageName in images.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    options.TraceApiImages.Add(imageName);
+            }
+            if (Environment.GetEnvironmentVariable("IMAGINEDNT_TRACE_API_CALL_IMAGES") is { Length: > 0 } callImages &&
+                Environment.GetEnvironmentVariable("IMAGINEDNT_TRACE_API_CALL_MODULES") is { Length: > 0 } callModules)
+            {
+                foreach (var imageName in callImages.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    options.TraceApiCallImages.Add(imageName);
+                foreach (var moduleName in callModules.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    options.TraceApiCallModules.Add(moduleName);
+            }
+            if (Environment.GetEnvironmentVariable("IMAGINEDNT_TRACE_FILE_CMD") is { Length: > 0 } fileCommand)
+                options.TraceFileCommand = fileCommand;
+            // The packaged host is activated by the AppX launcher, so IMAGINEDNT_* variables are
+            // not always inherited from the launching shell.  A marker file next to the trace log
+            // switches per-call tracing on regardless: first line = images, second line = modules.
+            var diagnosticDirectory = Path.GetDirectoryName(options.TraceFile);
+            if (diagnosticDirectory is { Length: > 0 } &&
+                File.Exists(Path.Combine(diagnosticDirectory, "trace-api-calls.txt")))
+            {
+                var lines = File.ReadAllLines(Path.Combine(diagnosticDirectory, "trace-api-calls.txt"));
+                foreach (var imageName in (lines.ElementAtOrDefault(0) ?? "").Split(',',
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    options.TraceApiCallImages.Add(imageName);
+                foreach (var moduleName in (lines.ElementAtOrDefault(1) ?? "").Split(',',
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    options.TraceApiCallModules.Add(moduleName);
+                if ((lines.ElementAtOrDefault(2) ?? "").Trim() is { Length: > 0 } markerFileCommand)
+                    options.TraceFileCommand = markerFileCommand.Trim();
+                if ((lines.ElementAtOrDefault(3) ?? "").Trim().Equals("failures", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Fourth line: log every failing managed API call of the listed images, which
+                    // pinpoints the step that aborts a component's startup without per-call noise.
+                    options.TraceApiFailures = true;
+                    foreach (var imageName in (lines.ElementAtOrDefault(0) ?? "").Split(',',
+                        StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        options.TraceApiImages.Add(imageName);
+                }
+                Log.Info($"per-call API tracing enabled by marker file: images=[{string.Join(",", options.TraceApiCallImages)}], " +
+                    $"modules=[{string.Join(",", options.TraceApiCallModules)}], fileCommand='{options.TraceFileCommand}'");
+            }
             foreach (var p in DriveYaml)
             {
                 var table = DriveMapTable.Load(p.Value);
@@ -134,16 +195,16 @@ internal static class AppRuntime
                 options.WindowsInstallationRoot = Path.GetFullPath(options.WindowsInstallationRoot);
                 options.SandboxRoot = options.WindowsInstallationRoot;
                 var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(options.WindowsInstallationRoot.ToUpperInvariant())))[..16];
-                options.RegistryOverlayRoot ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ImaginedNT", "Windows", key, "registry");
+                options.RegistryOverlayRoot ??= Path.Combine(AppRuntime.DiagnosticDirectory, "Windows", key, "registry");
+                Log.Info($"Using Windows installation root: {options.WindowsInstallationRoot}, registry overlay: {options.RegistryOverlayRoot}");
             }
             if (options.WindowsInstallationRoot is null) EnsureSamples();
-            else if (imagePath == Path.Combine(AppContext.BaseDirectory, "conhost.exe")) imagePath = "";
+            else if (imagePath.Equals(Path.Combine(AppContext.BaseDirectory, "conhost.exe"), StringComparison.OrdinalIgnoreCase))
+                imagePath = "";
             var image = !options.ExecuteImage || imagePath.Length == 0 ? "" : Path.IsPathFullyQualified(imagePath) ? Path.GetFullPath(imagePath)
                 : DriveYaml.ContainsKey('C') ? imagePath
                 : Path.GetFullPath(imagePath, SandboxRoot);
-            Log.Info($"runtime start requested: root={options.SandboxRoot}, source={options.WindowsInstallationRoot}, " +
-                $"registry={options.RegistryOverlayRoot}, trace={options.TraceFile}, image={image}, execute={options.ExecuteImage}, policy={options.ImportPolicy}");
+            Log.Info($"runtime start requested: root={options.SandboxRoot}, source={options.WindowsInstallationRoot}, registry={options.RegistryOverlayRoot}, trace={options.TraceFile}, image={image}, execute={options.ExecuteImage}, policy={options.ImportPolicy}");
             session = new HostSession(options, Log);
             session.Runtime.BugChecked += message => BugChecked?.Invoke(message);
             Session = session;
@@ -161,12 +222,26 @@ internal static class AppRuntime
         catch (OperationCanceledException) when (IsStopping || IsClosed || session?.Runtime.IsBugChecked == true) { }
         catch (Exception ex)
         {
+            fatal = true;
             ReportUnhandled("runtime start/run", ex);
             ReportError("启动或运行来宾", ex);
         }
         finally
         {
             if (ReferenceEquals(Session, session) && !IsStopping) await StopAsync();
+            if (fatal && !File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-runtime_error-auto-exit")))
+            {
+                // A runtime that stopped on an unhandled exception is not recoverable: close the host
+                // exactly like a bugcheck does so `dotnet run` returns and the app does not linger on
+                // a dead session holding the deployment directory.
+                try
+                {
+                    Log.Error($"runtime stopped on an unhandled exception; closing host with exitCode=1");
+                    Log.Flush();
+                }
+                catch { }
+                Environment.Exit(1);
+            }
         }
     }
 
@@ -187,7 +262,7 @@ internal static class AppRuntime
     public static void UpdateStatus()
     {
         var runtime = Session?.Runtime;
-        Status = $"{(runtime is null ? "就绪" : "运行中")}　·　进程 {runtime?.Processes.Count(p => p.ExitCode is null) ?? 0}/{runtime?.Processes.Count ?? 0}　·　托管 API {runtime?.Apis.Count ?? 0}";
+        Status = $"{(runtime is null ? "就绪" : "运行中")}　·　进程 {runtime?.Processes.Count(p => p.ExitCode is null) ?? 0}/{runtime?.Processes.Count ?? 0}";
         Changed?.Invoke();
     }
 
@@ -200,7 +275,7 @@ internal static class AppRuntime
     public static void ReportError(string action, Exception ex)
     {
         Log.Error($"{action}: {ex}");
-        SetMessage($"{action}失败：{ex.Message}");
+        SetMessage($"{action} 失败：{ex.Message}");
     }
 
     internal static void ReportUnhandled(string source, Exception ex)

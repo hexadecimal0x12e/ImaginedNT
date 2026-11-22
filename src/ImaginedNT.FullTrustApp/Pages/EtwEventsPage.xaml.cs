@@ -27,18 +27,23 @@ public sealed partial class EtwEventsPage : Page
         SessionSummary.Text = string.Join("　·　", sessions.Select(s =>
             $"{s.Name} · 0x{s.Handle:X} ({(s.IsActive ? "运行中" : "已停止")}, {s.EventsWritten} 个事件)"));
         ProviderSummary.Text = $"已注册 provider：{providers.Count}　·　事件数：{events.Count}";
-        PageRows.Set(EventList, events.TakeLast(500).Reverse().Select(e =>
+        PageRows.Set(EventList, events.Reverse().Select(e =>
         {
-            var localized = EtwEventMessageFormatter.Format(e);
+            var localized = EtwEventMessageFormatter.Format(e, out var information);
             if (localized is not null && _loggedMessages.Add((e.Timestamp.Ticks, e.ProviderId, e.ProcessId, e.ThreadId, e.EventId)))
             {
                 var log = $"ETW localized event [{e.ProviderId:B}/{e.EventId}] p{e.ProcessId}:t{e.ThreadId}: {localized}";
                 AppRuntime.Log.Info(log);
                 AppRuntime.Session?.Runtime.Trace.Emit(TraceKind.Api, log, e.ProcessId, e.ThreadId);
             }
-            var message = localized ?? DecodeMessage(e.Payload);
-            var payload = message.Length == 0 ? Convert.ToHexString(e.Payload.AsSpan(0, Math.Min(e.Payload.Length, 64))) : message;
-            if (message.Length == 0 && e.Payload.Length > 64) payload += "…";
+            var payload = localized;
+            if (payload is null)
+            {
+                var message = information ?? DecodeMessage(e.Payload);
+                payload = $"无法找到来自源 {EtwEventMessageFormatter.GetProviderName(e.ProviderId)} 的事件 ID {e.EventId} 的描述。" +
+                    "\n\n事件中包含以下信息：\n" + (message.Length == 0 ? (e.Payload.Length == 0 ? "（无事件数据）" : Convert.ToHexString(e.Payload)) : message) +
+                    (message.Length == 0 || e.Payload.Length == 0 ? "" : $"\n\n原始数据：{Convert.ToHexString(e.Payload)}");
+            }
             var activity = e.ActivityId == Guid.Empty ? "" : $" activity={e.ActivityId:B}";
             return $"{e.Timestamp:HH:mm:ss.fff} [{e.ProviderId:B}] ID={e.EventId} Level={e.Level} " +
                 $"p{e.ProcessId}:t{e.ThreadId}{activity} {payload}";

@@ -21,8 +21,8 @@ public sealed class SecurityAccounts
     private readonly Dictionary<string, Account> _users = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SecurityPrincipal> _groups = new(StringComparer.OrdinalIgnoreCase);
     private readonly TraceLog _trace;
-    private readonly string _domain = $"S-1-5-21-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}";
-    private int _rid = 1000;
+    private string _domain = $"S-1-5-21-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}";
+    private uint _rid = 1000;
 
     public SecurityAccounts(TraceLog trace)
     {
@@ -63,15 +63,27 @@ public sealed class SecurityAccounts
             throw new ArgumentException("invalid account name", nameof(name));
     }
 
-    public SecurityPrincipal CreateUser(string name, string password = "")
+    public SecurityPrincipal CreateUser(string name, string password = "") => CreateUser(name, password, null);
+
+    internal SecurityPrincipal CreateImageUser(string name, (string Domain, uint Rid)? identity) =>
+        CreateUser(name, "", identity);
+
+    private SecurityPrincipal CreateUser(string name, string password, (string Domain, uint Rid)? identity)
     {
         ValidateName(name);
         lock (_gate)
         {
             if (_users.ContainsKey(name) || _groups.ContainsKey(name)) throw new ArgumentException("account already exists", nameof(name));
-            var u = new Account(new(name, $"{_domain}-{_rid++}"));
+            if (identity is { } image && image.Domain != _domain && _rid != 1000)
+                throw new InvalidOperationException("The account database already has a local domain.");
+            var sid = identity is { } account ? $"{account.Domain}-{account.Rid}" : $"{_domain}-{_rid}";
+            if (_users.Values.Any(u => u.Principal.Sid == sid) || _groups.Values.Any(g => g.Sid == sid))
+                throw new ArgumentException("account SID already exists", nameof(identity));
+            var u = new Account(new(name, sid));
             u.Password = Hash(password, u.Salt);
             u.Groups.Add("Users");
+            _rid = identity is { } imported ? Math.Max(_rid, checked(imported.Rid + 1)) : checked(_rid + 1);
+            _domain = identity?.Domain ?? _domain;
             _users.Add(name, u);
             _trace.Emit(TraceKind.Security, $"created user '{name}' SID={u.Principal.Sid}");
             return u.Principal;
@@ -84,7 +96,8 @@ public sealed class SecurityAccounts
         lock (_gate)
         {
             if (_groups.ContainsKey(name) || _users.ContainsKey(name)) throw new ArgumentException("account already exists", nameof(name));
-            var group = new SecurityPrincipal(name, $"{_domain}-{_rid++}");
+            var group = new SecurityPrincipal(name, $"{_domain}-{_rid}");
+            _rid = checked(_rid + 1);
             _groups.Add(name, group);
             _trace.Emit(TraceKind.Security, $"created group '{name}' SID={group.Sid}");
             return group;
@@ -154,7 +167,9 @@ public sealed class SecurityAccounts
     private Account RequireUser(string name) => FindAccount(name) ?? throw new ArgumentException("unknown user", nameof(name));
     private static byte[] Hash(string password, byte[] salt) => Rfc2898DeriveBytes.Pbkdf2(password, salt, 100_000, HashAlgorithmName.SHA256, 32);
 
-    public AccessToken Logon(string user, string password = "")
+    public AccessToken Logon(string user, string password = "") => Logon(user, password, []);
+
+    internal AccessToken Logon(string user, string password, IReadOnlyList<SecurityPrincipal> localGroups)
     {
         lock (_gate)
         {
@@ -165,7 +180,7 @@ public sealed class SecurityAccounts
                 throw new UnauthorizedAccessException("invalid user or password");
             }
             _trace.Emit(TraceKind.Security, $"user logged on: '{u.Principal.Name}'");
-            return CreateToken(u.Principal.Name);
+            return CreateToken(u, localGroups);
         }
     }
 
@@ -176,10 +191,16 @@ public sealed class SecurityAccounts
         {
             var u = RequireUser(user);
             if (!u.Enabled) throw new UnauthorizedAccessException("account is disabled");
-            var token = new AccessToken(u.Principal,
-                u.Groups.Select(g => _groups[g]).Concat([_groups["Everyone"], _groups["Authenticated Users"]]), u.Privileges);
-            foreach (var privilege in u.DisabledPrivileges) token.SetPrivilegeAttributes(privilege, 0);
-            return token;
+            return CreateToken(u, []);
         }
+    }
+
+    private AccessToken CreateToken(Account account, IReadOnlyList<SecurityPrincipal> localGroups)
+    {
+        var token = new AccessToken(account.Principal, account.Groups.Select(g => _groups[g])
+            .Concat([_groups["Everyone"], _groups["Authenticated Users"]]).Concat(localGroups).DistinctBy(g => g.Sid),
+            account.Privileges);
+        foreach (var privilege in account.DisabledPrivileges) token.SetPrivilegeAttributes(privilege, 0);
+        return token;
     }
 }

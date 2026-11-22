@@ -6,26 +6,95 @@ namespace ImaginedNT.Core.Runtime;
 
 public static class LocalSynchronizationApis
 {
+    // CRITICAL_SECTION state lives in guest memory but is handled by host ntdll.  A stale or
+    // never-initialized pointer makes host ntdll take an access violation that kills the whole
+    // simulator, so reject addresses that are not readable guest storage.  Valid sections
+    // (including host-owned locks handed to guest code) keep the original host semantics.
+    private const int CriticalSectionSize = 40;
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(int Pid, ulong Address), byte> Initialized = new();
+
+    private static bool Readable(ApiCallContext c, nint address) =>
+        address != 0 && c.Memory.IsReadable((ulong)address, CriticalSectionSize);
+
+    private static bool Reject(ApiCallContext c, nint address, string operation)
+    {
+        if (Readable(c, address)) return false;
+        c.Runtime.Trace.Warn($"{operation}: critical section at 0x{(ulong)address:X} is not readable; ignored",
+            c.Process.Id, c.Thread.Id);
+        return true;
+    }
+
+    private static void MarkInitialized(ApiCallContext c, nint address) =>
+        Initialized[(c.Process.Id, (ulong)address)] = 0;
+
+    private static bool IsInitialized(ApiCallContext c, nint address) =>
+        Initialized.ContainsKey((c.Process.Id, (ulong)address));
+
     [VirtualApi("ntdll.dll", "RtlInitializeCriticalSection", ApiCategory.Synchronization)]
     [VirtualApi("ntdll.dll", "RtlInitializeCriticalSectionAndSpinCount", ApiCategory.Synchronization)]
     [VirtualApi("ntdll.dll", "RtlInitializeCriticalSectionEx", ApiCategory.Synchronization)]
-    private static ulong RtlInitializeCriticalSection(ApiCallContext c) => c.Name switch
+    private static ulong RtlInitializeCriticalSection(ApiCallContext c)
     {
-        "RtlInitializeCriticalSection" => HostInitializeCriticalSection(c.HandleArg(0)),
-        "RtlInitializeCriticalSectionAndSpinCount" => HostInitializeCriticalSectionAndSpinCount(c.HandleArg(0), (nuint)c.Arg(1)),
-        _ => HostInitializeCriticalSectionEx(c.HandleArg(0), (nuint)c.Arg(1), c.Arg32(2))
-    };
+        var address = c.HandleArg(0);
+        if (Reject(c, address, c.Name)) return NtStatus.InvalidParameter;
+        var status = c.Name switch
+        {
+            "RtlInitializeCriticalSection" => HostInitializeCriticalSection(address),
+            "RtlInitializeCriticalSectionAndSpinCount" => HostInitializeCriticalSectionAndSpinCount(address, (nuint)c.Arg(1)),
+            _ => HostInitializeCriticalSectionEx(address, (nuint)c.Arg(1), c.Arg32(2))
+        };
+        if (status == NtStatus.Success) MarkInitialized(c, address);
+        return status;
+    }
 
     [VirtualApi("ntdll.dll", "RtlEnterCriticalSection", ApiCategory.Synchronization)]
-    private static ulong RtlEnterCriticalSection(ApiCallContext c) => HostEnterCriticalSection(c.HandleArg(0));
+    private static ulong RtlEnterCriticalSection(ApiCallContext c)
+    {
+        var address = c.HandleArg(0);
+        if (Reject(c, address, c.Name)) return NtStatus.InvalidParameter;
+        if (!IsInitialized(c, address))
+        {
+            // The guest can hand us a section that was never initialized through the managed
+            // entry points; initializing it first prevents a host access violation on garbage.
+            HostInitializeCriticalSection(address);
+            MarkInitialized(c, address);
+            c.Runtime.Trace.Warn($"{c.Name}: critical section at 0x{(ulong)address:X} was not initialized; initialized on demand",
+                c.Process.Id, c.Thread.Id);
+        }
+        return HostEnterCriticalSection(address);
+    }
+
     [VirtualApi("ntdll.dll", "RtlLeaveCriticalSection", ApiCategory.Synchronization)]
-    private static ulong RtlLeaveCriticalSection(ApiCallContext c) => HostLeaveCriticalSection(c.HandleArg(0));
+    private static ulong RtlLeaveCriticalSection(ApiCallContext c)
+    {
+        var address = c.HandleArg(0);
+        return Reject(c, address, c.Name) || !IsInitialized(c, address)
+            ? NtStatus.Success : HostLeaveCriticalSection(address);
+    }
+
     [VirtualApi("ntdll.dll", "RtlDeleteCriticalSection", ApiCategory.Synchronization)]
-    private static ulong RtlDeleteCriticalSection(ApiCallContext c) => HostDeleteCriticalSection(c.HandleArg(0));
+    private static ulong RtlDeleteCriticalSection(ApiCallContext c)
+    {
+        var address = c.HandleArg(0);
+        if (Reject(c, address, c.Name) || !IsInitialized(c, address)) return NtStatus.Success;
+        Initialized.TryRemove((c.Process.Id, (ulong)address), out _);
+        return HostDeleteCriticalSection(address);
+    }
+
     [VirtualApi("ntdll.dll", "RtlTryEnterCriticalSection", ApiCategory.Synchronization)]
-    private static ulong RtlTryEnterCriticalSection(ApiCallContext c) => HostTryEnterCriticalSection(c.HandleArg(0)) ? 1UL : 0UL;
+    private static ulong RtlTryEnterCriticalSection(ApiCallContext c)
+    {
+        var address = c.HandleArg(0);
+        return !Reject(c, address, c.Name) && IsInitialized(c, address) && HostTryEnterCriticalSection(address) ? 1UL : 0UL;
+    }
+
     [VirtualApi("ntdll.dll", "RtlSetCriticalSectionSpinCount", ApiCategory.Synchronization)]
-    private static ulong RtlSetCriticalSectionSpinCount(ApiCallContext c) => HostSetCriticalSectionSpinCount(c.HandleArg(0), (nuint)c.Arg(1));
+    private static ulong RtlSetCriticalSectionSpinCount(ApiCallContext c)
+    {
+        var address = c.HandleArg(0);
+        return Reject(c, address, c.Name) ? 0 : HostSetCriticalSectionSpinCount(address, (nuint)c.Arg(1));
+    }
 
     [DllImport("ntdll.dll", EntryPoint = "RtlInitializeCriticalSection", ExactSpelling = true)]
     private static extern uint HostInitializeCriticalSection(nint section);
@@ -46,40 +115,64 @@ public static class LocalSynchronizationApis
     private static extern nuint HostSetCriticalSectionSpinCount(nint section, nuint spinCount);
 
     [VirtualApi("kernel32.dll", "InitializeCriticalSectionEx", ApiCategory.Synchronization)]
-    private static ulong InitializeCriticalSectionEx(ApiCallContext ctx) =>
-        BoolResult(ctx, WindowsSynchronization.InitializeCriticalSectionEx(ctx.HandleArg(0), ctx.Arg32(1), ctx.Arg32(2)),
-            Marshal.GetLastPInvokeError());
+    private static ulong InitializeCriticalSectionEx(ApiCallContext ctx)
+    {
+        if (Reject(ctx, ctx.HandleArg(0), ctx.Name)) return BoolResult(ctx, false, Win32Error.InvalidParameter);
+        var ok = WindowsSynchronization.InitializeCriticalSectionEx(ctx.HandleArg(0), ctx.Arg32(1), ctx.Arg32(2));
+        if (ok) MarkInitialized(ctx, ctx.HandleArg(0));
+        return BoolResult(ctx, ok, Marshal.GetLastPInvokeError());
+    }
 
     [VirtualApi("kernel32.dll", "InitializeCriticalSection", ApiCategory.Synchronization)]
     private static ulong InitializeCriticalSection(ApiCallContext ctx)
     {
-        WindowsSynchronization.InitializeCriticalSection(ctx.HandleArg(0));
+        if (!Reject(ctx, ctx.HandleArg(0), ctx.Name))
+        {
+            WindowsSynchronization.InitializeCriticalSection(ctx.HandleArg(0));
+            MarkInitialized(ctx, ctx.HandleArg(0));
+        }
         return 0;
     }
 
     [VirtualApi("kernel32.dll", "EnterCriticalSection", ApiCategory.Synchronization)]
     private static ulong EnterCriticalSection(ApiCallContext ctx)
     {
-        WindowsSynchronization.EnterCriticalSection(ctx.HandleArg(0));
+        if (!Reject(ctx, ctx.HandleArg(0), ctx.Name))
+        {
+            if (!IsInitialized(ctx, ctx.HandleArg(0)))
+            {
+                WindowsSynchronization.InitializeCriticalSection(ctx.HandleArg(0));
+                MarkInitialized(ctx, ctx.HandleArg(0));
+                ctx.Runtime.Trace.Warn($"{ctx.Name}: critical section at 0x{(ulong)ctx.HandleArg(0):X} was not initialized; initialized on demand",
+                    ctx.Process.Id, ctx.Thread.Id);
+            }
+            WindowsSynchronization.EnterCriticalSection(ctx.HandleArg(0));
+        }
         return 0;
     }
 
     [VirtualApi("kernel32.dll", "LeaveCriticalSection", ApiCategory.Synchronization)]
     private static ulong LeaveCriticalSection(ApiCallContext ctx)
     {
-        WindowsSynchronization.LeaveCriticalSection(ctx.HandleArg(0));
+        if (!Reject(ctx, ctx.HandleArg(0), ctx.Name) && IsInitialized(ctx, ctx.HandleArg(0)))
+            WindowsSynchronization.LeaveCriticalSection(ctx.HandleArg(0));
         return 0;
     }
 
     [VirtualApi("kernel32.dll", "DeleteCriticalSection", ApiCategory.Synchronization)]
     private static ulong DeleteCriticalSection(ApiCallContext ctx)
     {
-        WindowsSynchronization.DeleteCriticalSection(ctx.HandleArg(0));
+        if (!Reject(ctx, ctx.HandleArg(0), ctx.Name) && IsInitialized(ctx, ctx.HandleArg(0)))
+        {
+            Initialized.TryRemove((ctx.Process.Id, (ulong)ctx.HandleArg(0)), out _);
+            WindowsSynchronization.DeleteCriticalSection(ctx.HandleArg(0));
+        }
         return 0;
     }
 
     [VirtualApi("kernel32.dll", "TryEnterCriticalSection", ApiCategory.Synchronization)]
     private static ulong TryEnterCriticalSection(ApiCallContext ctx) =>
+        !Reject(ctx, ctx.HandleArg(0), ctx.Name) && IsInitialized(ctx, ctx.HandleArg(0)) &&
         WindowsSynchronization.TryEnterCriticalSection(ctx.HandleArg(0)) ? 1UL : 0UL;
 
     [VirtualApi("kernel32.dll", "InitializeSListHead", ApiCategory.Synchronization)]

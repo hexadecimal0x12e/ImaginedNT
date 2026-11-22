@@ -107,6 +107,16 @@ public sealed unsafe class VirtualMemoryManager : IDisposable
         AllocationSize = r.AllocationSize, Protection = r.Protection, State = r.State, Type = r.Type, Label = r.Label
     };
 
+    /// <summary>Removes a tracked region (a section view) without touching the host memory behind it.</summary>
+    public bool RemoveRegion(ulong baseAddress, out MemoryRegion? removed)
+    {
+        lock (_gate)
+        {
+            removed = _regions.FirstOrDefault(r => r.BaseAddress == baseAddress);
+            return removed is not null && _regions.Remove(removed);
+        }
+    }
+
     public ulong MapImage(ulong preferredBase, ulong sizeOfImage, string label)
     {
         var size = GranularityAlign(sizeOfImage);

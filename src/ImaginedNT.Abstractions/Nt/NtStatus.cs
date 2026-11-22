@@ -60,6 +60,7 @@ public static class NtStatus
     public const uint HandleNotClosable = 0xC0000235;
     public const uint DeletePending = 0xC0000056;
     public const uint DirectoryNotEmpty = 0xC0000101;
+    public const uint ChildMustBeVolatile = 0xC0000181;
     public const uint FileIsADirectory = 0xC00000BA;
     public const uint NotADirectory = 0xC0000103;
     public const uint Timeout = 0xC000012A;

@@ -21,10 +21,7 @@ public static class DirectoryObjectApis
             if (root is not DirectoryObject) return NtStatus.ObjectTypeMismatch;
         }
         var access = c.Arg32(1);
-        if ((access & (NtAccess.GenericAll | NtAccess.MaximumAllowed)) != 0) access = 0xF000F;
-        if ((access & NtAccess.GenericRead) != 0) access = (access & ~NtAccess.GenericRead) | 0x20003;
-        if ((access & NtAccess.GenericWrite) != 0) access = (access & ~NtAccess.GenericWrite) | 0x2000C;
-        if ((access & NtAccess.GenericExecute) != 0) access = (access & ~NtAccess.GenericExecute) | 0x20002;
+        access = (access & (NtAccess.GenericAll | NtAccess.MaximumAllowed)) != 0 ? 0xF000F : DirectoryObject.MapAccess(access);
         if ((access & ~0xF000Fu) != 0) return NtStatus.AccessDenied;
         var obj = c.ObjectManager.Open(a.FullPath!);
         if (c.Name == "NtCreateDirectoryObject")

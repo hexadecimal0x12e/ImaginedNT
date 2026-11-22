@@ -33,12 +33,18 @@ internal sealed class HostSession : IAsyncDisposable
         options.StandardInput = _input;
         options.StandardOutput = _output;
         options.StandardError = _output;
-        Runtime = new ImaginedRuntime(options, BuiltinApis.Assemblies.Append(typeof(WindowApis).Assembly).Append(typeof(GdiApis).Assembly).ToArray());
+        Runtime = new ImaginedRuntime(options, BuiltinApis.Assemblies.Append(typeof(WindowApis).Assembly).Append(typeof(GdiApis).Assembly)
+            .Append(typeof(ConsoleApis).Assembly).ToArray());
         if (Runtime.Options.WindowsInstallationRoot is { } root &&
             File.Exists(Path.Combine(root, "Windows", "System32", "logoncontroller.dll")))
         {
+            // LogonUI activates {0bdc6fc7-83e3-46a4-bfa0-1bc14dbf8b38} and receives the logon
+            // controller interface {e76c5d5b-7ad9-4496-9efd-dfa08ec700bb}.  Keeping the server out
+            // of the generic COM server list stops unrelated CoCreateInstance calls (svchost,
+            // Netlogon) from mapping the whole logon UI stack into their processes.
+            Runtime.Com.RegisterGuestOnlyClass(new Guid("0bdc6fc7-83e3-46a4-bfa0-1bc14dbf8b38"), "logoncontroller.dll");
             Runtime.Com.RegisterGuestOnlyClass(new Guid("e76c5d5b-7ad9-4496-9efd-dfa08ec700bb"), "logoncontroller.dll");
-            Runtime.Trace.Info("registered guest LogonUI COM server: logoncontroller.dll");
+            Runtime.Trace.Info("registered guest LogonUI COM server: logoncontroller.dll", 0);
         }
         Windows = GuiLibrary.Attach(Runtime, new WindowManager(Runtime, useLightTheme: true, respectWindowBorderStyle: true));
         Drawing = new GdiDrawing(Windows);

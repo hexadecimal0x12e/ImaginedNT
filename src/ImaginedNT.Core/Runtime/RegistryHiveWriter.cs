@@ -135,7 +135,7 @@ internal sealed class RegistryHiveWriter
             .Select(p => WriteValue(p.Key, p.Value)).ToArray();
         var valueList = WriteOffsets(values);
         // Mounted hives are written to their own files and never copied into the parent hive.
-        var children = key.SubKeys.Where(p => p.Value.Hive == key.Hive)
+        var children = key.SubKeys.Where(p => p.Value.Hive == key.Hive && !p.Value.Volatile)
             .OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).ToArray();
         var subkeys = children.Select(p => (Offset: WriteKey(p.Value, p.Key, cell, depth + 1), Name: p.Key)).ToArray();
         var subkeyList = WriteSubkeys(subkeys);

@@ -12,9 +12,11 @@
 
 static WCHAR lines[HISTORY][COLUMNS];
 static int lengths[HISTORY];
-static int first, count = 1, column, columns = 100, scroll;
+static int first, count = 1, column, columns = 100, scroll, topAnchored;
 static WCHAR input[INPUT_MAX + 2];
+static WCHAR masked[INPUT_MAX + 2];
 static int inputLength;
+static int attachOnly, maskInput, rawInput, localEcho = 1;
 static HWND window, receiver;
 static HFONT font;
 static int cellWidth = 9, cellHeight = 20;
@@ -31,9 +33,22 @@ static WCHAR outputText[4100];
 static int readPending;
 static UINT codePage;
 
+static int Contains(const WCHAR *text, const WCHAR *part)
+{
+    int i, j;
+    if (!text || !part || !*part) return 0;
+    for (i = 0; text[i]; i++)
+    {
+        for (j = 0; part[j] && text[i + j] == part[j]; j++) { }
+        if (!part[j]) return 1;
+    }
+    return 0;
+}
+
 static void Clear(void)
 {
     first = column = scroll = 0;
+    topAnchored = 0;
     count = 1;
     lengths[0] = 0;
     escapeState = escapeValue = 0;
@@ -305,6 +320,9 @@ static void Resize(void)
 {
     RECT rect;
     GetClientRect(window, &rect);
+    /* Before the host parents/positions the attach-only window it may have a zero-width
+       client area; keep the default column count instead of wrapping every character. */
+    if (rect.right <= cellWidth * 2) return;
     columns = (rect.right - 16) / cellWidth;
     if (columns < 1) columns = 1;
     if (columns > COLUMNS) columns = COLUMNS;
@@ -319,6 +337,7 @@ static void Paint(HWND hwnd)
     HGDIOBJ oldFont;
     int rows, start, end, i, offset;
     SIZE size;
+    const WCHAR *display;
     if (!dc) return;
     GetClientRect(hwnd, &rect);
     FillRect(dc, &rect, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -327,28 +346,45 @@ static void Paint(HWND hwnd)
     SetTextColor(dc, RGB(220, 225, 230));
     rows = (rect.bottom - 16) / cellHeight - 1;
     if (rows < 0) rows = 0;
-    if (scroll > count - 1) scroll = count - 1;
-    end = count - scroll;
-    start = end > rows ? end - rows : 0;
+    if (topAnchored)
+    {
+        if (scroll > count - rows) scroll = count - rows;
+        if (scroll < 0) scroll = 0;
+        start = scroll;
+        end = start + rows;
+        if (end > count) end = count;
+    }
+    else
+    {
+        if (scroll > count - 1) scroll = count - 1;
+        end = count - scroll;
+        start = end > rows ? end - rows : 0;
+    }
     for (i = start; i < end; i++)
     {
         int row = (first + i) % HISTORY;
         TextOutW(dc, 8, 8 + (i - start) * cellHeight, lines[row], lengths[row]);
     }
     /* Keep the editable line visible independently of output and scrollback. */
+    display = input;
+    if (maskInput)
+    {
+        for (i = 0; i < inputLength; i++) masked[i] = L'*';
+        display = masked;
+    }
     offset = inputLength > columns - 3 ? inputLength - (columns > 3 ? columns - 3 : 1) : 0;
     if (offset < 0) offset = 0;
-    if (offset < inputLength && input[offset] >= 0xDC00 && input[offset] <= 0xDFFF) offset++;
+    if (offset < inputLength && display[offset] >= 0xDC00 && display[offset] <= 0xDFFF) offset++;
     TextOutW(dc, 8, 8 + rows * cellHeight, L"> ", 2);
     size.cx = 0;
-    GetTextExtentPoint32W(dc, input + offset, inputLength - offset, &size);
+    GetTextExtentPoint32W(dc, display + offset, inputLength - offset, &size);
     while (offset < inputLength && size.cx > rect.right - 24 - cellWidth * 2)
     {
         offset++;
-        if (offset < inputLength && input[offset] >= 0xDC00 && input[offset] <= 0xDFFF) offset++;
-        GetTextExtentPoint32W(dc, input + offset, inputLength - offset, &size);
+        if (offset < inputLength && display[offset] >= 0xDC00 && display[offset] <= 0xDFFF) offset++;
+        GetTextExtentPoint32W(dc, display + offset, inputLength - offset, &size);
     }
-    TextOutW(dc, 8 + cellWidth * 2, 8 + rows * cellHeight, input + offset, inputLength - offset);
+    TextOutW(dc, 8 + cellWidth * 2, 8 + rows * cellHeight, display + offset, inputLength - offset);
     TextOutW(dc, 8 + cellWidth * 2 + size.cx, 8 + rows * cellHeight, L"_", 1);
     SelectObject(dc, oldFont);
     EndPaint(hwnd, &ps);
@@ -358,7 +394,8 @@ static void Submit(void)
 {
     COPYDATASTRUCT data;
     int slot, length;
-    if (!receiver)
+    DWORD_PTR delivered = 0;
+    if (!receiver && !attachOnly)
     {
         if (!shell || WaitForSingleObject(shell, 0) != WAIT_TIMEOUT ||
             !inputThread || WaitForSingleObject(inputThread, 0) != WAIT_TIMEOUT) return;
@@ -385,14 +422,26 @@ static void Submit(void)
         inputCount++;
         LeaveCriticalSection(&inputLock);
     }
-    WriteText(input, inputLength);
-    WriteText(L"\r\n", 2);
+    if (localEcho)
+    {
+        if (maskInput)
+        {
+            int i;
+            for (i = 0; i < inputLength; i++) masked[i] = L'*';
+            WriteText(masked, inputLength);
+        }
+        else WriteText(input, inputLength);
+        WriteText(L"\r\n", 2);
+    }
     input[inputLength] = L'\r';
     input[inputLength + 1] = L'\n';
     data.dwData = CONHOST_INPUT;
     data.cbData = (DWORD)((inputLength + 2) * sizeof(WCHAR));
     data.lpData = input;
-    if (receiver && !SendMessageW(receiver, WM_COPYDATA, (WPARAM)window, (LPARAM)&data))
+    /* Never block forever on the host: while the host is sending a screen snapshot it is itself
+       waiting on this window, and a plain SendMessage here deadlocks both processes. */
+    if (receiver && (!SendMessageTimeoutW(receiver, WM_COPYDATA, (WPARAM)window, (LPARAM)&data,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &delivered) || !delivered))
     {
         OutputDebugStringW(L"ImaginedNT conhost: input delivery failed.\n");
         WriteText(L"[input delivery failed]\r\n", 25);
@@ -400,6 +449,32 @@ static void Submit(void)
     inputLength = 0;
     InvalidateRect(window, NULL, FALSE);
     if (!receiver) SetEvent(inputReady);
+}
+
+static void SendKey(WORD key, WCHAR character, LPARAM info)
+{
+    KEY_EVENT_RECORD event;
+    COPYDATASTRUCT data;
+    DWORD_PTR delivered;
+    WORD scan = (WORD)((info >> 16) & 0xff);
+    if (!receiver) return;
+    event.bKeyDown = TRUE;
+    event.wRepeatCount = LOWORD(info);
+    event.wVirtualKeyCode = key;
+    event.wVirtualScanCode = scan;
+    event.uChar.UnicodeChar = character;
+    event.dwControlKeyState = 0;
+    if (GetKeyState(VK_SHIFT) < 0) event.dwControlKeyState |= SHIFT_PRESSED;
+    if (GetKeyState(VK_LCONTROL) < 0) event.dwControlKeyState |= LEFT_CTRL_PRESSED;
+    if (GetKeyState(VK_RCONTROL) < 0) event.dwControlKeyState |= RIGHT_CTRL_PRESSED;
+    if (GetKeyState(VK_LMENU) < 0) event.dwControlKeyState |= LEFT_ALT_PRESSED;
+    if (GetKeyState(VK_RMENU) < 0) event.dwControlKeyState |= RIGHT_ALT_PRESSED;
+    if (info & (1L << 24)) event.dwControlKeyState |= ENHANCED_KEY;
+    data.dwData = CONHOST_KEY;
+    data.cbData = sizeof(event);
+    data.lpData = &event;
+    SendMessageTimeoutW(receiver, WM_COPYDATA, (WPARAM)window, (LPARAM)&data,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &delivered);
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -420,15 +495,44 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             Clear();
             InvalidateRect(hwnd, NULL, FALSE);
             return TRUE;
+        case CONHOST_MASK:
+            maskInput = wp != 0;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return TRUE;
+        case CONHOST_LOCALECHO:
+            localEcho = wp != 0;
+            return TRUE;
+        case CONHOST_RAW_INPUT:
+            rawInput = wp != 0;
+            SecureZeroMemory(input, sizeof(input));
+            inputLength = 0;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return TRUE;
         case WM_COPYDATA:
         {
             const COPYDATASTRUCT *data = (const COPYDATASTRUCT *)lp;
-            if (!data || data->dwData != CONHOST_OUTPUT || data->cbData > 65536 ||
-                data->cbData % sizeof(WCHAR) || (data->cbData && !data->lpData)) return FALSE;
+            if (!data || (data->dwData != CONHOST_OUTPUT && data->dwData != CONHOST_SCREEN) ||
+                data->cbData > 65536 || data->cbData % sizeof(WCHAR) || (data->cbData && !data->lpData))
+                return FALSE;
+            if (data->dwData == CONHOST_SCREEN)
+            {
+                /* A screen snapshot replaces the history and anchors at the top: text-mode UIs
+                   paint absolute cells, so row 0 must stay visible in a short window. */
+                Clear();
+                topAnchored = 1;
+            }
+            else topAnchored = 0;
             WriteText((const WCHAR *)data->lpData, (int)(data->cbData / sizeof(WCHAR)));
+            InvalidateRect(window, NULL, FALSE);
             return TRUE;
         }
         case WM_CHAR:
+            if (receiver && rawInput)
+            {
+                if (wp >= L' ' && wp <= 0xFFFF)
+                    SendKey((WORD)MapVirtualKeyW((UINT)((lp >> 16) & 0xff), MAPVK_VSC_TO_VK_EX), (WCHAR)wp, lp);
+                return 0;
+            }
             if (wp == L'\r') Submit();
             else if (wp == L'\b' && inputLength)
             {
@@ -440,13 +544,36 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_KEYDOWN:
+            if (receiver && rawInput)
+            {
+                if (wp == VK_RETURN || wp == VK_TAB || wp == VK_BACK || wp == VK_ESCAPE)
+                    SendKey((WORD)wp, (WCHAR)wp, lp);
+                else if (wp == VK_DELETE || (wp >= VK_PRIOR && wp <= VK_DOWN) || (wp >= VK_F1 && wp <= VK_F12))
+                    SendKey((WORD)wp, L'\0', lp);
+                return 0;
+            }
             if (wp == VK_ESCAPE) inputLength = 0;
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_MOUSEWHEEL:
-            scroll += (short)HIWORD(wp) / WHEEL_DELTA * 3;
-            if (scroll < 0) scroll = 0;
-            if (scroll >= count) scroll = count - 1;
+            if (topAnchored)
+            {
+                RECT client;
+                int visible;
+                GetClientRect(hwnd, &client);
+                visible = (client.bottom - 16) / cellHeight - 1;
+                if (visible < 1) visible = 1;
+                /* Wheel up moves toward the top of the snapshot. */
+                scroll -= (short)HIWORD(wp) / WHEEL_DELTA * 3;
+                if (scroll > count - visible) scroll = count - visible;
+                if (scroll < 0) scroll = 0;
+            }
+            else
+            {
+                scroll += (short)HIWORD(wp) / WHEEL_DELTA * 3;
+                if (scroll < 0) scroll = 0;
+                if (scroll >= count) scroll = count - 1;
+            }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_SIZE:
@@ -465,6 +592,8 @@ void NtEntry(void)
     HGDIOBJ oldFont;
     TEXTMETRICW metrics;
     int result;
+    const WCHAR *commandLine = GetCommandLineW();
+    if (Contains(commandLine, L"--attach-only")) attachOnly = 1;
     font = CreateFontW(-18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
     if (!font)
@@ -504,20 +633,29 @@ void NtEntry(void)
         ReleaseDC(window, dc);
     }
     Resize();
-    ShowWindow(window, SW_SHOW);
-    UpdateWindow(window);
     InitializeCriticalSection(&inputLock);
-    if (StartShell())
+    if (attachOnly)
     {
-        if (!SetTimer(window, 1, 30, NULL))
-        {
-            ReportError(L"cmd output timer failed", GetLastError());
-            StopShell();
-            DeleteObject(font);
-            ExitProcess(5);
-        }
+        /* The host application parents this window, attaches its input receiver and feeds
+           output through WM_COPYDATA.  It may stay hidden until the host shows it. */
+        SetWindowTextW(window, L"ImaginedNT Console");
     }
-    else StopShell();
+    else
+    {
+        ShowWindow(window, SW_SHOW);
+        UpdateWindow(window);
+        if (StartShell())
+        {
+            if (!SetTimer(window, 1, 30, NULL))
+            {
+                ReportError(L"cmd output timer failed", GetLastError());
+                StopShell();
+                DeleteObject(font);
+                ExitProcess(5);
+            }
+        }
+        else StopShell();
+    }
     while ((result = GetMessageW(&message, NULL, 0, 0)) > 0)
     {
         TranslateMessage(&message);

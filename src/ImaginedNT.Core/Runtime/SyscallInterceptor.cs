@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.ComponentModel;
+using System.Collections.Concurrent;
 using Iced.Intel;
 using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Native;
@@ -11,7 +12,7 @@ namespace ImaginedNT.Core.Runtime;
 /// <summary>
 /// Intercepts direct <c>syscall</c> instructions in the guest image.  The loader rewrites
 /// <c>0F 05</c> to <c>CC CC</c> and a vectored exception handler emulates the syscall from the
-/// register context.  Two INT3 bytes are used so the handler can always resume at address+2.
+/// register context. Static TLS loads also trap so guest code uses a guest thread's TLS vector.
 ///
 /// 安装模式同时接管加载的系统 DLL，避免来宾版本的系统调用进入宿主内核。
 /// </summary>
@@ -22,13 +23,14 @@ public sealed unsafe class SyscallInterceptor : IDisposable
     private const int EXCEPTION_CONTINUE_SEARCH = 0;
 
     private static readonly object ActiveGate = new();
-    private static readonly List<SyscallInterceptor> Active = new();
+    private static readonly ConcurrentDictionary<ulong, SyscallInterceptor> Targets = new();
     private static IntPtr _vectoredHandler;
     private static NativeExceptionFilter? _filter;
     private static int _referenceCount;
 
     private readonly object _gate = new();
     private readonly Dictionary<ulong, ushort> _patched = new();
+    private readonly Dictionary<ulong, (int Register, int Length)> _tlsReads = new();
     private readonly List<(ulong Address, ulong Size, uint OldProtect)> _pages = new();
     private readonly ImaginedProcess _process;
     private readonly ImaginedRuntime _runtime;
@@ -36,7 +38,7 @@ public sealed unsafe class SyscallInterceptor : IDisposable
     private readonly PeMappedImage _image;
     private bool _disposed;
 
-    public SyscallInterceptor(ImaginedProcess process, PeMappedImage image, TraceLog trace)
+    public SyscallInterceptor(ImaginedProcess process, PeMappedImage image, TraceLog trace, bool interceptSyscalls = true)
     {
         _process = process;
         _runtime = process.Runtime;
@@ -54,18 +56,16 @@ public sealed unsafe class SyscallInterceptor : IDisposable
                     throw new InvalidOperationException("AddVectoredExceptionHandler failed");
             }
             _referenceCount++;
-            Active.Add(this);
         }
 
         try
         {
-            ScanAndPatch();
+            ScanAndPatch(interceptSyscalls);
         }
         catch
         {
             lock (ActiveGate)
             {
-                Active.Remove(this);
                 _referenceCount--;
                 if (_referenceCount == 0 && _vectoredHandler != IntPtr.Zero)
                 {
@@ -80,11 +80,12 @@ public sealed unsafe class SyscallInterceptor : IDisposable
 
     public int PatchedCount
     {
-        get { lock (_gate) return _patched.Count; }
+        get { lock (_gate) return _patched.Count - _tlsReads.Count; }
     }
 
-    private void ScanAndPatch()
+    private void ScanAndPatch(bool interceptSyscalls)
     {
+        var hasStaticTls = _image.Image.Tls is { AddressOfIndex: > 0 };
         foreach (var section in _image.Image.Sections)
         {
             if (!section.IsExecutable || section.SizeOfRawData == 0) continue;
@@ -95,36 +96,69 @@ public sealed unsafe class SyscallInterceptor : IDisposable
             if (!NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)size, NativeMethods.PAGE_EXECUTE_READWRITE, out var old))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), $"syscall scan: VirtualProtect failed for {_image.Image.FileName}!{section.Name}");
 
-            var decoder = Decoder.Create(64, new ByteArrayCodeReader(_image.Image.ReadRva(section.VirtualAddress, length)));
-            decoder.IP = address;
-            var patchCount = 0;
-            while (decoder.IP < address + size)
+            var syscallCount = 0;
+            var tlsReadCount = 0;
+            try
             {
-                decoder.Decode(out var instruction);
-                if (instruction.Code != Code.Syscall && !(instruction.Code == Code.Int_imm8 && instruction.Immediate8 == 0x2E)) continue;
-                var instructionAddress = instruction.IP;
-                lock (_gate) _patched[instructionAddress] = instruction.Code == Code.Syscall ? (ushort)0x050F : (ushort)0x2ECD;
-                _filter!.Add(instructionAddress);
-                *(byte*)(long)instructionAddress = 0xCC;
-                *(byte*)(long)(instructionAddress + 1) = 0xCC;
-                patchCount++;
+                var decoder = Decoder.Create(64, new ByteArrayCodeReader(_image.Image.ReadRva(section.VirtualAddress, length)));
+                decoder.IP = address;
+                while (decoder.IP < address + size)
+                {
+                    decoder.Decode(out var instruction);
+                    var syscall = interceptSyscalls && (instruction.Code == Code.Syscall ||
+                        (instruction.Code == Code.Int_imm8 && instruction.Immediate8 == 0x2E));
+                    var tlsRead = hasStaticTls && (instruction.Code is Code.Mov_r64_rm64 or Code.Mov_RAX_moffs64) &&
+                        instruction.Op1Kind == OpKind.Memory && instruction.SegmentPrefix == Register.GS &&
+                        instruction.MemoryBase == Register.None && instruction.MemoryIndex == Register.None &&
+                        instruction.MemoryDisplacement64 == 0x58;
+                    if (!syscall && !tlsRead) continue;
+                    var ip = instruction.IP;
+                    // Export redirection may already own this address.
+                    if (tlsRead && *(byte*)ip == 0xCC) continue;
+                    lock (_gate)
+                    {
+                        if (!Targets.TryAdd(ip, this))
+                            throw new InvalidOperationException($"duplicate instruction trap at 0x{ip:X16}");
+                        _patched.Add(ip, *(ushort*)ip);
+                        if (tlsRead) _tlsReads.Add(ip, ((int)instruction.Op0Register - (int)Register.RAX, instruction.Length));
+                        _filter!.Add(ip);
+                        *(byte*)ip = 0xCC;
+                        if (syscall) *(byte*)(ip + 1) = 0xCC;
+                    }
+                    if (syscall) syscallCount++;
+                    else tlsReadCount++;
+                }
             }
-
-            NativeMethods.FlushInstructionCache(NativeMethods.GetCurrentProcess(), (IntPtr)(long)address, (UIntPtr)size);
-            if (!NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)size, old, out _))
-                _trace.Warn($"syscall scan: failed to restore protection for {section.Name}");
-            else
-                lock (_gate) _pages.Add((address, size, old));
-            if (patchCount > 0)
-                _trace.Emit(TraceKind.Syscall, $"patched {patchCount} syscall instruction(s) in {_image.Image.FileName}!{section.Name}");
+            finally
+            {
+                NativeMethods.FlushInstructionCache(NativeMethods.GetCurrentProcess(), (IntPtr)(long)address, (UIntPtr)size);
+                if (!NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)size, old, out _))
+                    _trace.Warn($"instruction scan: failed to restore protection for {section.Name}");
+                else
+                    lock (_gate) _pages.Add((address, size, old));
+            }
+            if (syscallCount > 0)
+                _trace.Emit(TraceKind.Syscall, $"patched {syscallCount} syscall instruction(s) in {_image.Image.FileName}!{section.Name}");
+            if (tlsReadCount > 0)
+                _trace.Emit(TraceKind.Image, $"virtualized {tlsReadCount} static TLS loads in {_image.Image.FileName}!{section.Name}", _process.Id);
         }
     }
 
     internal bool TryHandle(ulong exceptionAddress, CONTEXT* context)
     {
+        (int Register, int Length) tlsRead;
         lock (_gate)
         {
             if (!_patched.ContainsKey(exceptionAddress)) return false;
+            _tlsReads.TryGetValue(exceptionAddress, out tlsRead);
+        }
+        if (tlsRead.Length != 0)
+        {
+            var id = NativeMethods.GetCurrentThreadId();
+            var tlsThread = _process.FindThreadByNativeId(id) ?? _process.GetOrRegisterHostThread(id);
+            (&context->Rax)[tlsRead.Register] = _process.StaticTls.GetVector(tlsThread);
+            context->Rip = exceptionAddress + (uint)tlsRead.Length;
+            return true;
         }
 
         var number = (uint)context->Rax;
@@ -178,6 +212,7 @@ public sealed unsafe class SyscallInterceptor : IDisposable
         {
             patches = _patched.Select(kv => (kv.Key, kv.Value)).ToList();
             _patched.Clear();
+            _tlsReads.Clear();
             pages = _pages.ToList();
             _pages.Clear();
         }
@@ -186,11 +221,15 @@ public sealed unsafe class SyscallInterceptor : IDisposable
         {
             try
             {
-                NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)2, NativeMethods.PAGE_EXECUTE_READWRITE, out var old);
-                *(ushort*)(long)address = original;
-                NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)2, old, out _);
+                if (NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)2, NativeMethods.PAGE_EXECUTE_READWRITE, out var old))
+                {
+                    *(ushort*)(long)address = original;
+                    NativeMethods.FlushInstructionCache(NativeMethods.GetCurrentProcess(), (nint)address, (UIntPtr)2);
+                    NativeMethods.VirtualProtect((IntPtr)(long)address, (UIntPtr)2, old, out _);
+                }
             }
             catch { }
+            Targets.TryRemove(address, out _);
             _filter!.Remove(address);
         }
 
@@ -210,28 +249,23 @@ public sealed unsafe class SyscallInterceptor : IDisposable
             var context = pointers->ContextRecord;
             if (context is null) return EXCEPTION_CONTINUE_SEARCH;
             var address = (ulong)(long)record->ExceptionAddress;
-            SyscallInterceptor[] snapshot;
-            lock (ActiveGate) snapshot = Active.ToArray();
-            foreach (var interceptor in snapshot)
+            if (!Targets.TryGetValue(address, out var interceptor)) return EXCEPTION_CONTINUE_SEARCH;
+            try
             {
-                try
+                if (interceptor.TryHandle(address, context)) return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            catch (Exception ex)
+            {
+                lock (interceptor._gate)
                 {
-                    if (interceptor.TryHandle(address, context)) return EXCEPTION_CONTINUE_EXECUTION;
-                }
-                catch
-                {
-                    // If the matched instruction cannot be emulated, skip it rather than
-                    // deadlocking the process in an exception handler.
-                    lock (interceptor._gate)
+                    if (interceptor._patched.ContainsKey(address) && !interceptor._tlsReads.ContainsKey(address))
                     {
-                        if (interceptor._patched.ContainsKey(address))
-                        {
-                            context->Rip = address + 2;
-                            context->Rax = NtStatus.NotImplemented;
-                            return EXCEPTION_CONTINUE_EXECUTION;
-                        }
+                        context->Rip = address + 2;
+                        context->Rax = NtStatus.NotImplemented;
+                        return EXCEPTION_CONTINUE_EXECUTION;
                     }
                 }
+                interceptor._trace.Error($"guest static TLS access failed at 0x{address:X16}: {ex}", interceptor._process.Id);
             }
         }
         catch
@@ -247,7 +281,6 @@ public sealed unsafe class SyscallInterceptor : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            Active.Remove(this);
             _referenceCount--;
             if (_referenceCount <= 0)
             {
@@ -283,6 +316,14 @@ public sealed unsafe class SyscallInterceptor : IDisposable
     [StructLayout(LayoutKind.Explicit, Size = 0x4D0)]
     internal struct CONTEXT
     {
+        [FieldOffset(0x30)] public uint ContextFlags;
+        [FieldOffset(0x44)] public uint EFlags;
+        [FieldOffset(0x48)] public ulong Dr0;
+        [FieldOffset(0x50)] public ulong Dr1;
+        [FieldOffset(0x58)] public ulong Dr2;
+        [FieldOffset(0x60)] public ulong Dr3;
+        [FieldOffset(0x68)] public ulong Dr6;
+        [FieldOffset(0x70)] public ulong Dr7;
         [FieldOffset(0x78)] public ulong Rax;
         [FieldOffset(0x80)] public ulong Rcx;
         [FieldOffset(0x88)] public ulong Rdx;
@@ -294,6 +335,11 @@ public sealed unsafe class SyscallInterceptor : IDisposable
         [FieldOffset(0xB8)] public ulong R8;
         [FieldOffset(0xC0)] public ulong R9;
         [FieldOffset(0xC8)] public ulong R10;
+        [FieldOffset(0xD0)] public ulong R11;
+        [FieldOffset(0xD8)] public ulong R12;
+        [FieldOffset(0xE0)] public ulong R13;
+        [FieldOffset(0xE8)] public ulong R14;
+        [FieldOffset(0xF0)] public ulong R15;
         [FieldOffset(0xF8)] public ulong Rip;
     }
 }

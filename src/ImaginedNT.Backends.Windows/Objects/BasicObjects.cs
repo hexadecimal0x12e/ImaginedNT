@@ -5,6 +5,15 @@ namespace ImaginedNT.Core.Objects;
 public sealed class DirectoryObject : NtObject
 {
     public override ObjectType ObjectType => ObjectType.Directory;
+
+    public static uint MapAccess(uint access)
+    {
+        if ((access & NtAccess.GenericAll) != 0) access = (access & ~NtAccess.GenericAll) | 0xF000F;
+        if ((access & NtAccess.GenericRead) != 0) access = (access & ~NtAccess.GenericRead) | 0x20003;
+        if ((access & NtAccess.GenericWrite) != 0) access = (access & ~NtAccess.GenericWrite) | 0x2000C;
+        if ((access & NtAccess.GenericExecute) != 0) access = (access & ~NtAccess.GenericExecute) | 0x20002;
+        return access;
+    }
 }
 
 public sealed class SymbolicLinkObject : NtObject

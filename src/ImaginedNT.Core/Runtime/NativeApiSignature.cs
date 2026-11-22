@@ -114,6 +114,7 @@ public static class NativeApiSignatures
         Add("NtCancelTimer2", 2, [0]);
         Add("NtOpenTimer", 3, outputs: [0], attrs: [2]);
         Add("NtSetTimer", 7, [0]);
+        Add("NtSetTimerEx", 4, [0]);
         Add("NtCancelTimer", 2, [0]);
         Add("NtQueryTimer", 5, [0]);
         Add("NtWaitForSingleObject", 3, [0]);

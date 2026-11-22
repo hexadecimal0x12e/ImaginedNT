@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\ImaginedNT.Apis.Common\ImaginedNT.Apis.Common.csproj" />
+    <ProjectReference Include="..\ImaginedNT.Apis.Registry\ImaginedNT.Apis.Registry.csproj" />
   </ItemGroup>
 </Project>

@@ -7,6 +7,17 @@
         <TextBlock x:Name="SessionSummary" FontSize="18" FontWeight="SemiBold" Text="ETW 尚未启动" />
         <TextBlock x:Name="ProviderSummary" Grid.Row="1" Opacity="0.75" />
         <ListView x:Name="EventList" Grid.Row="2" FontFamily="Consolas" SelectionMode="None"
-                  ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollMode="Enabled" />
+                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.HorizontalScrollMode="Disabled">
+            <ListView.ItemContainerStyle>
+                <Style TargetType="ListViewItem">
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                </Style>
+            </ListView.ItemContainerStyle>
+            <ListView.ItemTemplate>
+                <DataTemplate>
+                    <TextBlock Text="{Binding}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                </DataTemplate>
+            </ListView.ItemTemplate>
+        </ListView>
     </Grid>
 </Page>

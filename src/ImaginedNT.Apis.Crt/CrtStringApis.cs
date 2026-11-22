@@ -355,6 +355,16 @@ public static class CrtStringApis
         return found;
     }
 
+    [PartiallyImaginedApi(Module, "wcsstr", ApiCategory.Memory, "ucrtbase!wcsstr", "msvcrt!wcsstr",
+        "api-ms-win-crt-private-l1-1-0!wcsstr")]
+    private static ulong WcsFindString(ApiCallContext ctx)
+    {
+        if (!CrtMemory.ReadText(ctx, ctx.Arg(0), 2, out var haystack) ||
+            !CrtMemory.ReadText(ctx, ctx.Arg(1), 2, out var needle)) return 0;
+        var index = haystack.IndexOf(needle, StringComparison.Ordinal);
+        return index < 0 ? 0 : ctx.Arg(0) + (ulong)index * 2;
+    }
+
     [PartiallyImaginedApi(Module, "wcsncmp", ApiCategory.Memory, "ucrtbase!wcsncmp")]
     private static ulong WcsBoundedCompare(ApiCallContext ctx) => Compare(ctx, 2, ctx.Arg(2));
 

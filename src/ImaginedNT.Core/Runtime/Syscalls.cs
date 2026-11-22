@@ -104,6 +104,59 @@ public sealed class SyscallDispatcher
     public uint Dispatch(uint number, ulong[] args, ulong returnAddress, out ulong result, ulong returnAddressSlot = 0)
     {
         result = 0;
+        // Isolated User Mode syscalls (the 0x8000000 range issued by iumbase.dll/IUMDLL.dll).
+        // There is no virtual IUM service, but bcryptPrimitives' DllMain asks it for the FIPS
+        // mode and for a seed during initialisation and refuses to load when the query fails.
+        // IumCrypto (0x8000005) therefore answers those two requests itself and reports every
+        // other command as unsupported, which is what the iumbase wrapper expects.
+        if (number is >= 0x8000000 and < 0x8001000)
+        {
+            var iumProcess = _runtime.GetCurrentThread()?.Process;
+            if (number == 0x8000005 && iumProcess is not null && args.Length != 0 && args[0] != 0)
+            {
+                var memory = iumProcess.Memory;
+                var request = args[0];
+                if (memory.IsReadable(request, 0x78))
+                {
+                    var command = memory.Read<ushort>(request);
+                    if (command == 5)
+                    {
+                        var fipsMode = memory.Read<ulong>(request + 0x60);
+                        if (fipsMode != 0 && memory.IsWritable(fipsMode, 4)) memory.Write(fipsMode, 0u);
+                        _runtime.Trace.Emit(TraceKind.Syscall,
+                            $"IUM syscall 0x{number:X} command=5 (FIPS mode) -> FIPS off", iumProcess.Id);
+                        return Nt.NtStatus.Success;
+                    }
+                    if (command == 4)
+                    {
+                        // Seed request: the caller passes the destination buffer in the request (bcrypt
+                        // seeds its primitive state from it).  The length field is sometimes zero, so
+                        // fill the buffer with the default primitive seed size and report it back.
+                        var seedBuffer = memory.Read<ulong>(request + 0x40);
+                        if (seedBuffer == 0) seedBuffer = memory.Read<ulong>(request + 0x60);
+                        var seedSize = memory.Read<ulong>(request + 0x60);
+                        var length = seedSize is > 0 and <= 64 ? (int)seedSize : 32;
+                        if (seedBuffer != 0 && memory.IsWritable(seedBuffer, (ulong)length))
+                        {
+                            var seed = new byte[length];
+                            Random.Shared.NextBytes(seed);
+                            memory.WriteBytes(seedBuffer, seed);
+                            memory.Write(request + 0x70, (ulong)length);
+                            _runtime.Trace.Emit(TraceKind.Syscall,
+                                $"IUM syscall 0x{number:X} command=4 (seed) -> {length} bytes at 0x{seedBuffer:X}", iumProcess.Id);
+                            return Nt.NtStatus.Success;
+                        }
+                    }
+                }
+            }
+            var iumDetail = number == 0x8000005 && iumProcess is not null && args.Length != 0 && args[0] != 0 &&
+                            iumProcess.Memory.IsReadable(args[0], 0x78)
+                ? $", command=0x{iumProcess.Memory.Read<ushort>(args[0]):X}, arg40=0x{iumProcess.Memory.Read<ulong>(args[0] + 0x40):X}, arg60=0x{iumProcess.Memory.Read<ulong>(args[0] + 0x60):X}"
+                : "";
+            _runtime.Trace.Emit(TraceKind.Syscall,
+                $"IUM syscall 0x{number:X} -> STATUS_NOT_SUPPORTED (virtual){iumDetail}", iumProcess?.Id ?? (_runtime.GetCurrentThread()?.Process.Id ?? 0));
+            return Nt.NtStatus.NotSupported;
+        }
         if (!_handlers.TryGetValue(number, out var entry) || _runtime.Installation is not null)
         {
             // Installation numbers take precedence over sample syscalls, including win32k's 0x1000 range.

@@ -9,6 +9,7 @@ public sealed class AccessToken
     private static long _nextId;
     private readonly Dictionary<string, uint> _privileges;
     public ulong Id { get; } = (ulong)Interlocked.Increment(ref _nextId);
+    public ulong AuthenticationId { get; private init; }
     public uint SessionId { get; set; }
     public uint ImpersonationLevel { get; set; } = 2;
     public SecurityPrincipal User { get; }
@@ -19,6 +20,7 @@ public sealed class AccessToken
     public AccessToken(SecurityPrincipal user, IEnumerable<SecurityPrincipal>? groups = null, IEnumerable<string>? privileges = null)
     {
         User = user;
+        AuthenticationId = IsSystem ? 0x3E7UL : user.Sid == "S-1-5-7" ? 0x3E6UL : Id + 0x10000;
         Groups = Array.AsReadOnly((groups ?? []).ToArray());
         _privileges = (privileges ?? []).Distinct(StringComparer.OrdinalIgnoreCase)
             .ToDictionary(p => p, _ => 2u, StringComparer.OrdinalIgnoreCase);
@@ -51,7 +53,12 @@ public sealed class AccessToken
     {
         lock (_privileges)
         {
-            var token = new AccessToken(User, Groups, _privileges.Keys) { SessionId = SessionId, ImpersonationLevel = ImpersonationLevel };
+            var token = new AccessToken(User, Groups, _privileges.Keys)
+            {
+                AuthenticationId = AuthenticationId,
+                SessionId = SessionId,
+                ImpersonationLevel = ImpersonationLevel
+            };
             foreach (var p in _privileges) token.SetPrivilegeAttributes(p.Key, p.Value);
             return token;
         }

@@ -67,6 +67,15 @@ public sealed class ProcessCreateOptions
 
     /// <summary>来宾环境变量；未指定时继承父进程环境，无父进程时由运行时初始化。</summary>
     public IReadOnlyDictionary<string, string>? Environment { get; init; }
+
+    /// <summary>该进程的标准输出；未指定时使用运行时的标准输出。</summary>
+    public Stream? StandardOutput { get; init; }
+
+    /// <summary>该进程的标准错误；未指定时使用运行时的标准错误。</summary>
+    public Stream? StandardError { get; init; }
+
+    /// <summary>该进程的标准输入；未指定时使用运行时的标准输入。</summary>
+    public Stream? StandardInput { get; init; }
 }
 
 /// <summary>ImaginedNT 运行时及其来宾进程的配置。</summary>
@@ -214,6 +223,47 @@ public sealed class RuntimeOptions
     public bool TraceApiArguments { get; set; } = true;
 
     /// <summary>
+    /// 即使 <see cref="TraceApiArguments"/> 关闭，也只记录这些模块（前缀，忽略大小写）的
+    /// API 参数和调用者。用于跟踪特定组件而不淹没整个启动日志，默认为空。
+    /// </summary>
+    public HashSet<string> TraceApiModules { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool ShouldTraceApi(string module) => TraceApiArguments ||
+        (TraceApiModules.Count != 0 && TraceApiModules.Any(m => module.StartsWith(m, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>按进程映像名记录失败的 API 调用（NTSTATUS/HRESULT 失败），用于定位某个组件初始化失败。</summary>
+    public HashSet<string> TraceApiImages { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool TraceApiFailures { get; set; }
+
+    public bool ShouldTraceFailure(string imagePath, ulong result, int lastError) => TraceApiFailures &&
+        TraceApiImages.Count != 0 &&
+        TraceApiImages.Contains(Path.GetFileName(imagePath)) &&
+        // Win32 BOOL APIs report failure by returning 0 with a separate last-error, so a
+        // plain "negative result" filter misses exactly the calls worth diagnosing.
+        (result >= 0x80000000UL || (result == 0 && lastError != 0));
+
+    /// <summary>
+    /// 按映像名记录指定模块的每一次 API 调用（含返回值与 last-error），用于定位启动流程中
+    /// 具体是哪一步返回失败。仅当两者都匹配时才记录，避免淹没日志。
+    /// </summary>
+    public HashSet<string> TraceApiCallImages { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> TraceApiCallModules { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool ShouldTraceCall(string imagePath, string module) =>
+        TraceApiCallImages.Count != 0 &&
+        TraceApiCallImages.Contains(Path.GetFileName(imagePath)) &&
+        TraceApiCallModules.Count != 0 &&
+        (TraceApiCallModules.Contains("*") ||
+         TraceApiCallModules.Any(m => module.StartsWith(m, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>进程命令行包含该片段时，记录其文件/注册表打开操作（用于定位组件启动时缺失的资源）。</summary>
+    public string? TraceFileCommand { get; set; }
+
+    public bool MatchesTraceCommand(ImaginedProcess process) =>
+        TraceFileCommand is { Length: > 0 } token &&
+        process.CommandLine.Contains(token, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// 是否记录每一次本机转发调用（参数、调用者返回地址），默认为 false。用于诊断本机 DLL
     /// 内部阻塞或返回错误的情况；输出量较大。也可由 <c>--trace-native</c> 启用。
     /// </summary>
@@ -226,6 +276,11 @@ public sealed class RuntimeOptions
     /// 允许在不禁用 CET 的宿主上运行 ImaginedNT 来宾进程，默认为 false。
     /// </summary>
     public bool AllowWithCET { get; set; } = false;
+
+    /// <summary>
+    /// 允许在附加到调试器的进程上运行 ImaginedNT 来宾进程，默认为 false。
+    /// </summary>
+    public bool AllowWithDebugger { get; set; } = false;
 
     /// <summary>
     /// 是否在根来宾进程调用 Environment.FailFast 时，包装为宿主异常并返回给宿主，而不是直接终止宿主进程，默认为 true。

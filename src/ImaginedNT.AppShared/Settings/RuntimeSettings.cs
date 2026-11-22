@@ -18,7 +18,8 @@ public sealed class RuntimeSettings(string path, TraceLog log, Func<RuntimeOptio
 
     // Streams and the native-forwarder factory belong to the host session.
     internal static readonly PropertyInfo[] Properties = typeof(RuntimeOptions).GetProperties()
-        .Where(p => p.Name != nameof(RuntimeOptions.SandboxRoot) &&
+        .Where(p => p.CanWrite &&
+            p.Name != nameof(RuntimeOptions.SandboxRoot) &&
             !typeof(Stream).IsAssignableFrom(p.PropertyType) &&
             !typeof(TextWriter).IsAssignableFrom(p.PropertyType) &&
             !typeof(Delegate).IsAssignableFrom(p.PropertyType)).ToArray();

@@ -3,6 +3,7 @@ using ImaginedNT.FullTrustApp.Pages;
 using ImaginedNT.FullTrustApp.MockWindows;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using System.Diagnostics;
 
 namespace ImaginedNT.FullTrustApp;
 
@@ -15,12 +16,12 @@ public sealed partial class MainPage : Page
     private VirtualWindowsSession? _desktopWindow;
     private HostSession? _desktopSession;
 
+
     public MainPage()
     {
         InitializeComponent();
         _pages = new()
         {
-            ["terminal"] = new TerminalPage(),
             ["stations"] = new WindowStationsPage(),
             ["processes"] = new ProcessesPage(),
             ["objects"] = new ObjectsPage(),
@@ -35,7 +36,7 @@ public sealed partial class MainPage : Page
         AppRuntime.Changed += UpdateHeader;
         AppRuntime.NavigationRequested += Navigate;
         _timer.Tick += OnTick;
-        Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>().First(i => (string)i.Tag == "terminal");
+        Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>().First(i => (string)i.Tag == "processes");
         UpdateHeader();
     }
 
@@ -44,7 +45,14 @@ public sealed partial class MainPage : Page
         if (_loaded) return;
         _loaded = true;
         _timer.Start();
-        await ((TerminalPage)_pages["terminal"]).StartAsync();
+        if (!File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-auto-boot")) && !Debugger.IsAttached)
+        {
+            await AppRuntime.StartAsync(null, null);
+        }
+        if (Debugger.IsAttached)
+        {
+            AppRuntime.SetMessage("调试器与 ImaginedNT 不兼容，请在不附加调试器的情况下运行。");
+        }
     }
 
     private void Navigate(string page)
@@ -65,6 +73,13 @@ public sealed partial class MainPage : Page
 
     private void OnNavigationChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
+        if (args.IsSettingsSelected)
+        {
+            PageHost.Content = _pages["settings"];
+            AppRuntime.SetMessage("");
+            _ = RefreshPageAsync();
+            return;
+        }
         if (args.SelectedItem is not NavigationViewItem item || _pages is null) return;
         if ((string)item.Tag == "desktop")
         {
@@ -82,8 +97,8 @@ public sealed partial class MainPage : Page
     {
         try
         {
+            RunningBadge.Style = (Style)Application.Current.Resources[_ticks % 2 == 0 ? "InformationalDotInfoBadgeStyle" : "AttentionDotInfoBadgeStyle"];
             AppRuntime.DrainOutput();
-            ((TerminalPage)_pages["terminal"]).RefreshOutput();
             if (++_ticks < 10) return;
             _ticks = 0;
             _ = RefreshPageAsync();
@@ -99,7 +114,9 @@ public sealed partial class MainPage : Page
         {
             switch (PageHost.Content)
             {
-                case ProcessesPage processes: processes.Refresh(); break;
+                case ProcessesPage processes:
+                    if (processes.IsAutoRefreshEnabled) processes.Refresh();
+                    break;
                 case WindowStationsPage stations: stations.Refresh(); break;
                 case ObjectsPage objects: objects.Refresh(); break;
                 case FilesPage files: await files.RefreshAsync(); break;
@@ -113,9 +130,12 @@ public sealed partial class MainPage : Page
 
     private void OnBugChecked(string message) => DispatcherQueue.TryEnqueue(() =>
     {
-        AppRuntime.Log.Error($"runtime bugcheck; closing host with exitCode=1: {message}");
-        AppRuntime.Log.Flush();
-        Environment.Exit(1);
+        if (!File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-bsod-auto-exit")))
+        {
+            AppRuntime.Log.Error($"runtime bugcheck; closing host with exitCode=1: {message}");
+            AppRuntime.Log.Flush();
+            Environment.Exit(1);
+        }
     });
 
     private void UpdateHeader()

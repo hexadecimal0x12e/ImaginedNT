@@ -34,6 +34,23 @@ public sealed class TerminalInput : Stream, ImaginedNT.Core.Io.IInputAvailabilit
 
     public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
 
+    /// <summary>
+    /// Non-blocking drain used by the console API layer: returns false when no bytes are queued
+    /// (the blocking <see cref="Read(Span{byte})"/> must never be used from a peek path).
+    /// </summary>
+    public bool TryRead(Span<byte> buffer, out int count)
+    {
+        count = 0;
+        if (buffer.IsEmpty) return true;
+        lock (_gate)
+        {
+            if (_bytes.Count == 0) return _completed;
+            count = Math.Min(buffer.Length, _bytes.Count);
+            for (var i = 0; i < count; i++) buffer[i] = _bytes.Dequeue();
+            return true;
+        }
+    }
+
     public override int Read(Span<byte> buffer)
     {
         if (buffer.IsEmpty) return 0;

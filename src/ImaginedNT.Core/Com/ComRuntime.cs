@@ -211,8 +211,9 @@ public sealed unsafe class ComRuntime : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_servers.Any(s => string.Equals(s.Path, serverPath, StringComparison.OrdinalIgnoreCase)))
-                _servers.Add(new ComServerRegistration(serverPath));
+            // Do not add the DLL to the generic server list: GetServers() falls back to every known
+            // server for unregistered classes, so registering logoncontroller.dll there made every
+            // unrelated CoCreateInstance (e.g. svchost's Netlogon startup) load the LogonUI stack.
             _guestOnlyClassServers[classId] = serverPath;
         }
     }
@@ -285,10 +286,32 @@ public sealed unsafe class ComRuntime : IDisposable
         {
             guest = _guestClasses.FirstOrDefault(g => g.ClassId == classId && g.ProcessId == thread.Process.Id);
         }
-        if (guest is not null) return CreateFromGuest(guest, interfaceId, out pointer);
+        if (guest is not null)
+        {
+            var guestHr = CreateFromGuest(guest, interfaceId, out pointer);
+            if (ComHResult.Succeeded(guestHr)) NoteCreated(thread, classId, interfaceId, pointer);
+            return guestHr;
+        }
 
         var serverHr = TryCreateFromServers(thread, classId, interfaceId, out pointer);
-        if (serverHr != ComHResult.REGDB_E_CLASSNOTREG) return serverHr;
+        if (serverHr != ComHResult.REGDB_E_CLASSNOTREG)
+        {
+            if (ComHResult.Succeeded(serverHr)) NoteCreated(thread, classId, interfaceId, pointer);
+            return serverHr;
+        }
+
+        // Registry-based in-process activation: a CLSID whose InprocServer32 names an in-box DLL is
+        // activated by that DLL's DllGetClassObject, exactly like the real CoCreateInstance.  Without
+        // this step every component that is not a managed class or an already-registered guest class
+        // ends up as a *host* object from the host Windows installation, which is the wrong module
+        // (the logon UI's Credential Provider Framework is `credprovhost.dll`).
+        var registrationHr = TryCreateFromInprocRegistration(thread, classId, interfaceId, out pointer);
+        if (registrationHr != ComHResult.REGDB_E_CLASSNOTREG)
+        {
+            if (ComHResult.Succeeded(registrationHr)) NoteCreated(thread, classId, interfaceId, pointer);
+            return registrationHr;
+        }
+
         if (IsGuestOnlyClass(classId))
         {
             Runtime.Trace.Warn($"guest COM class {classId:B} is unavailable; host activation skipped", thread.Process.Id, thread.Id);
@@ -309,6 +332,17 @@ public sealed unsafe class ComRuntime : IDisposable
         }
 
         return ComHResult.REGDB_E_CLASSNOTREG;
+    }
+
+    /// <summary>
+    /// Diagnostics hook: a guest in-process server produced an interface pointer.  The credential
+    /// provider instrumentation needs to see these pointers because a provider object's vtable is the
+    /// only way to reach <c>GetCredentialCount</c>/<c>GetCredentialAt</c> without symbols.
+    /// </summary>
+    private void NoteCreated(ImaginedThread thread, Guid classId, Guid interfaceId, ulong pointer)
+    {
+        if (pointer == 0) return;
+        CredProvProviderDiagnostics.OnObjectCreated(Runtime, thread, classId, interfaceId, pointer);
     }
 
     public int CreateManagedObject(ImaginedThread thread, Guid classId, Guid interfaceId, object instance, out ulong pointer)
@@ -1068,6 +1102,8 @@ public sealed unsafe class ComRuntime : IDisposable
             var factoryHr = CallDllGetClassObject(state, classId, ComBuiltins.IClassFactoryId, out var factory);
             if (ComHResult.Failed(factoryHr) || factory == 0)
             {
+                Runtime.Trace.Warn($"guest COM server '{server.Path}' DllGetClassObject failed: clsid={classId:B}, hr=0x{factoryHr:X8}, factory=0x{factory:X}",
+                    thread.Process.Id, thread.Id);
                 last = factoryHr;
                 continue;
             }
@@ -1081,6 +1117,8 @@ public sealed unsafe class ComRuntime : IDisposable
                         thread.Process.Id, thread.Id);
                     return ComHResult.S_OK;
                 }
+                Runtime.Trace.Warn($"guest COM server '{server.Path}' CreateInstance failed: clsid={classId:B}, iid={interfaceId:B}, hr=0x{hr:X8}, pointer=0x{pointer:X}",
+                    thread.Process.Id, thread.Id);
                 last = hr;
             }
             finally
@@ -1096,12 +1134,140 @@ public sealed unsafe class ComRuntime : IDisposable
         lock (_gate) return _guestOnlyClassServers.ContainsKey(classId);
     }
 
+    /// <summary>
+    /// Activates a CLSID through the guest registry: <c>HKLM\SOFTWARE\Classes\CLSID\{clsid}\InprocServer32</c>
+    /// (and the WOW64 view) names the in-box DLL whose <c>DllGetClassObject</c> serves the class.  The
+    /// module is mapped into the guest process, so the object comes from the guest image.  This is what
+    /// keeps components such as the logon UI's Credential Provider Framework inside the virtual
+    /// installation instead of falling back to a host object of the same CLSID.
+    /// </summary>
+    private int TryCreateFromInprocRegistration(ImaginedThread thread, Guid classId, Guid interfaceId, out ulong pointer)
+    {
+        pointer = 0;
+        if (ResolveInprocServerPath(thread.Process, classId) is not { Length: > 0 } path)
+            return ComHResult.REGDB_E_CLASSNOTREG;
+
+        Runtime.Trace.Emit(TraceKind.Api, $"CLSID {classId:B} is registered to in-process server '{path}'",
+            thread.Process.Id, thread.Id);
+        var state = EnsureServerState(thread.Process, path);
+        if (state is null || state.Failed || state.GetClassObject == 0)
+        {
+            Runtime.Trace.Warn($"in-process server '{path}' for clsid={classId:B} could not be loaded",
+                thread.Process.Id, thread.Id);
+            return ComHResult.REGDB_E_CLASSNOTREG;
+        }
+        var factoryHr = CallDllGetClassObject(state, classId, ComBuiltins.IClassFactoryId, out var factory);
+        if (ComHResult.Failed(factoryHr) || factory == 0)
+        {
+            Runtime.Trace.Warn($"in-process server '{path}' DllGetClassObject failed: clsid={classId:B}, hr=0x{factoryHr:X8}",
+                thread.Process.Id, thread.Id);
+            return factoryHr == 0 ? ComHResult.E_FAIL : factoryHr;
+        }
+        try
+        {
+            var hr = CallGuestFactoryCreate(thread.Process, factory, interfaceId, out pointer);
+            if (ComHResult.Succeeded(hr) && pointer != 0)
+            {
+                Runtime.Trace.Emit(TraceKind.Api,
+                    $"in-process server '{path}' provided clsid={classId:B} iid={interfaceId:B} -> 0x{pointer:X16}",
+                    thread.Process.Id, thread.Id);
+                return ComHResult.S_OK;
+            }
+            Runtime.Trace.Warn($"in-process server '{path}' CreateInstance failed: clsid={classId:B}, " +
+                $"iid={interfaceId:B}, hr=0x{hr:X8}", thread.Process.Id, thread.Id);
+            return hr;
+        }
+        finally
+        {
+            CallGuest(thread.Process, factory, 2); // IUnknown::Release
+        }
+    }
+
+    /// <summary>Reads the default value of the class's <c>InprocServer32</c> key, expanding %variables%.</summary>
+    private string? ResolveInprocServerPath(ImaginedProcess process, Guid classId)
+    {
+        try
+        {
+            var store = RegistryStore.Get(Runtime, process.FileSystem.Root);
+            lock (store.Gate)
+            {
+                var machine = store.Root(0x80000002, process.Token.User.Sid);
+                foreach (var view in new[] { "", @"WOW6432Node\" })
+                {
+                    var key = RegistryStore.Find(machine,
+                        $@"SOFTWARE\{view}Classes\CLSID\{classId:B}\InprocServer32");
+                    if (key is null || !key.Values.TryGetValue("", out var value)) continue;
+                    if (value.Type is not (1 or 2) || value.Data.Length < 2) continue;
+                    var path = System.Text.Encoding.Unicode.GetString(value.Data).Split('\0')[0];
+                    if (path.Length == 0) continue;
+                    path = ExpandEnvironment(process, path);
+                    if (IsUnsupportedServer(path))
+                    {
+                        Runtime.Trace.Info($"CLSID {classId:B} is registered to '{path}', whose subsystem is not " +
+                            "virtualized yet; keeping the host-activation fallback", process.Id);
+                        return null;
+                    }
+                    return path;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+            ArgumentException or NotSupportedException or OverflowException)
+        {
+            Runtime.Trace.Warn($"CLSID {classId:B} in-process registration lookup failed: {ex.GetType().Name}: {ex.Message}",
+                process.Id);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// In-box servers whose initialization needs subsystems this runtime does not virtualize yet (the
+    /// TSF/input stack behind <c>InputSwitch.dll</c> crashes in <c>MSCTF.dll</c>).  Loading them would
+    /// turn a missing feature into a process fault, so they keep the previous fallback.
+    /// </summary>
+    private static bool IsUnsupportedServer(string path)
+    {
+        var name = System.IO.Path.GetFileName(path);
+        foreach (var blocked in UnsupportedInprocServers)
+            if (name.Equals(blocked, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    private static readonly string[] UnsupportedInprocServers =
+    [
+        "InputSwitch.dll", "MSCTF.dll", "MSUTB.dll", "TabSrv.exe"
+    ];
+
+    private static string ExpandEnvironment(ImaginedProcess process, string path)
+    {
+        if (!path.Contains('%')) return path;
+        var result = new System.Text.StringBuilder(path.Length);
+        for (var i = 0; i < path.Length; i++)
+        {
+            if (path[i] != '%') { result.Append(path[i]); continue; }
+            var end = path.IndexOf('%', i + 1);
+            if (end < 0) { result.Append(path[i..]); break; }
+            var name = path[(i + 1)..end];
+            string? value = null;
+            foreach (var variable in process.EnvironmentVariables)
+                if (string.Equals(variable.Key, name, StringComparison.OrdinalIgnoreCase)) { value = variable.Value; break; }
+            result.Append(value ?? path[i..(end + 1)]);
+            i = end;
+        }
+        return result.ToString();
+    }
+
     private ComServerRegistration[] GetServers(Guid classId)
     {
         lock (_gate)
-            return _guestOnlyClassServers.TryGetValue(classId, out var path)
-                ? _servers.Where(s => string.Equals(s.Path, path, StringComparison.OrdinalIgnoreCase)).ToArray()
-                : _servers.ToArray();
+        {
+            if (_guestOnlyClassServers.TryGetValue(classId, out var path))
+            {
+                var registered = _servers.FirstOrDefault(s => string.Equals(s.Path, path, StringComparison.OrdinalIgnoreCase));
+                return [registered ?? new ComServerRegistration(path)];
+            }
+            return _servers.ToArray();
+        }
     }
 
     private static int CallGuestFactoryCreate(ImaginedProcess process, ulong factory, Guid interfaceId,

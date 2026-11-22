@@ -10,6 +10,17 @@ namespace ImaginedNT.Core.Runtime;
 
 public static class SystemApis
 {
+    private static bool HasEndpoint(ApiCallContext c, string path) =>
+        c.Runtime.AlpcPorts.Any(p => !p.IsDisconnected && p.Owner == c.Process &&
+            string.Equals(p.FullPath, path, StringComparison.OrdinalIgnoreCase));
+
+    private static void WaitForEndpoint(ApiCallContext c, string path, int timeoutMs)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline && !c.Process.IsTerminating && !c.Runtime.IsBugChecked && !HasEndpoint(c, path))
+            Thread.Sleep(50);
+    }
+
     private sealed class ServiceStatusHandle : NtObject
     {
         public override ObjectType ObjectType => ObjectType.Unknown;
@@ -27,7 +38,13 @@ public static class SystemApis
     private static ulong GetCurrentProcessId(ApiCallContext ctx) => (ulong)ctx.Process.Id;
 
     [VirtualApi("kernel32.dll", "GetCurrentThreadId", ApiCategory.Thread)]
-    private static ulong GetCurrentThreadId(ApiCallContext ctx) => (ulong)CurrentVirtualThreadId(ctx);
+    private static ulong GetCurrentThreadId(ApiCallContext ctx)
+    {
+        // Runs on every guest thread and is called by the credential data model's UI thread, which
+        // makes it a convenient (throttled) pump for the model diagnostics/fixups.
+        CredProvModelDiagnostics.OnApiCall(ctx);
+        return (ulong)CurrentVirtualThreadId(ctx);
+    }
 
     [VirtualApi("kernel32.dll", "GetCurrentProcess", ApiCategory.Process)]
     private static ulong GetCurrentProcess(ApiCallContext ctx) => CurrentProcessPseudoHandle;
@@ -51,30 +68,112 @@ public static class SystemApis
         c.Runtime.Trace.Info($"service dispatcher target: pid={c.Process.Id}, service={targetService ?? "<all>"}, commandLine={c.Process.CommandLine}", c.Process.Id, c.Thread.Id);
         var started = false;
         var serviceThreads = new List<(ImaginedThread Thread, ulong Arguments, string Name)>();
+        var tableNames = new List<string>();
 
-        for (var i = 0; i < 64; i++)
+        // svchost's per-service mode (-s Netlogon) relies on the SCM's svchost group state, which the
+        // simulator does not provide; its ServiceMain then bails out without loading the service DLL.
+        // Host netlogon directly: load netlogon.dll and call its own entry point, like svchost would.
+        if (targetService?.Equals("Netlogon", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            var root = c.Runtime.Options.WindowsInstallationRoot ?? c.Runtime.Options.SandboxRoot;
+            var dllPath = root is null ? null : Path.Combine(root, "Windows", "System32", "netlogon.dll");
+            c.Runtime.Trace.Info($"direct Netlogon host: root='{root ?? "<null>"}', path='{dllPath ?? "<null>"}', " +
+                $"exists={(dllPath is not null && File.Exists(dllPath))}", c.Process.Id, c.Thread.Id);
+            if (dllPath is not null && File.Exists(dllPath))
+            {
+                try
+                {
+                    var mapped = c.Process.LoadManagedLibrary(dllPath);
+                    var export = mapped?.Image.Exports.FirstOrDefault(e =>
+                        string.Equals(e.Name, "NlNetlogonMain", StringComparison.OrdinalIgnoreCase));
+                    var entry = export is null || export.Forwarder is not null ? 0 : mapped!.BaseAddress + export.Rva;
+                    if (entry != 0)
+                    {
+                        var nameBytes = System.Text.Encoding.Unicode.GetBytes("Netlogon\0");
+                        var nameStatus = c.Memory.TryAllocate(0, (ulong)nameBytes.Length, MemoryProtection.ReadWrite,
+                            AllocationType.Commit | AllocationType.Reserve, out var namePtr, out _, "service name");
+                        if (nameStatus == NtStatus.Success)
+                        {
+                            var argsStatus = c.Memory.TryAllocate(0, 16, MemoryProtection.ReadWrite,
+                                AllocationType.Commit | AllocationType.Reserve, out var argsPtr, out _, "service arguments");
+                            if (argsStatus == NtStatus.Success)
+                            {
+                                c.Memory.WriteBytes(namePtr, nameBytes);
+                                c.Memory.Write(argsPtr, namePtr);
+                                c.Memory.Write(argsPtr + 8, 0UL);
+                                c.Runtime.Trace.Info($"service dispatcher direct: Netlogon entry=0x{entry:X16} (netlogon.dll!NlNetlogonMain)",
+                                    c.Process.Id, c.Thread.Id);
+                                var directThread = c.Process.CreateThreadAt(entry, argsPtr, name: "service-Netlogon", arguments: [1, argsPtr]);
+                                serviceThreads.Add((directThread, argsPtr, "Netlogon"));
+                                ServiceControlApis.NoteServiceRunning(c.Runtime, "Netlogon");
+                                started = true;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    c.Runtime.Trace.Warn($"direct Netlogon host failed: {ex.GetType().Name}: {ex.Message}", c.Process.Id, c.Thread.Id);
+                }
+            }
+        }
+
+        for (var i = 0; i < 64 && (!started || targetService is null); i++)
         {
             var entry = table + (ulong)i * 16;
-            if (!c.Memory.IsReadable(entry, 16)) return BoolResult(c, false, 998);
+            if (!c.Memory.IsReadable(entry, 16))
+            {
+                c.Runtime.Trace.Warn($"service dispatcher table unreadable: pid={c.Process.Id}, target={targetService ?? "<all>"}, entry={i}, address=0x{entry:X}",
+                    c.Process.Id, c.Thread.Id);
+                return BoolResult(c, false, 998);
+            }
             var name = c.Read<ulong>(entry);
             var main = c.Read<ulong>(entry + 8);
             if (name == 0 && main == 0)
                 break;
-            if (name == 0 || main == 0 || !c.Memory.IsReadable(name, 2))
+            if (main == 0 || (name != 0 && !c.Memory.IsReadable(name, 2)))
+            {
+                c.Runtime.Trace.Warn($"service dispatcher entry invalid: pid={c.Process.Id}, target={targetService ?? "<all>"}, entry={i}, " +
+                    $"name=0x{name:X}, main=0x{main:X}, nameReadable={c.Memory.IsReadable(name, 2)}", c.Process.Id, c.Thread.Id);
                 return BoolResult(c, false, Win32Error.InvalidParameter);
+            }
 
-            var service = c.Name.EndsWith('A') ? c.ReadAnsiString(name) : c.ReadUnicodeString(name);
+            // svchost passes a NULL lpServiceName in per-service (-s) mode; the SCM already selected
+            // the service through the command line, so the target name is the table entry's name.
+            var service = name == 0
+                ? targetService
+                : c.Name.EndsWith('A') ? c.ReadAnsiString(name) : c.ReadUnicodeString(name);
+            if (service is null || service.Length == 0)
+            {
+                c.Runtime.Trace.Warn($"service dispatcher entry has no name: pid={c.Process.Id}, target={targetService ?? "<all>"}, entry={i}",
+                    c.Process.Id, c.Thread.Id);
+                return BoolResult(c, false, Win32Error.InvalidParameter);
+            }
+            tableNames.Add(service);
             if (targetService is not null && !service.Equals(targetService, StringComparison.OrdinalIgnoreCase)) continue;
             var status = c.Memory.TryAllocate(0, 16, MemoryProtection.ReadWrite,
                 AllocationType.Commit | AllocationType.Reserve, out var serviceArgs, out _, "service arguments");
             if (status != NtStatus.Success) return BoolResult(c, false, Win32Error.NotEnoughMemory);
-            c.Memory.Write(serviceArgs, name);
+            ulong serviceNameArgument = name;
+            if (name == 0 || !c.Memory.IsReadable(name, 2))
+            {
+                var serviceNameBytes = System.Text.Encoding.Unicode.GetBytes(service + "\0");
+                var nameStatus = c.Memory.TryAllocate(0, (ulong)serviceNameBytes.Length, MemoryProtection.ReadWrite,
+                    AllocationType.Commit | AllocationType.Reserve, out serviceNameArgument, out _, "service name");
+                if (nameStatus != NtStatus.Success) return BoolResult(c, false, Win32Error.NotEnoughMemory);
+                c.Memory.WriteBytes(serviceNameArgument, serviceNameBytes);
+            }
+            c.Memory.Write(serviceArgs, serviceNameArgument);
             c.Memory.Write(serviceArgs + 8, 0UL);
             c.Runtime.Trace.Info($"service dispatcher starting: {service}, main=0x{main:X16}", c.Process.Id, c.Thread.Id);
             var thread = c.Process.CreateThreadAt(main, serviceArgs, name: $"service-{service}", arguments: [1, serviceArgs]);
             serviceThreads.Add((thread, serviceArgs, service));
+            ServiceControlApis.NoteServiceRunning(c.Runtime, service);
             started = true;
         }
+        c.Runtime.Trace.Info($"service dispatcher table: pid={c.Process.Id}, target={targetService ?? "<all>"}, " +
+            $"entries={tableNames.Count}, matched={serviceThreads.Count}, names=[{string.Join(",", tableNames.Take(12))}]",
+            c.Process.Id, c.Thread.Id);
 
         if (started)
         {
@@ -91,19 +190,54 @@ public static class SystemApis
             }
             foreach (var item in serviceThreads)
                 c.Memory.TryFree(item.Arguments, 0, FreeType.Release);
-            if (targetService?.Equals("RpcEptMapper", StringComparison.OrdinalIgnoreCase) == true &&
-                c.Runtime.AlpcPorts.Any(p => !p.IsDisconnected && p.Owner == c.Process &&
-                    string.Equals(p.FullPath, @"\RPC Control\epmapper", StringComparison.OrdinalIgnoreCase)))
+            if (IsRpcssServiceHost(c.Process))
             {
-                c.Runtime.Trace.Info("RPC endpoint mapper host remains active", c.Process.Id, c.Thread.Id);
-                while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked) Thread.Sleep(100);
+                // rpcss!ServiceMain returns once the endpoint mapper is listening; the real SCM keeps
+                // the service host alive.  Do not block here: svchost's main thread still has to run
+                // its post-dispatch path before rpcss publishes \RPC Control\epmapper, so the host is
+                // kept alive by ExitProcess instead (see ExitProcess in this file).
+                if (HasEndpoint(c, @"\RPC Control\epmapper"))
+                {
+                    c.Runtime.Trace.Info("RPC endpoint mapper host remains active", c.Process.Id, c.Thread.Id);
+                    while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked) Thread.Sleep(100);
+                }
             }
-            if (targetService?.Equals("LSM", StringComparison.OrdinalIgnoreCase) == true &&
-                c.Runtime.AlpcPorts.Any(p => !p.IsDisconnected && p.Owner == c.Process &&
-                    string.Equals(p.FullPath, @"\RPC Control\LSMApi", StringComparison.OrdinalIgnoreCase)))
+            if (targetService?.Equals("Netlogon", StringComparison.OrdinalIgnoreCase) == true)
             {
+                WaitForEndpoint(c, @"\RPC Control\NETLOGON_LRPC", 15000);
+                if (HasEndpoint(c, @"\RPC Control\NETLOGON_LRPC"))
+                {
+                    c.Runtime.Trace.Info("netlogon service host remains active", c.Process.Id, c.Thread.Id);
+                    while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked) Thread.Sleep(100);
+                }
+            }
+            if (targetService?.Equals("LSM", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                // lsm.dll registers \RPC Control\LSMApi from a worker thread while its ServiceMain
+                // returns; the port may not exist yet when we get here, so give it a moment before
+                // keeping the host alive.  The real SCM never retires the session manager.
+                WaitForEndpoint(c, @"\RPC Control\LSMApi", 10000);
                 c.Runtime.Trace.Info("session manager service host remains active", c.Process.Id, c.Thread.Id);
                 while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked) Thread.Sleep(100);
+            }
+            if (targetService?.Equals("TermService", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                // termsrv!ServiceMain returns after spawning its listener/session workers.  The
+                // real SCM keeps the service host alive; keep the svchost host alive so those
+                // workers can publish the session-completion notification LSM waits on.
+                c.Runtime.Trace.Info("terminal service host remains active", c.Process.Id, c.Thread.Id);
+                while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked) Thread.Sleep(100);
+            }
+            if (targetService?.Equals("SessionEnv", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked && HasEndpoint(c, @"\RPC Control\SessEnvPrivateRpc"))
+                    Thread.Sleep(100);
+            }
+            if (targetService?.Equals("gpsvc", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                while (!c.Process.IsTerminating && !c.Runtime.IsBugChecked && RpcEndpointBrokerApis.HasNotificationPort(c.Process))
+                    Thread.Sleep(100);
+                ServiceControlApis.NoteServiceStopped(c.Runtime, targetService);
             }
             return BoolResult(c, true, 0);
         }
@@ -197,12 +331,21 @@ public static class SystemApis
     }
 
     [VirtualApi("kernel32.dll", "GetLastError", ApiCategory.System)]
-    private static ulong GetLastError(ApiCallContext ctx) => (ulong)ctx.LastError;
+    private static ulong GetLastError(ApiCallContext ctx)
+    {
+        var value = ctx.LastError;
+        if (value == 183 && ctx.Runtime.Options.MatchesTraceCommand(ctx.Process))
+            ctx.Runtime.Trace.Info($"GetLastError=183 caller=0x{ctx.ReturnAddress:X16}", ctx.Process.Id, ctx.Thread.Id);
+        return (ulong)value;
+    }
 
     [VirtualApi("kernel32.dll", "SetLastError", ApiCategory.System)]
     private static ulong SetLastError(ApiCallContext ctx)
     {
-        ctx.SetLastError(unchecked((int)ctx.Arg32(0)));
+        var value = unchecked((int)ctx.Arg32(0));
+        if (ctx.Runtime.Options.MatchesTraceCommand(ctx.Process))
+            ctx.Runtime.Trace.Info($"SetLastError({value}) caller=0x{ctx.ReturnAddress:X16}", ctx.Process.Id, ctx.Thread.Id);
+        ctx.SetLastError(value);
         return 0;
     }
 
@@ -235,8 +378,26 @@ public static class SystemApis
     {
         var code = unchecked((int)ctx.Arg32(0));
         TraceTermination(ctx, code, ctx.Name);
+        // svchost exits as soon as StartServiceCtrlDispatcherW returns, but the endpoint mapper
+        // service is still starting up at that point (rpcss publishes \RPC Control\epmapper from
+        // its own worker threads afterwards).  The real SCM keeps the RPCSS service host alive, so
+        // ignore the host's ExitProcess and wait here until the runtime shuts the process down.
+        if (!ctx.Process.IsTerminating && IsRpcssServiceHost(ctx.Process))
+        {
+            ctx.Runtime.Trace.Info($"RPC endpoint mapper host ignores ExitProcess(0x{(uint)code:X8}) and keeps serving",
+                ctx.Process.Id, ctx.Thread.Id);
+            while (!ctx.Process.IsTerminating && !ctx.Runtime.IsBugChecked) Thread.Sleep(100);
+        }
         ctx.Process.RequestProcessExit(code, ctx);
         return 0;
+    }
+
+    private static bool IsRpcssServiceHost(ImaginedProcess process)
+    {
+        var commandLine = process.CommandLine;
+        return commandLine.Contains("-s RpcSs", StringComparison.OrdinalIgnoreCase) ||
+            commandLine.Contains("-s RpcEptMapper", StringComparison.OrdinalIgnoreCase) ||
+            commandLine.Contains("-k rpcss ", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void TraceTermination(ApiCallContext ctx, int code, string api)
@@ -636,7 +797,7 @@ public static class SystemApis
     private static ulong OutputDebugStringW(ApiCallContext ctx)
     {
         var text = ReadUnicodeArg(ctx, 0);
-        ctx.Runtime.Trace.Emit(TraceKind.Api, $"OutputDebugString: {text}", ctx.Process.Id, ctx.Thread.Id);
+        ctx.Runtime.Trace.Emit(TraceKind.Api, $"OutputDebugString: {text} caller=0x{ctx.ReturnAddress:X16}", ctx.Process.Id, ctx.Thread.Id);
         return 0;
     }
 
@@ -644,7 +805,7 @@ public static class SystemApis
     private static ulong OutputDebugStringA(ApiCallContext ctx)
     {
         var text = ctx.Arg(0) == 0 ? null : ctx.ReadAnsiString(ctx.Arg(0));
-        ctx.Runtime.Trace.Emit(TraceKind.Api, $"OutputDebugStringA: {text}", ctx.Process.Id, ctx.Thread.Id);
+        ctx.Runtime.Trace.Emit(TraceKind.Api, $"OutputDebugStringA: {text} caller=0x{ctx.ReturnAddress:X16}", ctx.Process.Id, ctx.Thread.Id);
         return 0;
     }
 
@@ -723,6 +884,44 @@ public static class SystemApis
     private static ulong GetSystemDirectoryW(ApiCallContext ctx) =>
         WriteUtf16(ctx, ctx.Arg(0), (int)Math.Min(ctx.Arg32(1), int.MaxValue), "C:\\Windows\\System32");
 
+    /// <summary>
+    /// Power information queries.  The logon stack probes system power/battery information while
+    /// it prepares the logon UI; returning a zeroed, successful answer keeps it on the normal
+    /// desktop path instead of failing its startup sequence.
+    /// </summary>
+    /// <summary>
+    /// winlogon registers the "lock console on wake" power setting right after <c>ToInitialize</c>
+    /// and treats a failure as fatal (WinMain then skips the logon state machine and tears the
+    /// session down).  The virtual session never suspends, so no notification can ever arrive:
+    /// report success and hand back a dummy registration handle for the unregister call.
+    /// </summary>
+    [VirtualApi("powrprof.dll", "PowerSettingRegisterNotification", ApiCategory.System)]
+    [VirtualApi("api-ms-win-power-setting-l1-1-0.dll", "PowerSettingRegisterNotification", ApiCategory.System)]
+    private static ulong PowerSettingRegisterNotification(ApiCallContext ctx)
+    {
+        if (ctx.Arg(3) != 0 && ctx.Memory.IsWritable(ctx.Arg(3), 8)) ctx.Write(ctx.Arg(3), 0x504F5752u);
+        ctx.Runtime.Trace.Info($"PowerSettingRegisterNotification(flags=0x{ctx.Arg32(1):X}) accepted; virtual session never suspends",
+            ctx.Process.Id, ctx.Thread.Id);
+        return 0;
+    }
+
+    [VirtualApi("powrprof.dll", "PowerSettingUnregisterNotification", ApiCategory.System)]
+    [VirtualApi("api-ms-win-power-setting-l1-1-0.dll", "PowerSettingUnregisterNotification", ApiCategory.System)]
+    private static ulong PowerSettingUnregisterNotification(ApiCallContext ctx) => 0;
+
+    [VirtualApi("ntdll.dll", "NtPowerInformation", ApiCategory.System, "ntdll!ZwPowerInformation")]
+    private static ulong NtPowerInformation(ApiCallContext ctx)
+    {
+        var level = ctx.Arg32(0);
+        var output = ctx.Arg(3);
+        var outputLength = (int)Math.Min(ctx.Arg32(4), 0x1000);
+        if (output != 0 && outputLength > 0 && ctx.Memory.IsWritable(output, (ulong)outputLength))
+            ctx.WriteBytes(output, new byte[outputLength]);
+        if (ctx.Runtime.Options.MatchesTraceCommand(ctx.Process))
+            ctx.Runtime.Trace.Info($"NtPowerInformation: level={level}, outputLength={outputLength}", ctx.Process.Id, ctx.Thread.Id);
+        return NtStatus.Success;
+    }
+
     // --- library / module loading --------------------------------------------------
     [VirtualApi("kernel32.dll", "GetModuleHandleW", ApiCategory.Library)]
     private static ulong GetModuleHandleW(ApiCallContext ctx) =>
@@ -760,16 +959,22 @@ public static class SystemApis
         name = ctx.Runtime.ResolveLibraryName(name);
         var managed = ctx.Process.FindModuleByName(name);
         if (managed is not null) return managed.BaseAddress;
+        ctx.Runtime.Trace.Info($"GetModuleHandle: module '{name}' is not loaded; probing host", ctx.Process.Id, ctx.Thread.Id);
         if (ctx.Runtime.Options.WindowsInstallationRoot is not null || ctx.Runtime.FindImportedLibrary(name) is not null || ctx.Runtime.IsDllRedirectPath(name) ||
             (ctx.Runtime.Apis.IsPartiallyImagined(name) &&
                 (!ImaginedRuntime.IsHostSystemModule(name) ||
                     ApiRegistry.NormalizeModule(name) is "msvcrt" or "ucrtbase")))
         {
+            ctx.Runtime.Trace.Info($"GetModuleHandle: module '{name}' not found (virtual installation)", ctx.Process.Id, ctx.Thread.Id);
             ctx.SetLastError(126);
             return 0;
         }
         var handle = ctx.Runtime.NativeApis.GetModuleHandle(name);
-        if (handle == IntPtr.Zero) ctx.SetLastError(126);
+        if (handle == IntPtr.Zero)
+        {
+            ctx.Runtime.Trace.Info($"GetModuleHandle: module '{name}' not found (host)", ctx.Process.Id, ctx.Thread.Id);
+            ctx.SetLastError(126);
+        }
         return (ulong)(long)handle;
     }
 
@@ -794,9 +999,17 @@ public static class SystemApis
 
     private static ulong ResolveProcedureAddress(ApiCallContext ctx, ulong module, ulong namePtr, string? exportName = null)
     {
-        var address = exportName is null && namePtr < 0x1_0000
+        var requested = exportName ?? (module != 0 && namePtr >= 0x1_0000 ? ctx.ReadAnsiString(namePtr) : null);
+        var address = namePtr < 0x1_0000 && exportName is null
             ? ctx.Runtime.ResolveExport(ctx.Process, module, null, (ushort)namePtr)
-            : ctx.Runtime.ResolveExport(ctx.Process, module, exportName ?? ctx.ReadAnsiString(namePtr));
+            : ctx.Runtime.ResolveExport(ctx.Process, module, requested);
+        if (requested is not null && ctx.Runtime.Options.MatchesTraceCommand(ctx.Process))
+            ctx.Runtime.Trace.Info($"GetProcAddress: module=0x{module:X}, name={requested}, address=0x{address:X}",
+                ctx.Process.Id, ctx.Thread.Id);
+        else if (requested is not null && requested.StartsWith("Lsa", StringComparison.Ordinal) &&
+            (requested.Contains("Policy", StringComparison.Ordinal) || requested.Contains("Lookup", StringComparison.Ordinal)))
+            ctx.Runtime.Trace.Info($"GetProcAddress: module=0x{module:X}, name={requested}, address=0x{address:X}",
+                ctx.Process.Id, ctx.Thread.Id);
         if (address == 0) ctx.SetLastError(127);
         return address;
     }
@@ -865,6 +1078,57 @@ public static class SystemApis
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "LoadStringW", SetLastError = true)]
     private static extern int NativeLoadStringW(nint module, uint id, nint buffer, int capacity);
+
+    /// <summary>
+    /// Resource lookup is forwarded to the host with the guest module loaded as a data file.  The
+    /// guest kernel32 walks the resource directory of a module that this runtime mapped by hand,
+    /// and its MUI fallback (ConsoleLogon loads its strings from <c>zh-CN\ConsoleLogon.dll.mui</c>)
+    /// depends on the guest loader's module list, which does not contain that mapping.
+    /// </summary>
+    private static nint ResourceModuleFor(ApiCallContext ctx, ulong handle)
+    {
+        var mapped = handle == 0 ? ctx.Process.Image : ctx.Process.FindModule(handle);
+        return mapped?.Image.Path is { } path ? LoadResourceModule(path) : (nint)(long)handle;
+    }
+
+    [VirtualApi("kernel32.dll", "FindResourceExW", ApiCategory.Library)]
+    private static ulong FindResourceExW(ApiCallContext ctx) => (ulong)(long)NativeFindResourceExW(
+        ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1), (nint)(long)ctx.Arg(2), (ushort)ctx.Arg32(3));
+
+    [VirtualApi("kernel32.dll", "FindResourceW", ApiCategory.Library)]
+    private static ulong FindResourceW(ApiCallContext ctx) => (ulong)(long)NativeFindResourceW(
+        ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1), (nint)(long)ctx.Arg(2));
+
+    [VirtualApi("kernel32.dll", "LoadResource", ApiCategory.Library)]
+    private static ulong LoadResource(ApiCallContext ctx) =>
+        (ulong)(long)NativeLoadResource(ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1));
+
+    [VirtualApi("kernel32.dll", "LockResource", ApiCategory.Library)]
+    private static ulong LockResource(ApiCallContext ctx) => (ulong)(long)NativeLockResource((nint)(long)ctx.Arg(0));
+
+    [VirtualApi("kernel32.dll", "SizeofResource", ApiCategory.Library)]
+    private static ulong SizeofResource(ApiCallContext ctx) =>
+        NativeSizeofResource(ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1));
+
+    [VirtualApi("kernel32.dll", "FreeResource", ApiCategory.Library)]
+    private static ulong FreeResource(ApiCallContext ctx) => 0;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "FindResourceExW",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern nint NativeFindResourceExW(nint module, nint type, nint name, ushort language);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "FindResourceW",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern nint NativeFindResourceW(nint module, nint name, nint type);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "LoadResource", SetLastError = true)]
+    private static extern nint NativeLoadResource(nint module, nint info);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "LockResource", SetLastError = true)]
+    private static extern nint NativeLockResource(nint data);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "SizeofResource", SetLastError = true)]
+    private static extern uint NativeSizeofResource(nint module, nint info);
 
     private static int MarshalGetLastError() =>
         (int)System.Runtime.InteropServices.Marshal.GetLastWin32Error();
@@ -937,12 +1201,30 @@ public static class SystemApis
     {
         if (ctx.Arg(2) == 0 || ctx.Arg(3) == 0) return NtStatus.InvalidParameter;
         ctx.Write(ctx.Arg(3), 0UL);
-        if (ctx.Arg(1) != 0 && ctx.Read<uint>(ctx.Arg(1)) != 0) return NtStatus.NotSupported;
-        if (ctx.Arg(0) != 0) return NtStatus.NotSupported;
+        // kernelbase's LoadLibraryExW always passes a characteristics pointer (and may pass a
+        // search path) and treats STATUS_NOT_SUPPORTED from LdrLoadDll as a critical failure that
+        // it answers with RaiseFailFastException.  Neither field changes which module to map for
+        // our loader, so keep loading normally instead of rejecting the call.
+        if (ctx.Arg(1) != 0 && ctx.Read<uint>(ctx.Arg(1)) != 0)
+            ctx.Runtime.Trace.Info($"LdrLoadDll: DllCharacteristics=0x{ctx.Read<uint>(ctx.Arg(1)):X8} ignored",
+                ctx.Process.Id, ctx.Thread.Id);
         var length = ctx.Read<ushort>(ctx.Arg(2));
         var buffer = ctx.Read<ulong>(ctx.Arg(2) + 8);
         if ((length & 1) != 0 || length == 0 || buffer == 0) return NtStatus.InvalidParameter;
-        var module = LoadLibrary(ctx, System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(buffer, length)));
+        var name = System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(buffer, length));
+        if (ctx.Arg(0) != 0)
+        {
+            // DllPath overrides the search path; the plain module name still resolves through the
+            // installation's standard directories, so ignore the override.
+            var searchLength = ctx.Read<ushort>(ctx.Arg(0));
+            var searchBuffer = ctx.Read<ulong>(ctx.Arg(0) + 8);
+            var search = searchLength is > 0 and < 1024 && searchBuffer != 0
+                ? System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(searchBuffer, searchLength))
+                : "";
+            ctx.Runtime.Trace.Info($"LdrLoadDll: search path '{search}' ignored for module '{name}'",
+                ctx.Process.Id, ctx.Thread.Id);
+        }
+        var module = LoadLibrary(ctx, name);
         var error = ctx.LastError;
         ctx.Write(ctx.Arg(3), module);
         return module != 0 ? NtStatus.Success : error switch
@@ -969,11 +1251,31 @@ public static class SystemApis
 
     private static ulong LoadLibrary(ApiCallContext ctx, string? name)
     {
+        var result = LoadLibraryCore(ctx, name);
+        if (ctx.Runtime.Options.MatchesTraceCommand(ctx.Process))
+            ctx.Runtime.Trace.Info($"LoadLibrary('{name}') -> 0x{result:X}, lastError={ctx.LastError}",
+                ctx.Process.Id, ctx.Thread.Id);
+        return result;
+    }
+
+    private static ulong LoadLibraryCore(ApiCallContext ctx, string? name)
+    {
         if (string.IsNullOrEmpty(name)) return 0;
+        if (VirtualImagePolicy.IsMissingModule(name))
+        {
+            ctx.Runtime.Trace.Info($"LoadLibrary('{name}') presented as missing so the guest takes its non-WinRT fallback",
+                ctx.Process.Id, ctx.Thread.Id);
+            ctx.SetLastError(126); // ERROR_MOD_NOT_FOUND
+            return 0;
+        }
         name = ctx.Runtime.ResolveLibraryName(name, ctx.Process.FindModule(ctx.ReturnAddress)?.Image.Path);
         if (ctx.Process.FindModuleByName(name) is { } existing) return existing.BaseAddress;
         if (ctx.Runtime.Options.PreferHostSystemDlls && ctx.Runtime.Options.AllowNativeForwarding &&
             ctx.Runtime.Options.ImportPolicy != ImportPolicy.ManagedOnly && ImaginedRuntime.IsHostSystemModule(name) &&
+            // A partially imagined module must stay guest-mapped: its redirected export entries are
+            // the only thing that routes calls (including internal and delay-loaded ones) to the
+            // managed implementation.  Loading the host copy would silently bypass them.
+            !ctx.Runtime.Apis.IsPartiallyImagined(name) &&
             ApiRegistry.NormalizeModule(name) is not ("msvcrt" or "ucrtbase"))
         {
             var hostModule = ctx.Runtime.NativeApis.GetModuleHandle(name);
@@ -1034,7 +1336,16 @@ public static class SystemApis
         var mapped = ctx.Process.FindModule(ctx.Arg(0));
         if (mapped is not null)
         {
-            ctx.Runtime.Trace.Emit(TraceKind.Image, $"FreeLibrary({mapped.Image.FileName}) ignored; modules live for the process lifetime", ctx.Process.Id, ctx.Thread.Id);
+            // Diagnostic: LogonUI unloads the logon controller at a very specific point; the guest
+            // stack shows whether that is the clean hand-off or an error path.
+            var frames = new System.Text.StringBuilder();
+            for (var i = 0; i < 12 && ctx.ReturnAddressSlot != 0; i++)
+            {
+                try { frames.Append(' ').Append(ctx.Process.DescribeAddress(ctx.Memory.Read<ulong>(ctx.ReturnAddressSlot + (ulong)i * 8))); }
+                catch { break; }
+            }
+            ctx.Runtime.Trace.Emit(TraceKind.Image, $"FreeLibrary({mapped.Image.FileName}) ignored; modules live for the process lifetime; " +
+                $"caller={ctx.Process.DescribeAddress(ctx.ReturnAddress)}; stack:{frames}", ctx.Process.Id, ctx.Thread.Id);
             return 1;
         }
         return 1;
