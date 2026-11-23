@@ -59,7 +59,7 @@ public static class NetApis
         return NerrSuccess;
     }
 
-    private static ulong AllocateBlock(ApiCallContext c, int size)
+    internal static ulong AllocateBlock(ApiCallContext c, int size)
     {
         var rounded = (size + 15) & ~15;
         if (!c.Runtime.Memory.PrepareHostAllocation((ulong)rounded)) return 0;

@@ -6,7 +6,7 @@ public static class CrtJumpApis
 {
     // Save the caller's Win64 _JUMP_BUFFER before a managed transition can change its context.
     [PartiallyImaginedApi("api-ms-win-crt-private-l1-1-0.dll", "__intrinsic_setjmp", ApiCategory.Process,
-        "ucrtbase!__intrinsic_setjmp", EntryStub = new byte[]
+        "ucrtbase!__intrinsic_setjmp", "msvcrt!_setjmp", EntryStub = new byte[]
         {
             0x48, 0x89, 0x11,                         // mov [rcx], rdx (Frame)
             0x48, 0x89, 0x59, 0x08,                   // mov [rcx+8], rbx
@@ -41,7 +41,7 @@ public static class CrtJumpApis
     // Restore the Win64 context saved by SetJmp and return from the original setjmp call.
     // RCX = _JUMP_BUFFER, EDX = value (longjmp returns 1 when asked to return 0).
     [PartiallyImaginedApi("api-ms-win-crt-private-l1-1-0.dll", "longjmp", ApiCategory.Process,
-        "ucrtbase!longjmp", EntryStub = new byte[]
+        "ucrtbase!longjmp", "msvcrt!longjmp", EntryStub = new byte[]
         {
             0x41, 0x89, 0xD2,                         // mov r10d, edx (return value)
             0x48, 0x8B, 0x11,                         // mov rdx, [rcx] (Frame)

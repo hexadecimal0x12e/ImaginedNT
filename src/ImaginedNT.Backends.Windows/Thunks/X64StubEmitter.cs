@@ -147,7 +147,7 @@ public static class X64StubEmitter
         return c.ToArray();
     }
 
-    public static byte[] EmitGuestExceptionHandler(ulong landingAddress, ulong unwindAddress, ulong imageRanges)
+    public static byte[] EmitGuestExceptionHandler(ulong landingAddress, ulong imageRanges)
     {
         var c = new CodeWriter(224);
         c.Raw(0x48, 0x83, 0xEC, 0x38);                   // sub rsp, 0x38
@@ -179,14 +179,15 @@ public static class X64StubEmitter
         var noOutput = c.RelativeJump(0x0F, 0x84);
         c.Raw(0x8B, 0x01, 0x41, 0x89, 0x02);             // record exception code
         c.Raw(0x48, 0x8B, 0x41, 0x10, 0x49, 0x89, 0x42, 0x08); // record exception address
-        c.Raw(0x49, 0x8B, 0x41, 0x28, 0x48, 0x89, 0x44, 0x24, 0x20); // context = DispatcherContext.ContextRecord
-        c.Raw(0x49, 0x8B, 0x41, 0x40, 0x48, 0x89, 0x44, 0x24, 0x28); // history = DispatcherContext.HistoryTable
-        c.Raw(0x49, 0x89, 0xC8, 0x48, 0x89, 0xD1);       // r8 = exception record; rcx = establisher frame
-        c.Raw(0x48, 0xBA);
-        c.U64(landingAddress);                           // rdx = launcher epilogue
-        c.Raw(0x45, 0x31, 0xC9, 0x48, 0xB8);             // r9 = return value (0)
-        c.U64(unwindAddress);
-        c.Raw(0xFF, 0xD0, 0xCC);                         // RtlUnwindEx does not return here
+        // A guest fault ends its virtual process, so resume at the launcher epilogue without
+        // unwinding guest frames through the host runtime.
+        c.Raw(0x48, 0xB8);
+        c.U64(landingAddress);
+        c.Raw(0x49, 0x89, 0x80, 0xF8, 0x00, 0x00, 0x00); // ContextRecord.Rip = launcher epilogue
+        c.Raw(0x49, 0x89, 0x90, 0x98, 0x00, 0x00, 0x00); // ContextRecord.Rsp = establisher frame
+        c.Raw(0x49, 0xC7, 0x80, 0x78, 0x00, 0x00, 0x00, 0, 0, 0, 0); // ContextRecord.Rax = 0
+        c.Raw(0x83, 0x61, 0x04, 0xFE);                 // permit resuming after a fatal guest exception
+        c.Raw(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x38, 0xC3); // ExceptionContinueExecution
         foreach (var branch in new[] { unwinding, other, exhausted, noOutput }) c.PatchRelative(branch, c.Length);
         c.Raw(0xB8, 1, 0, 0, 0, 0x48, 0x83, 0xC4, 0x38, 0xC3); // ExceptionContinueSearch
         return c.ToArray();

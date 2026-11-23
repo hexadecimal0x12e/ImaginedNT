@@ -150,9 +150,13 @@ public static class EtwApis
     {
         if (!c.Memory.IsReadable(c.Arg(3), 2)) return 87;
         var text = c.ReadUnicodeString(c.Arg(3));
-        if (!c.Runtime.Etw.IsProviderRegistered(c.Arg(0), c.Process.Id)) return 6;
-        c.Runtime.Etw.Write(c.Arg(0), c.Process.Id, c.Thread.Id, c.Thread.EtwActivityId, Guid.Empty, 0, 0, (byte)c.Arg32(1), 0, 0,
-            c.Arg(2), System.Text.Encoding.Unicode.GetBytes(text + "\0"), headerFlags: 0x44);
+        var handle = c.Arg(0);
+        if (!c.Runtime.Etw.IsProviderRegistered(handle, c.Process.Id)) return 6;
+        var level = (byte)c.Arg32(1);
+        var keyword = c.Arg(2);
+        if (!c.Runtime.Etw.ShouldCollect(handle, c.Process.Id, level, keyword)) return 0;
+        c.Runtime.Etw.Write(handle, c.Process.Id, c.Thread.Id, c.Thread.EtwActivityId, Guid.Empty, 0, 0, level, 0, 0,
+            keyword, System.Text.Encoding.Unicode.GetBytes(text + "\0"), headerFlags: 0x44);
         return 0;
     }
 
@@ -161,9 +165,11 @@ public static class EtwApis
     {
         if (!c.Memory.IsReadable(descriptor, 16) || count > 128 || (count != 0 && !c.Memory.IsReadable(data, count * 16UL))) return 87;
         if (!c.Runtime.Etw.IsProviderRegistered(handle, c.Process.Id)) return 6;
-        var payload = new List<byte>();
+        var level = c.Read<byte>(descriptor + 4);
+        var keyword = c.Read<ulong>(descriptor + 8);
+        var payload = c.Runtime.Etw.ShouldCollect(handle, c.Process.Id, level, keyword) ? new List<byte>() : null;
         byte[]? eventMetadata = null, providerTraits = null;
-        var useTypes = c.Runtime.Etw.UsesDescriptorType(handle, c.Process.Id);
+        var useTypes = payload is not null && c.Runtime.Etw.UsesDescriptorType(handle, c.Process.Id);
         var totalLength = 0L;
         for (var i = 0; i < count; i++)
         {
@@ -171,6 +177,7 @@ public static class EtwApis
             var address = c.Read<ulong>(item);
             var length = c.Read<uint>(item + 8);
             if (length > 0x10000 || (totalLength += length) > 0xFFFF || (length != 0 && !c.Memory.IsReadable(address, length))) return 13;
+            if (payload is null) continue;
             byte[] bytes = length == 0 ? [] : c.ReadBytes(address, (int)length);
             var type = useTypes ? c.Read<byte>(item + 12) : (byte)0;
             if (type == 1) eventMetadata = bytes;
@@ -179,17 +186,16 @@ public static class EtwApis
         }
         var eventId = c.Read<ushort>(descriptor);
         var version = c.Read<byte>(descriptor + 2);
-        var level = c.Read<byte>(descriptor + 4);
         var opcode = c.Read<byte>(descriptor + 5);
         var task = c.Read<ushort>(descriptor + 6);
-        var keyword = c.Read<ulong>(descriptor + 8);
         if ((activityId != 0 && !c.Memory.IsReadable(activityId, 16)) ||
             (relatedActivityId != 0 && !c.Memory.IsReadable(relatedActivityId, 16))) return 87;
+        if (payload is null) return 0;
         var activity = activityId == 0 ? c.Thread.EtwActivityId : new Guid(c.ReadBytes(activityId, 16));
         var related = relatedActivityId == 0 ? Guid.Empty : new Guid(c.ReadBytes(relatedActivityId, 16));
         var success = c.Runtime.Etw.Write(handle, c.Process.Id, c.Thread.Id, activity, related, eventId, version,
             level, opcode, task, keyword, payload.ToArray(), c.Read<byte>(descriptor + 3), eventMetadata, providerTraits, eventProperty: eventProperty);
-        if (success) c.Runtime.Trace.Emit(TraceKind.Api,
+        if (success && c.Runtime.Trace.VerboseMode) c.Runtime.Trace.Emit(TraceKind.Api,
             $"ETW event: id={eventId}, level={level}, opcode={opcode}, task={task}, bytes={payload.Count}, " +
             $"descriptor={c.Process.DescribeAddress(descriptor)}, caller={c.Process.DescribeAddress(c.ReturnAddress)}, " +
             $"payload={Convert.ToHexString(payload.ToArray(), 0, Math.Min(64, payload.Count))}",

@@ -13,26 +13,22 @@
         <TitleBar x:Name="AppTitleBar" Title="ImaginedNT 虚拟 Windows 会话"/>
         <Grid Grid.Row="1" Margin="0,-8,0,0">
             <controls:DwmCompositor x:Name="Compositor" />
-            <Grid x:Name="ConsolePanel" Background="#FF101010" Visibility="Collapsed" RowSpacing="8" Padding="12">
-                <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                <ScrollViewer x:Name="ConsoleScroll" VerticalScrollBarVisibility="Auto">
-                    <TextBlock x:Name="ConsoleOutput" FontFamily="Consolas" FontSize="14" Foreground="#FFE6E6E6" TextWrapping="Wrap" />
-                </ScrollViewer>
-                <TextBox x:Name="ConsoleInput" Grid.Row="1" PlaceholderText="输入命令并按 Enter" FontFamily="Consolas" KeyDown="OnConsoleInputKeyDown" />
-            </Grid>
-            <Border x:Name="BootAnimationPanel" Visibility="Visible" Background="Black">
-                <Grid HorizontalAlignment="Center">
+            <Border x:Name="BootAnimationPanel" Visibility="Visible" Background="#FF000000">
+                <Grid>
                     <Grid.RowDefinitions>
-                        <RowDefinition Height="3*"/>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="1.5*"/>
-                        <RowDefinition Height="0.5*"/>
-                        <RowDefinition Height="0.1*"/>
-                        <RowDefinition Height="2*"/>
+                        <RowDefinition Height="28*" />
+                        <RowDefinition Height="20*" />
+                        <RowDefinition Height="20*" />
+                        <RowDefinition Height="20*" />
+                        <RowDefinition Height="12*" />
                     </Grid.RowDefinitions>
-                    <Image Source="/Assets/Square150x150Logo.png" Grid.Row="1"  />
-                    <ProgressRing x:Name="BootProgressRing" Grid.Row="3" Foreground="White" IsActive="False" />
-                    <TextBlock x:Name="BootMessageTextBlock" Text="" Grid.Row="5"  FontSize="24"/>
+                    <Image Grid.Row="1" Source="/Assets/logo.png" Width="76" Height="76"
+                           HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" />
+                    <ProgressRing x:Name="BootProgressRing" Grid.Row="3" Width="24" Height="24" Foreground="White"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" IsActive="False" />
+                    <TextBlock x:Name="BootMessageTextBlock" Grid.Row="4" Text="" FontSize="14" Foreground="#FFF2F2F2"
+                               HorizontalAlignment="Center" VerticalAlignment="Top" HorizontalTextAlignment="Center"
+                               TextWrapping="Wrap" MaxWidth="420" />
                 </Grid>
             </Border>
         </Grid>
@@ -42,52 +38,63 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <StackPanel Orientation="Horizontal" Grid.Column="0">
-                <TextBlock x:Name="ErrorText" VerticalAlignment="Center" Foreground="Tomato" TextWrapping="Wrap" Margin="4,0" />
-                <TextBlock x:Name="SessionStatus" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="4,0" />
-                <TextBlock x:Name="DesktopTitle" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"  Margin="4,0" />
-            </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                <ComboBox x:Name="SessionSelector" MinWidth="180" PlaceholderText="正在初始化会话…" SelectionChanged="OnSessionSelected" />
-                <Button x:Name="RuntimeButton" Content="启动运行时" Click="OnRuntimeClicked" />
-                <Button x:Name="BroadcastButton" Content="全局消息" IsEnabled="False">
+                <Button x:Name="MoreOptionFlyoutButton" Margin="0,0,4,0">
+                    <Button.Content>
+                        <FontIcon Glyph="&#xE712;" />
+                    </Button.Content>
                     <Button.Flyout>
-                        <Flyout x:Name="MessageFlyout" Placement="BottomEdgeAlignedRight">
-                            <StackPanel Width="320" Spacing="12">
-                                <TextBlock Text="向所有来宾窗口（包括子窗口）投递消息。可选择常用消息，或输入十进制、0x 十六进制消息 ID。" TextWrapping="Wrap" />
-                                <ComboBox x:Name="MessageInput" Header="消息 ID（uint32）" IsEditable="True" IsTextSearchEnabled="False" SelectedIndex="0" HorizontalAlignment="Stretch">
-                                    <ComboBoxItem Content="WM_NULL (0x0000)" Tag="0x0000" />
-                                    <ComboBoxItem Content="WM_MOVE (0x0003)" Tag="0x0003" />
-                                    <ComboBoxItem Content="WM_SIZE (0x0005)" Tag="0x0005" />
-                                    <ComboBoxItem Content="WM_ACTIVATE (0x0006)" Tag="0x0006" />
-                                    <ComboBoxItem Content="WM_SETFOCUS (0x0007)" Tag="0x0007" />
-                                    <ComboBoxItem Content="WM_KILLFOCUS (0x0008)" Tag="0x0008" />
-                                    <ComboBoxItem Content="WM_ENABLE (0x000A)" Tag="0x000A" />
-                                    <ComboBoxItem Content="WM_PAINT (0x000F)" Tag="0x000F" />
-                                    <ComboBoxItem Content="WM_CLOSE (0x0010)" Tag="0x0010" />
-                                    <ComboBoxItem Content="WM_SHOWWINDOW (0x0018)" Tag="0x0018" />
-                                    <ComboBoxItem Content="WM_KEYDOWN (0x0100)" Tag="0x0100" />
-                                    <ComboBoxItem Content="WM_KEYUP (0x0101)" Tag="0x0101" />
-                                    <ComboBoxItem Content="WM_CHAR (0x0102)" Tag="0x0102" />
-                                    <ComboBoxItem Content="WM_COMMAND (0x0111)" Tag="0x0111" />
-                                    <ComboBoxItem Content="WM_SYSCOMMAND (0x0112)" Tag="0x0112" />
-                                    <ComboBoxItem Content="WM_TIMER (0x0113)" Tag="0x0113" />
-                                    <ComboBoxItem Content="WM_MOUSEMOVE (0x0200)" Tag="0x0200" />
-                                    <ComboBoxItem Content="WM_LBUTTONDOWN (0x0201)" Tag="0x0201" />
-                                    <ComboBoxItem Content="WM_LBUTTONUP (0x0202)" Tag="0x0202" />
-                                    <ComboBoxItem Content="WM_RBUTTONDOWN (0x0204)" Tag="0x0204" />
-                                    <ComboBoxItem Content="WM_RBUTTONUP (0x0205)" Tag="0x0205" />
-                                    <ComboBoxItem Content="WM_USER (0x0400)" Tag="0x0400" />
-                                    <ComboBoxItem Content="WM_APP (0x8000)" Tag="0x8000" />
-                                </ComboBox>
-                                <TextBox x:Name="WParamInput" Header="wParam（64 位）" Text="0" />
-                                <TextBox x:Name="LParamInput" Header="lParam（64 位）" Text="0" />
-                                <TextBlock x:Name="MessageResult" TextWrapping="Wrap" />
-                                <Button Content="发送到所有窗口" Click="OnBroadcastClicked" />
+                        <Flyout>
+                            <StackPanel Orientation="Vertical"   Spacing="8">
+                                <TextBlock x:Name="SessionStatus" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="4,0" />
+                                <TextBlock x:Name="DesktopTitle" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"  Margin="4,0" />
+                                <ComboBox x:Name="SessionSelector" MinWidth="180" PlaceholderText="正在初始化会话…" SelectionChanged="OnSessionSelected" />
+                                <Button x:Name="SystemConsoleButton" Content="新建命令提示符" Click="OnSystemConsole" Visibility="Collapsed" IsEnabled="False" />
+                                <Button x:Name="BroadcastButton" Content="全局消息" IsEnabled="False">
+                                    <Button.Flyout>
+                                        <Flyout x:Name="MessageFlyout" Placement="BottomEdgeAlignedRight">
+                                            <StackPanel Width="320" Spacing="12">
+                                                <TextBlock Text="向所有来宾窗口（包括子窗口）投递消息。可选择常用消息，或输入十进制、0x 十六进制消息 ID。" TextWrapping="Wrap" />
+                                                <ComboBox x:Name="MessageInput" Header="消息 ID（uint32）" IsEditable="True" IsTextSearchEnabled="False" SelectedIndex="0" HorizontalAlignment="Stretch">
+                                                    <ComboBoxItem Content="WM_NULL (0x0000)" Tag="0x0000" />
+                                                    <ComboBoxItem Content="WM_MOVE (0x0003)" Tag="0x0003" />
+                                                    <ComboBoxItem Content="WM_SIZE (0x0005)" Tag="0x0005" />
+                                                    <ComboBoxItem Content="WM_ACTIVATE (0x0006)" Tag="0x0006" />
+                                                    <ComboBoxItem Content="WM_SETFOCUS (0x0007)" Tag="0x0007" />
+                                                    <ComboBoxItem Content="WM_KILLFOCUS (0x0008)" Tag="0x0008" />
+                                                    <ComboBoxItem Content="WM_ENABLE (0x000A)" Tag="0x000A" />
+                                                    <ComboBoxItem Content="WM_PAINT (0x000F)" Tag="0x000F" />
+                                                    <ComboBoxItem Content="WM_CLOSE (0x0010)" Tag="0x0010" />
+                                                    <ComboBoxItem Content="WM_SHOWWINDOW (0x0018)" Tag="0x0018" />
+                                                    <ComboBoxItem Content="WM_KEYDOWN (0x0100)" Tag="0x0100" />
+                                                    <ComboBoxItem Content="WM_KEYUP (0x0101)" Tag="0x0101" />
+                                                    <ComboBoxItem Content="WM_CHAR (0x0102)" Tag="0x0102" />
+                                                    <ComboBoxItem Content="WM_COMMAND (0x0111)" Tag="0x0111" />
+                                                    <ComboBoxItem Content="WM_SYSCOMMAND (0x0112)" Tag="0x0112" />
+                                                    <ComboBoxItem Content="WM_TIMER (0x0113)" Tag="0x0113" />
+                                                    <ComboBoxItem Content="WM_MOUSEMOVE (0x0200)" Tag="0x0200" />
+                                                    <ComboBoxItem Content="WM_LBUTTONDOWN (0x0201)" Tag="0x0201" />
+                                                    <ComboBoxItem Content="WM_LBUTTONUP (0x0202)" Tag="0x0202" />
+                                                    <ComboBoxItem Content="WM_RBUTTONDOWN (0x0204)" Tag="0x0204" />
+                                                    <ComboBoxItem Content="WM_RBUTTONUP (0x0205)" Tag="0x0205" />
+                                                    <ComboBoxItem Content="WM_USER (0x0400)" Tag="0x0400" />
+                                                    <ComboBoxItem Content="WM_APP (0x8000)" Tag="0x8000" />
+                                                </ComboBox>
+                                                <TextBox x:Name="WParamInput" Header="wParam（64 位）" Text="0" />
+                                                <TextBox x:Name="LParamInput" Header="lParam（64 位）" Text="0" />
+                                                <TextBlock x:Name="MessageResult" TextWrapping="Wrap" />
+                                                <Button Content="发送到所有窗口" Click="OnBroadcastClicked" />
+                                            </StackPanel>
+                                        </Flyout>
+                                    </Button.Flyout>
+                                </Button>
                             </StackPanel>
                         </Flyout>
                     </Button.Flyout>
                 </Button>
-                <Button x:Name="ConsoleToggleButton" Content="显示桌面" Click="OnToggleConsole" Visibility="Collapsed" IsEnabled="False" />
+                <TextBlock x:Name="ErrorText" VerticalAlignment="Center" Foreground="Tomato" TextWrapping="Wrap" Margin="4,0" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                <Button x:Name="RuntimeButton" Content="启动运行时" Click="OnRuntimeClicked" />
                 <Button x:Name="SasButton" Content="发送 Ctrl+Alt+Del" Click="OnSendCtrlAltDelete" Visibility="Collapsed" />
             </StackPanel>
         </Grid>

@@ -14,15 +14,20 @@ public sealed class SandboxFileSystem
     private readonly TraceLog? _trace;
     private readonly int _pid;
     private readonly Func<AccessToken?>? _token;
+    private readonly string? _windowsConfig;
+    private readonly string? _registryOverlay;
     private readonly Dictionary<char, VirtualDrive> _drives = new();
 
     public SandboxFileSystem(string root, bool allowWrites = true, TraceLog? trace = null, int pid = 0,
-        IReadOnlyDictionary<char, VirtualDriveOptions>? drives = null, Func<AccessToken?>? token = null)
+        IReadOnlyDictionary<char, VirtualDriveOptions>? drives = null, Func<AccessToken?>? token = null,
+        string? windowsInstallation = null, string? registryOverlay = null)
     {
         AllowWrites = allowWrites;
         _trace = trace;
         _pid = pid;
         _token = token;
+        _windowsConfig = windowsInstallation is null ? null : Path.Combine(windowsInstallation, "Windows", "System32", "config");
+        _registryOverlay = registryOverlay;
         var mappings = new Dictionary<char, VirtualDriveOptions> { ['C'] = new(root) };
         if (drives is not null)
             foreach (var pair in drives)
@@ -92,7 +97,22 @@ public sealed class SandboxFileSystem
             _trace?.Emit(TraceKind.Security, $"blocked sandbox escape: '{ntPath}'", _pid);
             throw new NtFileException(NtStatus.AccessDenied, "path escapes mapped drive");
         }
+        DenyRegistryHiveFile(host);
         return (drive, host);
+    }
+
+    private void DenyRegistryHiveFile(string host)
+    {
+        if (_windowsConfig is null) return;
+        var name = Path.GetFileName(host).TrimEnd(' ', '.').Split('.', 2)[0];
+        if (!name.Equals("SAM", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("SYSTEM", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("SECURITY", StringComparison.OrdinalIgnoreCase)) return;
+        var parent = Path.GetDirectoryName(host);
+        if (string.Equals(parent, _windowsConfig, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(parent, Path.Combine(_windowsConfig, "RegBack"), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(parent, _registryOverlay, StringComparison.OrdinalIgnoreCase))
+            throw new NtFileException(NtStatus.AccessDenied, "system hive files are managed by the registry");
     }
 
     public string MapPath(string ntPath, string currentDirectory = "\\", FileOperation operation = FileOperation.Read) =>
@@ -207,7 +227,12 @@ public sealed class SandboxFileSystem
                 var status = TryResolveAccess(target, resolved.Drive.RootPath, operation, out result, depth + 1);
                 if (status != NtStatus.Success) return status;
             }
-            else result = (Path.GetFullPath(target), false);
+            else
+            {
+                var mapped = Path.GetFullPath(target);
+                DenyRegistryHiveFile(mapped);
+                result = (mapped, false);
+            }
         }
         if (excludedDirectory && HostFileSystem.FileExists(result.Path))
             return NtStatus.ObjectNameNotFound;

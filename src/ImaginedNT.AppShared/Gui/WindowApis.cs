@@ -337,6 +337,8 @@ public static class WindowApis
             case Win32.WM_NCLBUTTONUP:
                 return 0;
             case Win32.WM_CLOSE:
+                if (manager.GetWindowProcessId(handle) is var pid && pid != 0 &&
+                    pid == ctx.Process.Id) manager.NotifyWindowClosed(pid);
                 DestroyWindowCore(ctx, manager, handle);
                 return 0;
             case Win32.WM_SYSCOMMAND:
@@ -907,6 +909,8 @@ public static class WindowApis
     }
 
     [VirtualApi("user32.dll", "TranslateMessage", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "TranslateMessageEx", ApiCategory.Gui)]
+    // The compositor already queues character messages.
     private static ulong TranslateMessage(ApiCallContext ctx) => 0;
 
     [VirtualApi("user32.dll", "DispatchMessageW", ApiCategory.Gui)]
@@ -965,8 +969,9 @@ public static class WindowApis
         if (threadId == 0) return 0;
         var target = ctx.Runtime.Processes.Where(p => p.SessionId == ctx.Process.SessionId)
             .SelectMany(p => p.Threads).FirstOrDefault(t => t.Id == threadId);
+        target ??= ctx.Process.Threads.FirstOrDefault(t => t.NativeId == ctx.Arg32(0));
         if (target is null || target.Desktop != ctx.Thread.Desktop) { ctx.SetLastError(Win32Error.AccessDenied); return 0; }
-        return Manager(ctx).PostThreadMessage(threadId, ctx.Arg32(1), ctx.Arg(2),
+        return Manager(ctx).PostThreadMessage(target.Id, ctx.Arg32(1), ctx.Arg(2),
             unchecked((long)ctx.Arg(3))) ? 1UL : 0UL;
     }
 
@@ -1053,6 +1058,15 @@ public static class WindowApis
     [VirtualApi("user32.dll", "LoadIconA", ApiCategory.Gui)]
     private static ulong LoadIconA(ApiCallContext ctx) => IconHandle;
 
+    [VirtualApi("shell32.dll", "ExtractIconExW", ApiCategory.Gui)]
+    [VirtualApi("shell32.dll", "ExtractIconExA", ApiCategory.Gui)]
+    private static ulong ExtractIconEx(ApiCallContext ctx)
+    {
+        // Guest window chrome has no per-window icon.
+        ctx.SetLastError(Win32Error.NotSupported);
+        return uint.MaxValue;
+    }
+
     [VirtualApi("user32.dll", "LoadImageW", ApiCategory.Gui)]
     private static ulong LoadImageW(ApiCallContext ctx) => IconHandle;
 
@@ -1066,6 +1080,18 @@ public static class WindowApis
     private static ulong GetCursor(ApiCallContext ctx) => CursorHandle;
 
     // --- keyboard state ---------------------------------------------------------
+
+    [VirtualApi("user32.dll", "VkKeyScanW", ApiCategory.Gui)]
+    private static ulong VkKeyScan(ApiCallContext ctx) => unchecked((ushort)HostVkKeyScan((ushort)ctx.Arg32(0)));
+
+    [VirtualApi("user32.dll", "MapVirtualKeyW", ApiCategory.Gui)]
+    private static ulong MapVirtualKey(ApiCallContext ctx) => HostMapVirtualKey(ctx.Arg32(0), ctx.Arg32(1));
+
+    [DllImport("user32.dll", EntryPoint = "VkKeyScanW", ExactSpelling = true)]
+    private static extern short HostVkKeyScan(ushort character);
+
+    [DllImport("user32.dll", EntryPoint = "MapVirtualKeyW", ExactSpelling = true)]
+    private static extern uint HostMapVirtualKey(uint code, uint mapType);
 
     [VirtualApi("user32.dll", "GetKeyState", ApiCategory.Gui)]
     private static ulong GetKeyState(ApiCallContext ctx)

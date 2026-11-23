@@ -39,6 +39,25 @@ public static partial class FileApis
         CreateDisposition disposition, CreateOptions options, out ulong handle)
     {
         handle = 0;
+        path = path.TrimEnd('\0');
+        path = path.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals(@"\??\CONIN$", StringComparison.OrdinalIgnoreCase) ||
+            path.Equals(@"\\.\CONIN$", StringComparison.OrdinalIgnoreCase)
+                ? @"\Device\ConDrv\Input"
+                : path.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase) ||
+                  path.Equals(@"\??\CONOUT$", StringComparison.OrdinalIgnoreCase) ||
+                  path.Equals(@"\\.\CONOUT$", StringComparison.OrdinalIgnoreCase)
+                    ? @"\Device\ConDrv\Output" : path;
+        if (path.Equals(@"\Device\ConDrv", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(@"\Device\ConDrv\", StringComparison.OrdinalIgnoreCase))
+        {
+            if (disposition != CreateDisposition.Open) return NtStatus.InvalidDeviceRequest;
+            var device = ConsoleOutputBridge.OpenDevice(ctx.Process, path);
+            if (device is null) return NtStatus.ObjectNameNotFound;
+            handle = ctx.Handles.Create(device, desiredAccess, name: path);
+            device.Release();
+            return handle == 0 ? NtStatus.AccessDenied : NtStatus.Success;
+        }
         if (string.Equals(path, ConfigurationManagerFile.DevicePath, StringComparison.OrdinalIgnoreCase))
         {
             if (disposition != CreateDisposition.Open) return NtStatus.InvalidDeviceRequest;
@@ -89,8 +108,8 @@ public static partial class FileApis
             // "no console".  The seeded standard input lives at handle 0, so prefer a console
             // input handle that was created for an attached console when there is one.
             -10 => FindConsoleInput(ctx),
-            -11 => 1,
-            -12 => 2,
+            -11 => ctx.Handles.TryGet(1, out _) ? 1UL : 0,
+            -12 => ctx.Handles.TryGet(2, out _) ? 2UL : 0,
             _ => InvalidHandleValue
         };
     }
@@ -98,7 +117,8 @@ public static partial class FileApis
     private static ulong FindConsoleInput(ApiCallContext ctx)
     {
         foreach (var entry in ctx.Handles.Snapshot())
-            if (entry.Handle != 0 && entry.Object is ConsoleFileObject { CanRead: true }) return entry.Handle;
+            if (entry.Handle != 0 && entry.Object is FileObject { CanRead: true } file &&
+                file is (ConsoleFileObject or ConDrvFileObject)) return entry.Handle;
         return 0;
     }
 
@@ -136,7 +156,7 @@ public static partial class FileApis
                 $"GetFileType(0x{ctx.Arg(0):X}) {file.GetType().Name} native=0x{native:X} host={hostType}",
                 ctx.Process.Id, ctx.Thread.Id);
         if (native != 0) return hostType;
-        return file is ConsoleFileObject ? 2UL : file.IsDirectory ? 0UL : 1UL;
+        return file is ConsoleFileObject or ConDrvFileObject ? 2UL : file.IsDirectory ? 0UL : 1UL;
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetFileType")]
@@ -145,7 +165,7 @@ public static partial class FileApis
     [VirtualApi("kernel32.dll", "GetConsoleMode", ApiCategory.Console)]
     private static ulong GetConsoleMode(ApiCallContext ctx)
     {
-        if (!ctx.TryGetFile(ctx.Arg(0), out var file) || file is not ConsoleFileObject)
+        if (!ctx.TryGetFile(ctx.Arg(0), out var file) || file is not (ConsoleFileObject or ConDrvFileObject))
             return BoolResult(ctx, false, Win32Error.InvalidHandle);
         if (ctx.Arg(1) == 0) return BoolResult(ctx, false, Win32Error.InvalidParameter);
         ctx.Memory.Write(ctx.Arg(1), file.CanRead ? 0x1F7u : 0x3u);
@@ -156,16 +176,22 @@ public static partial class FileApis
     private static ulong WriteConsoleW(ApiCallContext ctx)
     {
         if (ctx.Arg(3) != 0) ctx.Write(ctx.Arg(3), 0u);
-        if (!ctx.TryGetFile(ctx.Arg(0), out var file) || file is not ConsoleFileObject || !file.CanWrite)
+        if (!ctx.TryGetFile(ctx.Arg(0), out var file) || file is not (ConsoleFileObject or ConDrvFileObject) || !file.CanWrite)
             return BoolResult(ctx, false, Win32Error.InvalidHandle);
         var count = ctx.Arg32(2);
         if (count > int.MaxValue / 2 || (count != 0 && ctx.Arg(1) == 0))
             return BoolResult(ctx, false, Win32Error.InvalidParameter);
-        var bytes = System.Text.Encoding.UTF8.GetBytes(
-            System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(ctx.Arg(1), (int)count * 2)));
+        var utf16 = ctx.ReadBytes(ctx.Arg(1), (int)count * 2);
         try
         {
-            if (!ConsoleOutputBridge.TryWrite(ctx.Process, bytes))
+            if (file is ConDrvFileObject device && device.WriteUnicode(ctx.Arg(0), utf16) is int written)
+            {
+                if (ctx.Arg(3) != 0) ctx.Write(ctx.Arg(3), (uint)(written / 2));
+                return utf16.Length == 0 || written != 0 ? 1UL : BoolResult(ctx, false, Win32Error.InvalidHandle);
+            }
+            var bytes = System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.Unicode.GetString(utf16));
+            if (file is ConDrvFileObject conDrv) conDrv.WriteForHandle(ctx.Arg(0), bytes);
+            else if (!ConsoleOutputBridge.TryWrite(ctx.Process, ctx.Arg(0), bytes))
             {
                 file.Write(bytes);
                 file.Flush();
@@ -237,7 +263,7 @@ public static partial class FileApis
         var length = (int)Math.Min(ctx.Arg32(2), 1 << 30);
         var buffer = new byte[length];
         int read;
-        try { read = file.Read(buffer); }
+        try { read = file is ConDrvFileObject conDrv ? conDrv.ReadForHandle(ctx.Arg(0), buffer) : file.Read(buffer); }
         catch (System.ComponentModel.Win32Exception ex)
         {
             if (ex.NativeErrorCode != Win32Error.BrokenPipe)
@@ -269,7 +295,8 @@ public static partial class FileApis
         var bytes = ctx.Memory.ReadBytes(ctx.Arg(1), length);
         try
         {
-            file.Write(bytes);
+            if (file is ConDrvFileObject conDrv) conDrv.WriteForHandle(ctx.Arg(0), bytes);
+            else file.Write(bytes);
             if (file is ConsoleFileObject) file.Flush();
         }
         catch (System.ComponentModel.Win32Exception ex)
@@ -1023,14 +1050,15 @@ public static partial class FileApis
             if (write)
             {
                 var bytes = ctx.Memory.ReadBytes(buffer, length);
-                file.Write(bytes);
+                if (file is ConDrvFileObject conDrv) conDrv.WriteForHandle(handle, bytes);
+                else file.Write(bytes);
                 if (file is ConsoleFileObject) file.Flush();
                 transferred = bytes.Length;
             }
             else
             {
                 var bytes = new byte[length];
-                transferred = file.Read(bytes);
+                transferred = file is ConDrvFileObject conDrv ? conDrv.ReadForHandle(handle, bytes) : file.Read(bytes);
                 if (transferred > 0) ctx.Memory.WriteBytes(buffer, bytes.AsSpan(0, transferred));
             }
 

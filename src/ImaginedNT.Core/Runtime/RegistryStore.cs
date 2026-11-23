@@ -3,7 +3,6 @@ using ImaginedNT.Core.Nt;
 using ImaginedNT.Core.Security;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
-using System.Security.Principal;
 using System.Text;
 
 namespace ImaginedNT.Core.Runtime;
@@ -119,6 +118,7 @@ internal sealed class RegistryStore
         catch (FileNotFoundException) { hive = source is null ? new(path, Path.GetFileName(name)) : RegistryHiveFile.Open(source, path); }
         catch (DirectoryNotFoundException) { hive = source is null ? new(path, Path.GetFileName(name)) : RegistryHiveFile.Open(source, path); }
         hive.IsSystemHive = name.Equals("SYSTEM", StringComparison.OrdinalIgnoreCase);
+        hive.IsSamHive = name.Equals("SAM", StringComparison.OrdinalIgnoreCase);
         _hives.Add(path, hive);
         return hive.Root;
     }
@@ -135,23 +135,6 @@ internal sealed class RegistryStore
     internal object Gate { get; } = new();
     internal event Action<RegistryKeyData, uint>? Changed;
     internal RegistryKeyData Root(uint handle) => _roots[handle];
-
-    internal (string Domain, uint Rid)? ReadImageAccount(string name)
-    {
-        lock (Gate)
-        {
-            if (_installation is null) return null;
-            var machine = Root(0x80000002);
-            var domain = Find(machine, @"SECURITY\Policy\PolAcDmS");
-            var user = Find(machine, @"SAM\SAM\Domains\Account\Users\Names\" + name);
-            if (domain?.Values.GetValueOrDefault("")?.Data is not { Length: 24 } sid ||
-                sid[0] != 1 || sid[1] != 4 ||
-                user?.Values.GetValueOrDefault("") is not { Type: >= 1000 and < uint.MaxValue, Data.Length: 0 } rid)
-                return null;
-            var domainSid = new SecurityIdentifier(sid, 0).Value;
-            return domainSid.StartsWith("S-1-5-21-", StringComparison.Ordinal) ? (domainSid, rid.Type) : null;
-        }
-    }
 
     internal string? ReadProfilePath(string userSid)
     {

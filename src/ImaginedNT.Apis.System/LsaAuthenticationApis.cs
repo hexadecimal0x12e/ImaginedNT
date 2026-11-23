@@ -103,10 +103,10 @@ public static class LsaAuthenticationApis
         var separator = user.IndexOf('\\');
         if (separator >= 0)
         {
-            if (!IsLocalDomain(user[..separator], localName)) return LogonFailure;
+            if (!LsaLookupApis.IsLocalAccountDomain(c, user[..separator])) return LogonFailure;
             user = user[(separator + 1)..];
         }
-        if (!IsLocalDomain(domain, localName) || user.Length == 0 || user.Contains('\0')) return LogonFailure;
+        if (!LsaLookupApis.IsLocalAccountDomain(c, domain) || user.Length == 0 || user.Contains('\0')) return LogonFailure;
 
         var groups = new List<SecurityPrincipal> { new("INTERACTIVE", "S-1-5-4") };
         if (c.Arg(6) != 0)
@@ -209,9 +209,6 @@ public static class LsaAuthenticationApis
         name = Encoding.ASCII.GetString(c.ReadBytes(text, length));
         return true;
     }
-
-    private static bool IsLocalDomain(string domain, string name) =>
-        domain.Length == 0 || domain == "." || domain.Equals(name, StringComparison.OrdinalIgnoreCase);
 
     private static bool TryReadLogonString(ApiCallContext c, ulong buffer, uint size, uint offset, out ulong text, out ushort length)
     {

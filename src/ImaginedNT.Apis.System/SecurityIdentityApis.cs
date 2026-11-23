@@ -14,11 +14,11 @@ public static class SecurityIdentityApis
     private static string ReadText(ApiCallContext c, ulong address) => address == 0 ? "" :
         c.Name.EndsWith('W') ? c.ReadUnicodeString(address) : c.ReadAnsiString(address);
 
-    private static string Domain(SecurityPrincipal principal) => principal.Sid switch
+    private static string Domain(ApiCallContext c, SecurityPrincipal principal) => principal.Sid switch
     {
         "S-1-1-0" => "",
         "S-1-5-18" or "S-1-5-11" => "NT AUTHORITY",
-        _ => principal.Sid.StartsWith("S-1-5-32-", StringComparison.Ordinal) ? "BUILTIN" : "ImaginedMachine"
+        _ => principal.Sid.StartsWith("S-1-5-32-", StringComparison.Ordinal) ? "BUILTIN" : LsaLookupApis.DomainName(c)
     };
 
     [VirtualApi("secur32.dll", "GetUserNameExW", ApiCategory.Security, "sspicli!GetUserNameExW")]
@@ -28,7 +28,7 @@ public static class SecurityIdentityApis
         if (c.Arg(2) == 0 || c.Arg32(0) == 0) return BoolResult(c, false, Win32Error.InvalidParameter);
         if (c.Arg32(0) != 2) return BoolResult(c, false, 1332);
         var user = c.Thread.EffectiveToken.User;
-        var value = Domain(user) + "\\" + user.Name;
+        var value = Domain(c, user) + "\\" + user.Name;
         var encoding = TextEncoding(c);
         var bytes = encoding.GetBytes(value + '\0');
         var length = (uint)(c.Name.EndsWith('W') ? value.Length : bytes.Length - 1);
@@ -49,7 +49,7 @@ public static class SecurityIdentityApis
     {
         if (c.Arg(1) == 0 || c.Arg(3) == 0 || c.Arg(5) == 0) return BoolResult(c, false, Win32Error.InvalidParameter);
         var system = ReadText(c, c.Arg(0)).TrimStart('\\');
-        if (system.Length != 0 && system != "." && !system.Equals("ImaginedMachine", StringComparison.OrdinalIgnoreCase))
+        if (!LsaLookupApis.IsLocalAccountDomain(c, system))
             return BoolResult(c, false, Win32Error.NotSupported);
         if (c.Read<byte>(c.Arg(1)) != 1 || c.Read<byte>(c.Arg(1) + 1) > 15) return BoolResult(c, false, 1337);
         string sid;
@@ -61,7 +61,7 @@ public static class SecurityIdentityApis
         if (principal is null) return BoolResult(c, false, 1332);
         var encoding = TextEncoding(c);
         var name = encoding.GetBytes(principal.Name + '\0');
-        var domainName = Domain(principal);
+        var domainName = Domain(c, principal);
         var domain = encoding.GetBytes(domainName + '\0');
         var nameLength = (uint)(c.Name.EndsWith('W') ? principal.Name.Length : name.Length - 1);
         var domainLength = (uint)(c.Name.EndsWith('W') ? domainName.Length : domain.Length - 1);
@@ -78,7 +78,7 @@ public static class SecurityIdentityApis
         c.Write(c.Arg(3), nameLength);
         c.Write(c.Arg(5), domainLength);
         if (c.Arg(6) != 0) c.Write(c.Arg(6), sid == token.User.Sid || c.Runtime.Security.Users.Any(p => p.Sid == sid) ? 1u :
-            sid.StartsWith("S-1-5-32-", StringComparison.Ordinal) ? 4u : sid.StartsWith("S-1-5-21-", StringComparison.Ordinal) ? 2u : 5u);
+            c.Runtime.Security.IsAlias(sid) ? 4u : sid.StartsWith("S-1-5-21-", StringComparison.Ordinal) ? 2u : 5u);
         return 1;
     }
 }

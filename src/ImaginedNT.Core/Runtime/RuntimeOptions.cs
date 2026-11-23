@@ -22,15 +22,6 @@ public enum ImportPolicy
     ManagedOnly
 }
 
-/// <summary>本机转发是否只允许声明表中的导出。</summary>
-public enum NativeApiPolicy
-{
-    /// <summary>允许为未实现 API 使用本机保底转发。</summary>
-    AllowAll,
-    /// <summary>只允许转发通过 <see cref="PartiallyImaginedNativeApiAttribute"/> 声明的本机导出。</summary>
-    DeclaredOnly
-}
-
 /// <summary>
 /// 描述待创建的来宾进程；<see cref="ImagePath"/> 应由调用方预先解析为宿主文件路径。
 /// </summary>
@@ -81,25 +72,29 @@ public sealed class ProcessCreateOptions
 /// <summary>ImaginedNT 运行时及其来宾进程的配置。</summary>
 public sealed class RuntimeOptions
 {
-    /// <summary>无父进程时的默认会话，在运行时启动时创建。</summary>
-    public uint DefaultSessionId { get; set; }
+    /// <summary>完整 Windows 安装的根目录；系统 DLL、API Set 和系统调用表均来自此安装。</summary>
+    public string? WindowsInstallationRoot { get; set; }
 
-    /// <summary>是否为来宾模拟 MSIX 包身份，默认无包身份。</summary>
-    public bool IsPackaged { get; set; }
+    /// <summary>
+    /// 独立运行时模式下，控制是否在会话启动时自动创建并执行来宾映像，false 时仅初始化环境，由持有方显式创建和启动进程。
+    /// 在App中，此选项用于控制是否自动启动 Windows 会话
+    /// </summary>
+    public bool ExecuteImage { get; set; } = true;
 
-    public PackageIdentity PackageIdentity { get; set; } = new();
-
-    /// <summary>使用运行时跟踪日志创建本机 API 转发器的工厂；未指定时使用默认转发器。</summary>
-    public Func<Diagnostics.TraceLog, INativeForwarder>? NativeForwarderFactory { get; set; }
+    /// <summary>安装模式下注册表的可写副本目录；源安装的 hive 不会被覆盖。</summary>
+    public string? RegistryOverlayRoot { get; set; }
 
     /// <summary>默认沙箱根目录的宿主路径；未指定时在当前宿主目录下按来宾进程 ID 创建沙箱路径。</summary>
     public string? SandboxRoot { get; set; }
 
-    /// <summary>完整 Windows 安装的根目录；系统 DLL、API Set 和系统调用表均来自此安装。</summary>
-    public string? WindowsInstallationRoot { get; set; }
+    /// <summary>是否为来宾模拟 MSIX 包身份，默认无包身份。</summary>
+    public bool IsPackaged { get; set; }
 
-    /// <summary>安装模式下注册表的可写副本目录；源安装的 hive 不会被覆盖。</summary>
-    public string? RegistryOverlayRoot { get; set; }
+    /// <summary>模拟的包身份；仅在 <see cref="IsPackaged"/> 为 true 时有效。</summary>
+    public PackageIdentity PackageIdentity { get; set; } = new();
+
+    /// <summary>使用运行时跟踪日志创建本机 API 转发器的工厂；未指定时使用默认转发器。</summary>
+    public Func<Diagnostics.TraceLog, INativeForwarder>? NativeForwarderFactory { get; set; }
 
     /// <summary>来宾盘符到宿主目录及模拟卷信息的映射；C: 默认使用 SandboxRoot。</summary>
     public Dictionary<char, Io.VirtualDriveOptions> Drives { get; set; } = new();
@@ -116,17 +111,17 @@ public sealed class RuntimeOptions
     /// <summary>启用控制台跟踪时的诊断输出目标；默认为宿主标准错误，设为 null 时仍回退到该目标。</summary>
     public TextWriter? DiagnosticWriter { get; set; } = Console.Error;
 
-    /// <summary>跟踪日志文件路径；未指定时不写入日志文件。</summary>
-    public string? TraceFile { get; set; }
-
     /// <summary>是否向诊断输出目标写入跟踪日志，默认为 false。</summary>
     public bool TraceToConsole { get; set; }
 
-    /// <summary>是否在会话启动时自动创建并执行来宾映像，默认为 true；false 时仅初始化环境，由持有方显式创建和启动进程。</summary>
-    public bool ExecuteImage { get; set; } = true;
+    /// <summary>启用详细运行时诊断，默认为 true。关闭后保留警告、错误、进程和安全日志，并限制内置 ETW 采集。</summary>
+    public bool VerboseMode { get; set; } = true;
 
     /// <summary>是否修补已加载映像中的直接系统调用指令以进行拦截，默认为 false。</summary>
     public bool InterceptSyscalls { get; set; }
+
+    /// <summary>无父进程时的默认会话，在运行时启动时创建。</summary>
+    public uint DefaultSessionId { get; set; }
 
     /// <summary>根来宾进程调用 ExitProcess 时的终止方式，默认终止整个宿主进程。</summary>
     public ProcessTerminationMode TerminationMode { get; set; } = ProcessTerminationMode.HostExit;
@@ -168,15 +163,8 @@ public sealed class RuntimeOptions
     /// <summary>是否允许将 API 调用转发到宿主本机 DLL，默认为 true，仍受导入解析策略约束。</summary>
     public bool AllowNativeForwarding { get; set; } = true;
 
-    /// <summary>是否为未实现且未声明的 API 启用本机保底转发，默认为 true；仍受本机转发声明策略约束。</summary>
+    /// <summary>是否为未实现且未声明的 API 启用本机保底转发，默认为 true。</summary>
     public bool AllowUnimplementedApiForwarding { get; set; } = true;
-
-    /// <summary>
-    /// 本机转发的声明策略，默认为 <see cref="NativeApiPolicy.AllowAll"/>。
-    /// 未声明导出还需启用 <see cref="AllowUnimplementedApiForwarding"/>；设为
-    /// <see cref="NativeApiPolicy.DeclaredOnly"/> 时，仅允许转发已声明的模块/导出。
-    /// </summary>
-    public NativeApiPolicy NativeApiPolicy { get; set; } = NativeApiPolicy.AllowAll;
 
     /// <summary>是否将受支持的本机 API 返回的句柄包装为来宾句柄表中的句柄，默认为 false。</summary>
     public bool WrapNativeHandles { get; set; }
@@ -256,9 +244,9 @@ public sealed class RuntimeOptions
         (TraceApiCallModules.Contains("*") ||
          TraceApiCallModules.Any(m => module.StartsWith(m, StringComparison.OrdinalIgnoreCase)));
 
-    /// <summary>进程命令行包含该片段时，记录其文件/注册表打开操作（用于定位组件启动时缺失的资源）。</summary>
-    public string? TraceFileCommand { get; set; }
-
+    /// <summary>
+    /// 检查进程命令行是否包含指定的跟踪命令。
+    /// </summary>
     public bool MatchesTraceCommand(ImaginedProcess process) =>
         TraceFileCommand is { Length: > 0 } token &&
         process.CommandLine.Contains(token, StringComparison.OrdinalIgnoreCase);
@@ -268,6 +256,9 @@ public sealed class RuntimeOptions
     /// 内部阻塞或返回错误的情况；输出量较大。也可由 <c>--trace-native</c> 启用。
     /// </summary>
     public bool TraceNativeCalls { get; set; }
+
+    /// <summary>进程命令行包含该片段时，记录其文件/注册表打开操作（用于定位组件启动时缺失的资源）。</summary>
+    public string? TraceFileCommand { get; set; }
 
     /// <summary>是否按 PE 节属性设置已映射内存的访问保护，默认为 true。</summary>
     public bool ApplySectionProtections { get; set; } = true;
@@ -286,6 +277,12 @@ public sealed class RuntimeOptions
     /// 是否在根来宾进程调用 Environment.FailFast 时，包装为宿主异常并返回给宿主，而不是直接终止宿主进程，默认为 true。
     /// </summary>
     public bool WrapFailFast { get; set; } = true;
+
+    /// <summary>跟踪日志文件路径；未指定时不写入日志文件。</summary>
+    public string? TraceFile { get; set; }
+
+    /// <summary>是否将运行时跟踪写入 <see cref="TraceFile"/>，默认为 true。</summary>
+    public bool WriteTrace { get; set; } = true;
 
     /// <summary>获取指定来宾进程使用的默认沙箱根目录的宿主绝对路径，不创建目录。</summary>
     /// <param name="pid">用于生成默认沙箱目录名的来宾进程 ID。</param>

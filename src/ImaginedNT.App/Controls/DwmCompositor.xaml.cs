@@ -186,13 +186,16 @@ public sealed partial class DwmCompositor : UserControl
             }
             else
             {
+                var isAboutBanner = snapshot.ClassName == ShellAboutApis.BannerClass;
+                var isAboutDetails = snapshot.ClassName == ShellAboutApis.DetailsClass;
                 var text = new TextBlock
                 {
                     Margin = new Thickness(8, 4, 8, 4),
-                    VerticalAlignment = VerticalAlignment.Center,
+                    VerticalAlignment = isAboutDetails ? VerticalAlignment.Top : VerticalAlignment.Center,
+                    TextAlignment = isAboutBanner ? TextAlignment.Center : TextAlignment.Left,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     Foreground = new SolidColorBrush(ColorFromArgb(snapshot.ForegroundArgb)),
-                    FontSize = 13
+                    FontSize = isAboutBanner ? 50 : 13
                 };
                 visual.ChildText = text;
                 frame.Child = text;
@@ -291,7 +294,8 @@ public sealed partial class DwmCompositor : UserControl
             if (visual.ChildText is not null)
             {
                 visual.ChildText.Text = snapshot.Title;
-                visual.ChildText.Foreground = new SolidColorBrush(ColorFromArgb(snapshot.ForegroundArgb));
+                visual.ChildText.Foreground = new SolidColorBrush(ColorFromArgb(
+                    snapshot.ClassName == ShellAboutApis.BannerClass ? 0xFF009BFF : snapshot.ForegroundArgb));
             }
             if (visual.ChildButton is not null)
             {
@@ -299,7 +303,8 @@ public sealed partial class DwmCompositor : UserControl
                 visual.ChildButton.Background = new SolidColorBrush(ColorFromArgb(snapshot.BackgroundArgb));
                 visual.ChildButton.Foreground = new SolidColorBrush(ColorFromArgb(snapshot.ForegroundArgb));
             }
-            frame.Background = new SolidColorBrush(ColorFromArgb(snapshot.BackgroundArgb));
+            frame.Background = new SolidColorBrush(ColorFromArgb(
+                snapshot.ClassName == ShellAboutApis.DividerClass ? 0xFF9F9F9F : snapshot.BackgroundArgb));
             frame.BorderThickness = new Thickness((snapshot.Style & 0x00800000) != 0 || (snapshot.ExStyle & 0x00000200) != 0 ? 1 : 0);
 
             if (!byHandle.TryGetValue(snapshot.Parent, out var parent))
@@ -351,11 +356,7 @@ public sealed partial class DwmCompositor : UserControl
     {
         var manager = _manager;
         if (manager is null) return;
-        if (IsButtonSource(args.OriginalSource))
-        {
-            Focus(FocusState.Programmatic);
-            return;
-        }
+        if (IsButtonSource(args.OriginalSource)) return;
 
         var point = args.GetCurrentPoint(Surface);
         var properties = point.Properties;
@@ -411,16 +412,13 @@ public sealed partial class DwmCompositor : UserControl
     private void OnPointerReleased(object sender, PointerRoutedEventArgs args)
     {
         var manager = _manager;
-        if (manager is null) return;
+        if (manager is null || _pressedButton < 0) return;
         var point = args.GetCurrentPoint(Surface);
         var x = (int)Math.Round(point.Position.X);
         var y = (int)Math.Round(point.Position.Y);
         manager.SetPointerPosition(x, y);
-        if (_pressedButton >= 0)
-        {
-            manager.MouseUp(x, y, _pressedButton);
-            _pressedButton = -1;
-        }
+        manager.MouseUp(x, y, _pressedButton);
+        _pressedButton = -1;
         _dragHandle = 0;
         ReleasePointerCapture(args.Pointer);
         args.Handled = true;

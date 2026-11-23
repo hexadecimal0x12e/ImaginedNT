@@ -10,7 +10,7 @@ FullTrustApp 默认使用 `D:\code\playground\ImaginedNT\OSRoot` 中的 Windows 
 
 已实现按会话分配的 USER CSR 共享区、LTSC AMD64 的 0x240 连接数据、登录进程登记和 UserpLogon。USER32 的 PEB 访问按已验证的映像哈希重定向到进程私有块，GDI 初始化连接现有虚拟合成器。RPC 命名管道使用运行时独立的宿主名称。
 
-来宾 Windows 原生登录链路仍不完整。当前缺少 LSM/LSA policy 的完整 RPC 服务面、来宾 XAML/DirectComposition 呈现等；启动真实 LogonUI 不代表凭据认证、登录切换和桌面启动已跑通。未知 CSR API 仍明确失败并记录日志；连接数据布局只支持已核对的 LTSC USER32。源安装中的账户不会被导入托管用户库。
+来宾 Windows 原生登录链路仍缺少完整的 LSM/LSA policy RPC 服务面和来宾 XAML/DirectComposition 呈现。未知 CSR API 会返回失败并记录日志。连接数据布局只支持已核对的 LTSC USER32。托管 SAMLIB 和 LSA 登录入口共用来宾 SAM，管理员可以从会话窗口创建普通账户。启停、改密和分组通过来宾账户管理 API 写入 SAM 覆盖层。
 
 诊断文件在应用 LocalState 的 `app.jsonl` 和 `runtime.jsonl`；重新打开日志时，上一次内容保留为 `.previous`。日志记录宿主 PID、托管线程 ID、事件序号、启动配置、DLL/TLS 初始化开始与结束、模块 RVA 和耗时；库/进程 API 记录进入与返回。托管未处理异常及启动失败会追加进程、线程、活动调用和模块映射快照。原生崩溃时，最后一条没有对应 completed/leave 的记录可帮助确定故障边界，完整原因仍需结合转储。`artifacts/boot-loop/trace.cjs` 可按 pid/seq/kind/关键字流式查看 jsonl。
 
@@ -33,13 +33,13 @@ smss（系统根进程）
 
 启动后由真实 `LogonUI.exe` 在 `WinSta0\Winlogon` 上创建登录界面；登录成功后切换到用户桌面并启动 Shell。`LsaPolicyApis`/`LsaLookupApis` 提供运行时账户、内置组和会话虚拟账户（`Window Manager\DWM-n`、`Font Driver Host\UMFD-n`）的本地策略/名称解析。
 
-`VirtualWindowsSession.xaml` 是独立 Window，提供桌面合成、程序启动、新建/切换会话、锁定、解锁、注销和停止运行时。关闭桌面窗口后，可从主窗口的“窗口桌面”重新打开；关闭主窗口会停止所有组件。安装模式不再创建任何原生控制台覆盖窗口，合成区只显示来宾自己绘制的窗口。
+`VirtualWindowsSession.xaml` 是独立 Window，提供桌面合成、程序启动、新建/切换会话、锁定、解锁、注销和停止运行时。关闭桌面窗口后，可从主窗口的“窗口桌面”重新打开；关闭主窗口会停止所有组件。安装模式从来宾 Windows 镜像启动 conhost.exe。登录控制台在 Winlogon 桌面接入来宾 conhost，已登录桌面的“启动系统控制台”入口启动来宾 cmd.exe。两个控制台窗口均通过 DwmCompositor 的来宾窗口链路呈现。
 
 每个交互会话拥有 `WinSta0\Default`、`Winlogon`、`Disconnect` 桌面；登录和锁定使用 Winlogon 桌面，用户程序使用 Default 桌面。Session 0 的服务组件使用非交互窗口站。
 
 桌面操作调用已注册的 USER32 VirtualAPI；`imagined.session.dll` 提供 CSRSS 初始化入口。登录请求通过会话命令宿主串行执行，并由 `runtime.Security.Logon` 校验密码、账户是否存在和是否启用。解锁要求认证结果的 SID 与当前登录用户一致。管理员登录后，可从工具栏创建普通用户。系统组件使用 SYSTEM，userinit、explorer 和用户子进程使用登录用户令牌；用户名和配置目录由令牌初始化。
 
-普通桌面和窗口站仅授权 SYSTEM 与当前登录用户，Winlogon 和 Disconnect 桌面仅授权 SYSTEM。锁定时，用户进程不能切走安全桌面。用户程序启动、锁定和注销通过同一会话队列串行处理；未登录或已锁定时不能从宿主启动用户程序。注销结束用户进程后清除会话令牌和用户桌面授权。账户库随运行时销毁，详见 [用户和权限](../../../docs/SECURITY.md)。
+普通桌面和窗口站仅授权 SYSTEM 与当前登录用户，Winlogon 和 Disconnect 桌面仅授权 SYSTEM。锁定时，用户进程不能切走安全桌面。用户程序启动、锁定和注销通过同一会话队列串行处理；未登录或已锁定时不能从宿主启动用户程序。注销结束用户进程后清除会话令牌和用户桌面授权。存储方式详见 [用户和权限](../../../docs/SECURITY.md)。
 
 Explorer/DWM 意外退出会尝试重启；SMSS、CSRSS、Wininit 等关键组件意外退出会触发运行时 BugCheck。启动阶段、状态切换和异常通过运行时 `TraceLog` 记录。
 

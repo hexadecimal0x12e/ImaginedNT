@@ -11,6 +11,7 @@ internal sealed class RegistryHiveFile
     internal RegistryKeyData Root { get; private set; }
     internal bool ReadOnly { get; set; }
     internal bool IsSystemHive { get; set; }
+    internal bool IsSamHive { get; set; }
     internal bool Application { get; set; }
     internal bool ProcessPrivate { get; set; }
     internal int OpenKeys { get; set; }

@@ -87,7 +87,6 @@
 		<PublishReadyToRun Condition="'$(Configuration)' != 'Debug'">True</PublishReadyToRun>
 		<PublishTrimmed Condition="'$(Configuration)' == 'Debug'">False</PublishTrimmed>
 		<PublishTrimmed Condition="'$(Configuration)' != 'Debug'">False</PublishTrimmed>
-		<ConsoleHostOutputDirectory>$(BaseIntermediateOutputPath)$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\ConsoleHost</ConsoleHostOutputDirectory>
 		<GenerateAppInstallerFile>False</GenerateAppInstallerFile>
 		<AppxPackageSigningEnabled>True</AppxPackageSigningEnabled>
 		<PackageCertificateThumbprint>709BFFFE9C8383532B419FAEE50869A22F19234F</PackageCertificateThumbprint>
@@ -101,28 +100,13 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\ImaginedNT.AppShared\ImaginedNT.AppShared.csproj" />
-		<Content Include="..\..\samples\bin\gdi.exe" Condition="Exists('..\..\samples\bin\gdi.exe')">
-			<Link>gdi.exe</Link>
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-		</Content>
 		<Compile Include="..\ImaginedNT.AppShared\Views\RuntimeSettingsView.cs" Link="Settings\RuntimeSettingsView.cs" />
-		<ConsoleHostInput Include="ConsoleHost\conhost.c;ConsoleHost\conhost.h;ConsoleHost\build.ps1" />
-		<UpToDateCheckInput Include="@(ConsoleHostInput)" Set="ConsoleHost" />
-		<UpToDateCheckOutput Include="$(ConsoleHostOutputDirectory)\conhost.exe" Set="ConsoleHost" />
-		<Content Include="$(ConsoleHostOutputDirectory)\conhost.exe">
-			<Link>conhost.exe</Link>
+		<Content Include="..\..\logo.png">
+			<Link>Assets\logo.png</Link>
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
 		</Content>
 	</ItemGroup>
-
-	<Target Name="BuildConsoleHost" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'" Inputs="@(ConsoleHostInput)" Outputs="$(ConsoleHostOutputDirectory)\conhost.exe">
-		<Exec WorkingDirectory="$(MSBuildProjectDirectory)" Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;ConsoleHost\build.ps1&quot; -OutputDirectory &quot;$(ConsoleHostOutputDirectory)&quot;" />
-		<ItemGroup>
-			<FileWrites Include="$(ConsoleHostOutputDirectory)\conhost.exe;$(ConsoleHostOutputDirectory)\conhost.obj" />
-		</ItemGroup>
-	</Target>
 
 	<ItemGroup>
 		<Page Update="MockWindows\VirtualWindowsSession.xaml">

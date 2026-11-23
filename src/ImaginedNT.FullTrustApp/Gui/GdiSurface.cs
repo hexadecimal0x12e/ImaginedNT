@@ -114,6 +114,21 @@ internal static class GdiNative
     [DllImport("gdi32.dll")] internal static extern int SaveDC(nint dc);
     [DllImport("gdi32.dll")] internal static extern bool RestoreDC(nint dc, int saved);
     [DllImport("gdi32.dll")] internal static extern int IntersectClipRect(nint dc, int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll", SetLastError = true)] internal static extern nint CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] internal static extern int GetRgnBox(nint region, out NativeRect rect);
+    [DllImport("gdi32.dll")] internal static extern nint GetStockObject(int index);
+    [DllImport("gdi32.dll")] internal static extern int SetBkMode(nint dc, int mode);
+    [DllImport("gdi32.dll")] internal static extern uint SetTextColor(nint dc, uint color);
+    [DllImport("gdi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    internal static extern nint CreateFontW(int height, int width, int escapement, int orientation, int weight,
+        uint italic, uint underline, uint strikeOut, uint charSet, uint outputPrecision, uint clipPrecision,
+        uint quality, uint pitchAndFamily, string face);
+    [DllImport("gdi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    internal static extern int TextOutW(nint dc, int x, int y, string text, int count);
     [DllImport("user32.dll")] internal static extern nint GetSysColorBrush(int index);
     [DllImport("user32.dll")] internal static extern int FillRect(nint dc, ref NativeRect rect, nint brush);
+    [DllImport("user32.dll")] internal static extern bool InvertRect(nint dc, ref NativeRect rect);
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern unsafe int ScrollDC(nint dc, int dx, int dy, NativeRect* scroll, NativeRect* clip,
+        nint updateRegion, NativeRect* updateRect);
 }

@@ -1,9 +1,14 @@
+using ImaginedNT.AppShared.Settings;
+using ImaginedNT.Core.Runtime;
 using ImaginedNT.FullTrustApp.Hosting;
-using ImaginedNT.FullTrustApp.Pages;
 using ImaginedNT.FullTrustApp.MockWindows;
+using ImaginedNT.FullTrustApp.Pages;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Serilog;
 using System.Diagnostics;
+using YamlDotNet.Serialization;
+using static System.Runtime.InteropServices.JavaScript.JSType;
 
 namespace ImaginedNT.FullTrustApp;
 
@@ -45,7 +50,22 @@ public sealed partial class MainPage : Page
         if (_loaded) return;
         _loaded = true;
         _timer.Start();
-        if (!File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-auto-boot")) && !Debugger.IsAttached)
+        bool autostart = !File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-auto-boot"));
+        try
+        {
+            var data = Microsoft.Windows.Storage.ApplicationData.GetDefault().LocalPath;
+            Directory.CreateDirectory(data);
+            var option = new RuntimeSettings(Path.Combine(data, "runtime-settings.json"), new Core.Diagnostics.TraceLog(), () => new RuntimeOptions
+            {
+                TerminationMode = ProcessTerminationMode.ThreadExit,
+                TraceFile = Path.Combine(data, "runtime.jsonl"),
+                CopyrightText = "Powered by ImaginedNT NT Simulator"
+            });
+            option.Load();
+            autostart = option.Options.ExecuteImage;
+        }
+        catch { }
+        if (autostart && !Debugger.IsAttached)
         {
             await AppRuntime.StartAsync(null, null);
         }

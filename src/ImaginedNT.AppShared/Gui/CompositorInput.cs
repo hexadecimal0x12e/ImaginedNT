@@ -15,7 +15,7 @@ public static class CompositorInput
         };
         if (character != '\0')
         {
-            manager.Character(character);
+            manager.Character(character, scanCode, extended);
             return true;
         }
         // Printable keys must reach the host's CharacterReceived event.

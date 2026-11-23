@@ -40,6 +40,14 @@ public static class SystemApis
     [VirtualApi("kernel32.dll", "GetCurrentThreadId", ApiCategory.Thread)]
     private static ulong GetCurrentThreadId(ApiCallContext ctx)
     {
+        // The system console reads RTL_CRITICAL_SECTION.OwningThread directly.
+        if (ctx.Thread.NativeId != 0 && ctx.Runtime.Options.WindowsInstallationRoot is not null &&
+            ctx.Process.Image is { } image &&
+            ctx.ReturnAddress >= image.BaseAddress &&
+            ctx.ReturnAddress - image.BaseAddress < image.Image.SizeOfImage &&
+            Path.GetFileName(ctx.Process.ImagePath).Equals("conhost.exe", StringComparison.OrdinalIgnoreCase))
+            return ctx.Thread.NativeId;
+
         // Runs on every guest thread and is called by the credential data model's UI thread, which
         // makes it a convenient (throttled) pump for the model diagnostics/fixups.
         CredProvModelDiagnostics.OnApiCall(ctx);
@@ -330,14 +338,13 @@ public static class SystemApis
         return 1;
     }
 
-    [VirtualApi("kernel32.dll", "GetLastError", ApiCategory.System)]
-    private static ulong GetLastError(ApiCallContext ctx)
+    // Read the TEB before a managed transition can overwrite the native API's last error.
+    [VirtualApi("kernel32.dll", "GetLastError", ApiCategory.System, EntryStub = new byte[]
     {
-        var value = ctx.LastError;
-        if (value == 183 && ctx.Runtime.Options.MatchesTraceCommand(ctx.Process))
-            ctx.Runtime.Trace.Info($"GetLastError=183 caller=0x{ctx.ReturnAddress:X16}", ctx.Process.Id, ctx.Thread.Id);
-        return (ulong)value;
-    }
+        0x65, 0x8B, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00, // mov eax, gs:[0x68]
+        0xC3                                               // ret
+    })]
+    private static ulong GetLastError(ApiCallContext ctx) => unchecked((uint)ctx.LastError);
 
     [VirtualApi("kernel32.dll", "SetLastError", ApiCategory.System)]
     private static ulong SetLastError(ApiCallContext ctx)
@@ -356,8 +363,21 @@ public static class SystemApis
     {
         Span<byte> record = stackalloc byte[40];
         if (ctx.Arg(0) != 0 && ctx.Memory.TryRead(ctx.Arg(0), record))
-            return ctx.FailFast(BitConverter.ToUInt32(record[24..]) > 0 ? (uint)BitConverter.ToUInt64(record[32..]) : 7,
-                BitConverter.ToUInt32(record));
+        {
+            var count = BitConverter.ToUInt32(record[24..]);
+            var address = BitConverter.ToUInt64(record[16..]);
+            if (address != 0)
+            {
+                Span<byte> details = stackalloc byte[16];
+                var extra = count >= 3 && ctx.Memory.TryRead(ctx.Arg(0) + 40, details)
+                    ? $", parameter1=0x{BitConverter.ToUInt64(details):X}, parameter2=0x{BitConverter.ToUInt64(details[8..]):X}"
+                    : "";
+                ctx.Runtime.Trace.Error($"RaiseFailFastException origin: {ctx.Process.DescribeAddress(address)}, " +
+                    $"parameters={count}{extra}",
+                    ctx.Process.Id, ctx.Thread.Id);
+            }
+            return ctx.FailFast(count > 0 ? (uint)BitConverter.ToUInt64(record[32..]) : 7, BitConverter.ToUInt32(record));
+        }
         return ctx.FailFast(7, NtStatus.FailFastException);
     }
 
@@ -409,6 +429,7 @@ public static class SystemApis
         if (ctx.Process.Image is { } image && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase) &&
             ctx.Memory.IsReadable(image.BaseAddress + 0xA0328, 4))
             trace.Emit(TraceKind.Process, $"SCM initialization checkpoint: image=0x{image.BaseAddress:X}, stateRva=0xA0328, value=0x{ctx.Read<uint>(image.BaseAddress + 0xA0328):X8}", ctx.Process.Id, ctx.Thread.Id);
+        if (!trace.VerboseMode) return;
         var traceStack = ctx.Runtime.Options.TraceNativeCalls ||
             (api == "TerminateProcess" && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase));
         if (!traceStack || ctx.ReturnAddressSlot == 0) return;
@@ -1178,14 +1199,20 @@ public static class SystemApis
         }
         var name = ctx.Name.EndsWith('W') ? ctx.ReadUnicodeString(ctx.Arg(0)) : ctx.ReadAnsiString(ctx.Arg(0));
         var flags = ctx.Arg32(2);
-        if ((flags & ~0x186Au) != 0)
+        const uint searchSystem32 = 0x0800;
+        const uint searchSystem32NoForwarder = 0x4000;
+        if ((flags & ~(0x186Au | searchSystem32NoForwarder)) != 0)
         {
             ctx.Runtime.Trace.Warn($"{ctx.Name}: unsupported flags=0x{flags:X8}, module={name}", ctx.Process.Id, ctx.Thread.Id);
             ctx.SetLastError(Win32Error.NotSupported);
             return 0;
         }
-        if ((flags & 0x800) != 0 && ctx.Runtime.Options.WindowsInstallationRoot is { } root && !Path.IsPathRooted(name))
-            name = Path.Combine(root, "Windows", "System32", name);
+        if ((flags & (searchSystem32 | searchSystem32NoForwarder)) != 0 &&
+            ctx.Runtime.Options.WindowsInstallationRoot is { } root && !Path.IsPathRooted(name))
+        {
+            name = ctx.Runtime.ResolveLibraryName(name, ctx.Process.FindModule(ctx.ReturnAddress)?.Image.Path);
+            if (!Path.IsPathRooted(name)) name = Path.Combine(root, "Windows", "System32", name);
+        }
         if ((flags & 0x62) != 0)
         {
             var path = ResolveManagedLibraryPath(ctx, name);

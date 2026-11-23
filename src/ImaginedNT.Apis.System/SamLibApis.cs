@@ -7,16 +7,7 @@ using ImaginedNT.Core.Nt;
 namespace ImaginedNT.Core.Runtime;
 
 /// <summary>
-/// SAMLIB client stubs for the local account database.
-///
-/// The in-box SAMLIB would open an RPC binding to the "samss lpc" endpoint and marshal the SAMR
-/// requests.  This image has no SAM service, so every <c>Sam*</c> call fails with
-/// <c>STATUS_RPC_S_SERVER_UNAVAILABLE</c> (0x6BA); the logon UI then cannot resolve the local users
-/// and shows an empty user-selection page (the built-in password provider and the credential data
-/// model both use these APIs).  The runtime already owns the account database
-/// (<see cref="Security.SecurityAccounts"/>), so the calls are answered directly here: handles are
-/// opaque tags, users are resolved by RID and the queried information structures are built in a
-/// single host allocation owned by this module (freed by <c>SamFreeMemory</c>).
+/// Guest SAMLIB calls backed by the runtime's local account database.
 /// </summary>
 public static class SamLibApis
 {
@@ -38,15 +29,6 @@ public static class SamLibApis
     }
 
     private static readonly ConditionalWeakTable<ImaginedRuntime, State> States = new();
-
-    /// <summary>Names of the built-in local accounts a stock install still resolves by RID.</summary>
-    private static readonly Dictionary<uint, string> BuiltInRids = new()
-    {
-        [500] = "Administrator",
-        [501] = "Guest",
-        [503] = "DefaultAccount",
-        [504] = "WDAGUtilityAccount",
-    };
 
     private static State StateFor(ApiCallContext c) => States.GetValue(c.Runtime, _ => new State());
 
@@ -74,17 +56,8 @@ public static class SamLibApis
         }
     }
 
-    private static Security.SecurityPrincipal? FindByRid(ImaginedRuntime runtime, uint rid)
-    {
-        foreach (var user in runtime.Security.Users)
-        {
-            var sid = user.Sid;
-            var index = sid.LastIndexOf('-');
-            if (index <= 0) continue;
-            if (uint.TryParse(sid[(index + 1)..], out var value) && value == rid) return user;
-        }
-        return null;
-    }
+    private static Security.SecurityPrincipal? FindByRid(ImaginedRuntime runtime, string domain, uint rid) =>
+        runtime.Security.FindUser($"{domain}-{rid}");
 
     // ---------------------------------------------------------------------------
     // Handles
@@ -113,6 +86,7 @@ public static class SamLibApis
         if (output == 0) return NtStatus.InvalidParameter;
         var domain = LsaLookupApis.TryFormatSid(c, c.Arg(2));
         if (domain is null) return NtStatus.InvalidParameter;
+        if (domain != "S-1-5-32" && domain != c.Runtime.Security.DomainSid) return 0xC00000DF; // STATUS_NO_SUCH_DOMAIN
         var handle = NewHandle(c, Kind.Domain, domain);
         c.Write(output, handle);
         Trace(c, $"SamOpenDomain(server=0x{c.Arg(0):X}, access=0x{c.Arg32(1):X}) -> handle=0x{handle:X}");
@@ -124,18 +98,18 @@ public static class SamLibApis
     {
         // NTSTATUS SamOpenUser(SAMPR_HANDLE DomainHandle, ACCESS_MASK DesiredAccess,
         //                      ULONG UserId, SAMPR_HANDLE *UserHandle)
-        if (!TryGetHandle(c, c.Arg(0), Kind.Domain, out _)) return NtStatus.InvalidHandle;
+        if (!TryGetHandle(c, c.Arg(0), Kind.Domain, out var domain)) return NtStatus.InvalidHandle;
         var output = c.Arg(3);
         if (output == 0) return NtStatus.InvalidParameter;
         var rid = c.Arg32(2);
-        var user = FindByRid(c.Runtime, rid);
+        var user = FindByRid(c.Runtime, domain, rid);
         if (user is null)
         {
             Trace(c, $"SamOpenUser(rid={rid}) -> STATUS_NO_SUCH_USER");
             try { c.Write(output, 0UL); } catch { }
             return StatusNoSuchUser;
         }
-        var handle = NewHandle(c, Kind.User, user.Name);
+        var handle = NewHandle(c, Kind.User, user.Sid);
         c.Write(output, handle);
         Trace(c, $"SamOpenUser(rid={rid}) -> '{user.Name}', handle=0x{handle:X}");
         return NtStatus.Success;
@@ -171,8 +145,10 @@ public static class SamLibApis
 
         var users = new List<Security.SecurityPrincipal>();
         var prefix = domain + "-";
+        var filter = c.Arg32(2);
         foreach (var user in c.Runtime.Security.Users)
-            if (user.Sid.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) users.Add(user);
+            if (user.Sid.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                (filter == 0 || (c.Runtime.Security.AccountFlags(user.Sid) & filter) != 0)) users.Add(user);
         if (users.Count == 0)
         {
             c.Write(bufferPointer, 0UL);
@@ -244,7 +220,7 @@ public static class SamLibApis
                 g.Name.Equals(leaf, StringComparison.OrdinalIgnoreCase)) is { } group)
             {
                 rids[index] = RidOf(group.Sid);
-                uses[index] = domain == "S-1-5-32" ? 4u : 2u;
+                uses[index] = c.Runtime.Security.IsAlias(group.Sid) ? 4u : 2u;
             }
             else
             {
@@ -284,15 +260,13 @@ public static class SamLibApis
     {
         // NTSTATUS SamLookupIdsInDomain(SAMPR_HANDLE DomainHandle, ULONG Count, PULONG RelativeIds,
         //                               PUNICODE_STRING *Names, PULONG *Use)
-        if (!TryGetHandle(c, c.Arg(0), Kind.Domain, out _)) return NtStatus.InvalidHandle;
+        if (!TryGetHandle(c, c.Arg(0), Kind.Domain, out var domain)) return NtStatus.InvalidHandle;
         var count = c.Arg32(1);
         var ids = c.Arg(2);
         var namesOut = c.Arg(3);
         var useOut = c.Arg(4);
         if (ids == 0 || namesOut == 0 || useOut == 0 || count == 0 || count > 256) return NtStatus.InvalidParameter;
 
-        // One allocation holds the UNICODE_STRING array, the SID_NAME_USE array and the names, so a
-        // single SamFreeMemory on either returned pointer releases all of it.
         var names = new string?[count];
         var uses = new uint[count];
         var requested = new StringBuilder();
@@ -302,7 +276,7 @@ public static class SamLibApis
         {
             var rid = c.Memory.Read<uint>(ids + index * 4UL);
             requested.Append(index == 0 ? rid.ToString() : "," + rid);
-            var user = FindByRid(c.Runtime, rid);
+            var user = FindByRid(c.Runtime, domain, rid);
             if (user is not null)
             {
                 names[index] = user.Name;
@@ -311,32 +285,27 @@ public static class SamLibApis
                 textSize += Encoding.Unicode.GetByteCount(user.Name) + 2;
                 continue;
             }
-            var group = c.Runtime.Security.Groups.FirstOrDefault(g => RidOf(g.Sid) == rid);
+            var group = c.Runtime.Security.Groups.FirstOrDefault(g => g.Sid == $"{domain}-{rid}");
             if (group is not null)
             {
                 names[index] = group.Name;
-                uses[index] = 2; // SidTypeGroup
+                uses[index] = c.Runtime.Security.IsAlias(group.Sid) ? 4u : 2u;
                 mapped++;
                 textSize += Encoding.Unicode.GetByteCount(group.Name) + 2;
                 continue;
             }
-            // The credential providers probe the well-known built-in accounts (Administrator=500,
-            // Guest=501, ...) even when the database does not list them; answer them like a stock
-            // Windows install so the provider enumeration does not bail out on STATUS_NONE_MAPPED.
-            if (BuiltInRids.TryGetValue(rid, out var builtIn))
-            {
-                names[index] = builtIn;
-                uses[index] = 1; // SidTypeUser
-                mapped++;
-                textSize += Encoding.Unicode.GetByteCount(builtIn) + 2;
-            }
         }
 
         var headerSize = (int)count * 16;
-        var block = AllocateBlock(c, headerSize + (int)count * 4 + textSize);
+        var block = AllocateBlock(c, headerSize + textSize);
         if (block == 0) return NtStatus.NoMemory;
-        var useBlock = block + (ulong)headerSize;
-        var text = useBlock + (ulong)(count * 4);
+        var useBlock = AllocateBlock(c, (int)count * 4);
+        if (useBlock == 0)
+        {
+            FreeBlock(c, block);
+            return NtStatus.NoMemory;
+        }
+        var text = block + (ulong)headerSize;
         for (var index = 0u; index < count; index++)
         {
             var entry = block + index * 16UL;
@@ -371,10 +340,10 @@ public static class SamLibApis
     private static ulong SamRidToSid(ApiCallContext c)
     {
         // NTSTATUS SamRidToSid(SAM_HANDLE ObjectHandle, ULONG Rid, PSID *Sid)
-        if (!TryGetHandle(c, c.Arg(0), Kind.Domain, out _)) return NtStatus.InvalidHandle;
+        if (!TryGetHandle(c, c.Arg(0), Kind.Domain, out var domain)) return NtStatus.InvalidHandle;
         var output = c.Arg(2);
         if (output == 0) return NtStatus.InvalidParameter;
-        var sidBytes = BuildSid(LsaLookupApis.MachineDomainSid(c.Runtime), c.Arg32(1));
+        var sidBytes = BuildSid(domain, c.Arg32(1));
         var block = AllocateBlock(c, sidBytes.Length);
         if (block == 0) return NtStatus.NoMemory;
         c.WriteBytes(block, sidBytes);
@@ -422,20 +391,19 @@ public static class SamLibApis
         var groupsOut = c.Arg(1);
         var countOut = c.Arg(2);
         if (groupsOut == 0 || countOut == 0) return NtStatus.InvalidParameter;
-        // Primary group (Domain Users) plus the built-in Users alias.  The runtime's own logon path
-        // builds the token from SecurityAccounts; this answer only has to be self-consistent for
-        // clients that resolve groups through SAMLIB.
-        var membership = new List<uint> { 513, 545 };
-        var block = AllocateBlock(c, membership.Count * 8);
+        var security = c.Runtime.Security;
+        if (security.FindUser(userName) is null) return StatusNoSuchUser;
+        var membership = security.GroupMembership(userName).Where(g => !security.IsAlias(g.Sid))
+            .Select(g => RidOf(g.Sid)).Append(security.PrimaryGroupId(userName)).Distinct().ToArray();
+        var block = AllocateBlock(c, membership.Length * 8);
         if (block == 0) return NtStatus.NoMemory;
-        for (var index = 0; index < membership.Count; index++)
+        for (var index = 0; index < membership.Length; index++)
         {
             c.Write(block + (ulong)(index * 8), membership[index]);
             c.Write(block + (ulong)(index * 8) + 4, 7u); // mandatory | enabled by default | enabled
         }
         c.Write(groupsOut, block);
-        c.Write(countOut, (uint)membership.Count);
-        Trace(c, $"SamGetGroupsForUser('{userName}') -> {membership.Count} group(s)");
+        c.Write(countOut, (uint)membership.Length);
         return NtStatus.Success;
     }
 
@@ -446,9 +414,25 @@ public static class SamLibApis
         //                                PULONG MembershipCount, PULONG *Aliases)
         var countOut = c.Arg(3);
         var aliasesOut = c.Arg(4);
-        if (countOut == 0 || aliasesOut == 0) return NtStatus.InvalidParameter;
-        c.Write(countOut, 0u);
-        c.Write(aliasesOut, 0UL);
+        if (!TryGetHandle(c, c.Arg(0), Kind.Domain, out var domain)) return NtStatus.InvalidHandle;
+        var count = c.Arg32(1);
+        var input = c.Arg(2);
+        if (!c.Memory.IsWritable(countOut, 4) || !c.Memory.IsWritable(aliasesOut, 8) ||
+            count > 1024 || (count != 0 && !c.Memory.IsReadable(input, count * 8UL)))
+            return NtStatus.InvalidParameter;
+        var sids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0u; i < count; i++)
+        {
+            var sid = LsaLookupApis.TryFormatSid(c, c.Read<ulong>(input + i * 8UL));
+            if (sid is null) return NtStatus.InvalidParameter;
+            sids.Add(sid);
+        }
+        var aliases = c.Runtime.Security.AliasMembership(domain, sids);
+        var block = aliases.Length == 0 ? 0UL : AllocateBlock(c, aliases.Length * 4);
+        if (block == 0 && aliases.Length != 0) return NtStatus.NoMemory;
+        for (var i = 0; i < aliases.Length; i++) c.Write(block + (ulong)i * 4, aliases[i]);
+        c.Write(countOut, (uint)aliases.Length);
+        c.Write(aliasesOut, block);
         return NtStatus.Success;
     }
 
@@ -486,7 +470,8 @@ public static class SamLibApis
             6 => BuildNameInformation(c, principal, fullName: true),               // UserNameInformation
             7 => BuildNameInformation(c, principal, fullName: false),              // UserAccountNameInformation
             8 => BuildFullNameInformation(c, principal),                           // UserFullNameInformation
-            9 => BuildPrimaryGroupInformation(c),                                  // UserPrimaryGroupInformation
+            9 => BuildUIntInformation(c, c.Runtime.Security.PrimaryGroupId(userName)),
+            16 => BuildUIntInformation(c, c.Runtime.Security.AccountFlags(userName)),
             30 => BuildAuthInformation(c),                                         // UserAuthInformation
             _ => 0UL
         };
@@ -494,7 +479,7 @@ public static class SamLibApis
         {
             Trace(c, $"SamQueryInformationUser('{userName}', class={infoClass}) -> unsupported");
             try { c.Write(output, 0UL); } catch { }
-            return infoClass is 1 or 6 or 7 or 8 or 9 or 30 ? NtStatus.NoMemory : StatusInvalidInfoClass;
+            return infoClass is 1 or 6 or 7 or 8 or 9 or 16 or 30 ? NtStatus.NoMemory : StatusInvalidInfoClass;
         }
         c.Write(output, buffer);
         Trace(c, $"SamQueryInformationUser('{userName}', class={infoClass}) -> 0x{buffer:X}");
@@ -508,8 +493,15 @@ public static class SamLibApis
         //                                USER_INFORMATION_CLASS UserInformationClass,
         //                                PVOID Buffer)
         if (!TryGetHandle(c, c.Arg(0), Kind.User, out var userName)) return NtStatus.InvalidHandle;
-        var infoClass = c.Arg32(1);
-        Trace(c, $"SamSetInformationUser('{userName}', class={infoClass}, buffer=0x{c.Arg(2):X}) -> accepted");
+        if (c.Arg32(1) != 16) return StatusInvalidInfoClass;
+        var token = c.Thread.EffectiveToken;
+        if (!token.IsSystem && token.Match("S-1-5-32-544") < 0) return NtStatus.AccessDenied;
+        if (!c.Memory.IsReadable(c.Arg(2), 4)) return NtStatus.InvalidParameter;
+        var security = c.Runtime.Security;
+        if (security.FindUser(userName) is null) return StatusNoSuchUser;
+        var flags = c.Read<uint>(c.Arg(2));
+        if (((flags ^ security.AccountFlags(userName)) & ~1u) != 0) return NtStatus.NotSupported;
+        security.SetEnabled(userName, (flags & 1) == 0);
         return NtStatus.Success;
     }
 
@@ -569,7 +561,7 @@ public static class SamLibApis
         var bytes = Encoding.Unicode.GetBytes(text);
         c.WriteBytes(address, bytes);
         c.Write(address + (ulong)bytes.Length, (ushort)0);
-        return address + (ulong)bytes.Length;
+        return address + (ulong)bytes.Length + 2;
     }
 
     private static ulong BuildGeneralInformation(ApiCallContext c, Security.SecurityPrincipal user)
@@ -581,10 +573,10 @@ public static class SamLibApis
         if (block == 0) return 0;
         var nameAddress = block + 72UL;
         var nameEnd = AppendString(c, nameAddress, user.Name);
-        var fullEnd = AppendString(c, nameEnd, user.Name);
+        AppendString(c, nameEnd, user.Name);
         WriteUnicodeString(c, block, nameAddress, nameBytes);
         WriteUnicodeString(c, block + 16, nameEnd, nameBytes);
-        c.Write(block + 32, 513u); // primary group: Domain Users RID
+        c.Write(block + 32, c.Runtime.Security.PrimaryGroupId(user.Sid));
         return block;
     }
 
@@ -618,12 +610,12 @@ public static class SamLibApis
         return block;
     }
 
-    private static ulong BuildPrimaryGroupInformation(ApiCallContext c)
+    private static ulong BuildUIntInformation(ApiCallContext c, uint value)
     {
         // USER_PRIMARY_GROUP_INFORMATION: ULONG PrimaryGroupId.
         var block = AllocateBlock(c, 8);
         if (block == 0) return 0;
-        c.Write(block, 513u);
+        c.Write(block, value);
         return block;
     }
 

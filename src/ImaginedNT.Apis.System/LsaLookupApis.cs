@@ -236,20 +236,18 @@ public static class LsaLookupApis
         lock (state) return state.Handles.TryGetValue(handle, out var pid) && pid == c.Process.Id;
     }
 
-    internal static string DomainName(ApiCallContext c) =>
-        c.Process.TryGetEnvironmentVariable("USERDOMAIN", out var domain) && domain.Length != 0 ? domain : "WORKGROUP";
-
-    internal static string MachineDomainSid(ImaginedRuntime runtime)
+    internal static string DomainName(ApiCallContext c)
     {
-        foreach (var user in runtime.Security.Users)
-        {
-            var sid = user.Sid;
-            if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase)) continue;
-            var index = sid.LastIndexOf('-');
-            if (index > 0) return sid[..index];
-        }
-        return "S-1-5-21-756534244-34347617-809421332";
+        if (c.Runtime.Installation is not null && ComputerNameApis.Name(c, 0) is { Length: > 0 } computer)
+            return computer;
+        return c.Process.TryGetEnvironmentVariable("USERDOMAIN", out var domain) && domain.Length != 0 ? domain : "ImaginedMachine";
     }
+
+    internal static bool IsLocalAccountDomain(ApiCallContext c, string domain) => domain is "" or "." ||
+        domain.Equals("ImaginedMachine", StringComparison.OrdinalIgnoreCase) ||
+        domain.Equals(DomainName(c), StringComparison.OrdinalIgnoreCase);
+
+    internal static string MachineDomainSid(ImaginedRuntime runtime) => runtime.Security.DomainSid;
 
     private static (string? Sid, int Use) ResolveName(ImaginedRuntime runtime, string input)
     {
@@ -280,7 +278,7 @@ public static class LsaLookupApis
             var user = runtime.Security.FindUser(leaf);
             if (user is not null) return (user.Sid, SidTypeUser);
             var group = runtime.Security.Groups.FirstOrDefault(g => g.Name.Equals(leaf, StringComparison.OrdinalIgnoreCase));
-            if (group is not null) return (group.Sid, SidTypeGroup);
+            if (group is not null) return (group.Sid, runtime.Security.IsAlias(group.Sid) ? SidTypeAlias : SidTypeGroup);
             return (null, SidTypeUnknown);
         }
 
@@ -289,7 +287,7 @@ public static class LsaLookupApis
         var localUser = runtime.Security.FindUser(name);
         if (localUser is not null) return (localUser.Sid, SidTypeUser);
         var localGroup = runtime.Security.Groups.FirstOrDefault(g => g.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        if (localGroup is not null) return (localGroup.Sid, SidTypeGroup);
+        if (localGroup is not null) return (localGroup.Sid, runtime.Security.IsAlias(localGroup.Sid) ? SidTypeAlias : SidTypeGroup);
         return (null, SidTypeUnknown);
     }
 
@@ -322,7 +320,7 @@ public static class LsaLookupApis
         var user = runtime.Security.Users.FirstOrDefault(u => u.Sid.Equals(sid, StringComparison.OrdinalIgnoreCase));
         if (user is not null) return (user.Name, SidTypeUser);
         var group = runtime.Security.Groups.FirstOrDefault(g => g.Sid.Equals(sid, StringComparison.OrdinalIgnoreCase));
-        if (group is not null) return (group.Name, SidTypeGroup);
+        if (group is not null) return (group.Name, runtime.Security.IsAlias(group.Sid) ? SidTypeAlias : SidTypeGroup);
         return (null, SidTypeUnknown);
     }
 
@@ -501,6 +499,7 @@ public static class LsaLookupApis
         AccessToken token;
         if (sid is not null)
         {
+            if (!c.Thread.EffectiveToken.IsSystem) return 0;
             var principal = new SecurityPrincipal($"{domain}\\{user}", sid);
             token = new AccessToken(principal, c.Runtime.Security.Groups,
                 ["SeChangeNotifyPrivilege", "SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege",
@@ -512,6 +511,7 @@ public static class LsaLookupApis
         }
         else
         {
+            if (!IsLocalAccountDomain(c, domain)) return 0;
             try
             {
                 token = c.Runtime.Security.Logon(user, c.Arg(2) == 0 ? "" : c.ReadUnicodeString(c.Arg(2)));

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using ImaginedNT.Core.Diagnostics;
+using ImaginedNT.Core.Runtime;
 
 namespace ImaginedNT.Core.Security;
 
@@ -17,16 +18,22 @@ public sealed class SecurityAccounts
         public bool Enabled { get; set; } = true;
     }
 
-    private readonly object _gate = new();
+    private readonly object _gate;
+    private readonly SamDatabase? _sam;
+    private readonly Dictionary<string, HashSet<string>> _samPrivileges = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Account> _users = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SecurityPrincipal> _groups = new(StringComparer.OrdinalIgnoreCase);
     private readonly TraceLog _trace;
     private string _domain = $"S-1-5-21-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}-{RandomNumberGenerator.GetInt32(1, int.MaxValue)}";
     private uint _rid = 1000;
 
-    public SecurityAccounts(TraceLog trace)
+    public SecurityAccounts(TraceLog trace) : this(trace, null) { }
+
+    internal SecurityAccounts(TraceLog trace, SamDatabase? sam)
     {
         _trace = trace;
+        _sam = sam;
+        _gate = sam?.Gate ?? new object();
         _groups.Add("Everyone", new("Everyone", "S-1-1-0"));
         _groups.Add("Authenticated Users", new("Authenticated Users", "S-1-5-11"));
         _groups.Add("Users", new("Users", "S-1-5-32-545"));
@@ -44,13 +51,54 @@ public sealed class SecurityAccounts
         _users.Add("SYSTEM", system);
     }
 
-    public IReadOnlyList<SecurityPrincipal> Users { get { lock (_gate) return _users.Values.Select(u => u.Principal).ToArray(); } }
-    public IReadOnlyList<SecurityPrincipal> Groups { get { lock (_gate) return _groups.Values.ToArray(); } }
+    public IReadOnlyList<SecurityPrincipal> Users
+    {
+        get
+        {
+            lock (_gate) return _users.Values.Select(u => u.Principal)
+                .Concat(_sam?.Users.Select(u => u.Principal) ?? []).ToArray();
+        }
+    }
+    public IReadOnlyList<SecurityPrincipal> Groups
+    {
+        get
+        {
+            lock (_gate) return (_sam is null ? _groups.Values.AsEnumerable() :
+                _groups.Values.Where(p => p.Sid is "S-1-1-0" or "S-1-5-11").Concat(_sam.Principals)).ToArray();
+        }
+    }
+    internal string DomainSid { get { lock (_gate) return _sam?.DomainSid ?? _domain; } }
+    internal bool IsAlias(string sid)
+    {
+        lock (_gate) return _sam?.IsAlias(sid) ?? sid.StartsWith("S-1-5-32-", StringComparison.Ordinal);
+    }
+
+    internal uint[] AliasMembership(string domain, HashSet<string> sids)
+    {
+        lock (_gate) return _sam?.AliasMembership(domain, sids) ?? [];
+    }
     public AccessToken SystemToken => CreateToken("SYSTEM");
 
     public SecurityPrincipal? FindUser(string name)
     {
-        lock (_gate) return FindAccount(name)?.Principal;
+        lock (_gate) return _sam?.FindUser(name)?.Principal ?? FindAccount(name)?.Principal;
+    }
+
+    internal uint AccountFlags(string user)
+    {
+        lock (_gate) return _sam?.FindUser(user)?.Flags ??
+            (RequireUser(user).Enabled ? SamDatabase.NormalAccount : SamDatabase.NormalAccount | SamDatabase.Disabled);
+    }
+
+    internal uint PrimaryGroupId(string user)
+    {
+        lock (_gate) return _sam?.FindUser(user)?.PrimaryGroupId ?? 513;
+    }
+
+    internal IReadOnlyList<SecurityPrincipal> GroupMembership(string user)
+    {
+        lock (_gate) return _sam is null ? RequireUser(user).Groups.Select(g => _groups[g]).ToArray()
+            : _sam.Membership(RequireSamUser(user));
     }
 
     private Account? FindAccount(string name) => _users.GetValueOrDefault(name) ??
@@ -63,27 +111,24 @@ public sealed class SecurityAccounts
             throw new ArgumentException("invalid account name", nameof(name));
     }
 
-    public SecurityPrincipal CreateUser(string name, string password = "") => CreateUser(name, password, null);
+    public SecurityPrincipal CreateUser(string name, string password = "") => CreateUser(name, password, enabled: true);
 
-    internal SecurityPrincipal CreateImageUser(string name, (string Domain, uint Rid)? identity) =>
-        CreateUser(name, "", identity);
-
-    private SecurityPrincipal CreateUser(string name, string password, (string Domain, uint Rid)? identity)
+    internal SecurityPrincipal CreateUser(string name, string password, bool enabled)
     {
         ValidateName(name);
         lock (_gate)
         {
             if (_users.ContainsKey(name) || _groups.ContainsKey(name)) throw new ArgumentException("account already exists", nameof(name));
-            if (identity is { } image && image.Domain != _domain && _rid != 1000)
-                throw new InvalidOperationException("The account database already has a local domain.");
-            var sid = identity is { } account ? $"{account.Domain}-{account.Rid}" : $"{_domain}-{_rid}";
-            if (_users.Values.Any(u => u.Principal.Sid == sid) || _groups.Values.Any(g => g.Sid == sid))
-                throw new ArgumentException("account SID already exists", nameof(identity));
-            var u = new Account(new(name, sid));
+            if (_sam is not null)
+            {
+                var principal = _sam.CreateUser(name, password, enabled);
+                _trace.Emit(TraceKind.Security, $"created SAM user '{name}' SID={principal.Sid}");
+                return principal;
+            }
+            var u = new Account(new(name, $"{_domain}-{_rid}")) { Enabled = enabled };
             u.Password = Hash(password, u.Salt);
             u.Groups.Add("Users");
-            _rid = identity is { } imported ? Math.Max(_rid, checked(imported.Rid + 1)) : checked(_rid + 1);
-            _domain = identity?.Domain ?? _domain;
+            _rid = checked(_rid + 1);
             _users.Add(name, u);
             _trace.Emit(TraceKind.Security, $"created user '{name}' SID={u.Principal.Sid}");
             return u.Principal;
@@ -96,9 +141,12 @@ public sealed class SecurityAccounts
         lock (_gate)
         {
             if (_groups.ContainsKey(name) || _users.ContainsKey(name)) throw new ArgumentException("account already exists", nameof(name));
-            var group = new SecurityPrincipal(name, $"{_domain}-{_rid}");
-            _rid = checked(_rid + 1);
-            _groups.Add(name, group);
+            var group = _sam?.CreateGroup(name) ?? new SecurityPrincipal(name, $"{_domain}-{_rid}");
+            if (_sam is null)
+            {
+                _rid = checked(_rid + 1);
+                _groups.Add(name, group);
+            }
             _trace.Emit(TraceKind.Security, $"created group '{name}' SID={group.Sid}");
             return group;
         }
@@ -108,6 +156,13 @@ public sealed class SecurityAccounts
     {
         lock (_gate)
         {
+            if (_sam is not null && _sam.FindUser(user) is { } account)
+            {
+                _sam.Delete(account);
+                _samPrivileges.Remove(account.Principal.Sid);
+                _trace.Emit(TraceKind.Security, $"deleted SAM user '{account.Principal.Name}'");
+                return true;
+            }
             var u = FindAccount(user);
             if (u is null) return false;
             if (u.Principal.Sid == "S-1-5-18") throw new InvalidOperationException("SYSTEM cannot be deleted");
@@ -121,6 +176,13 @@ public sealed class SecurityAccounts
     {
         lock (_gate)
         {
+            if (_sam is not null && FindAccount(user) is null)
+            {
+                var account = RequireSamUser(user);
+                _sam.SetMembership(account, group, member);
+                _trace.Emit(TraceKind.Security, $"SAM group membership: '{account.Principal.Name}' '{group}' member={member}");
+                return;
+            }
             var u = RequireUser(user);
             var g = _groups.GetValueOrDefault(group) ?? _groups.Values.FirstOrDefault(p => p.Sid.Equals(group, StringComparison.OrdinalIgnoreCase))
                 ?? throw new ArgumentException("unknown group", nameof(group));
@@ -135,10 +197,21 @@ public sealed class SecurityAccounts
         ArgumentException.ThrowIfNullOrWhiteSpace(privilege);
         lock (_gate)
         {
-            var u = RequireUser(user);
-            if (granted) u.Privileges.Add(privilege);
-            else u.Privileges.Remove(privilege);
-            _trace.Emit(TraceKind.Security, $"user privilege: '{u.Principal.Name}' {privilege} granted={granted}");
+            if (_sam is not null && FindAccount(user) is null)
+            {
+                var principal = RequireSamUser(user).Principal;
+                if (!_samPrivileges.TryGetValue(principal.Sid, out var privileges))
+                    _samPrivileges.Add(principal.Sid, privileges = new(StringComparer.OrdinalIgnoreCase) { "SeChangeNotifyPrivilege" });
+                if (granted) privileges.Add(privilege);
+                else privileges.Remove(privilege);
+            }
+            else
+            {
+                var u = RequireUser(user);
+                if (granted) u.Privileges.Add(privilege);
+                else u.Privileges.Remove(privilege);
+            }
+            _trace.Emit(TraceKind.Security, $"user privilege: '{user}' {privilege} granted={granted}");
         }
     }
 
@@ -146,10 +219,14 @@ public sealed class SecurityAccounts
     {
         lock (_gate)
         {
-            var u = RequireUser(user);
-            if (u.Principal.Sid == "S-1-5-18") throw new InvalidOperationException("SYSTEM cannot be disabled");
-            u.Enabled = enabled;
-            _trace.Emit(TraceKind.Security, $"user '{u.Principal.Name}' enabled={enabled}");
+            if (_sam is not null && FindAccount(user) is null) _sam.SetEnabled(RequireSamUser(user), enabled);
+            else
+            {
+                var u = RequireUser(user);
+                if (u.Principal.Sid == "S-1-5-18") throw new InvalidOperationException("SYSTEM cannot be disabled");
+                u.Enabled = enabled;
+            }
+            _trace.Emit(TraceKind.Security, $"user '{user}' enabled={enabled}");
         }
     }
 
@@ -157,14 +234,20 @@ public sealed class SecurityAccounts
     {
         lock (_gate)
         {
-            var u = RequireUser(user);
-            if (u.Principal.Sid == "S-1-5-18") throw new InvalidOperationException("SYSTEM cannot log on with a password");
-            u.Password = Hash(password, u.Salt);
-            _trace.Emit(TraceKind.Security, $"password changed for '{u.Principal.Name}'");
+            if (_sam is not null && FindAccount(user) is null) _sam.SetPassword(RequireSamUser(user), password);
+            else
+            {
+                var u = RequireUser(user);
+                if (u.Principal.Sid == "S-1-5-18") throw new InvalidOperationException("SYSTEM cannot log on with a password");
+                u.Password = Hash(password, u.Salt);
+            }
+            _trace.Emit(TraceKind.Security, $"password changed for '{user}'");
         }
     }
 
     private Account RequireUser(string name) => FindAccount(name) ?? throw new ArgumentException("unknown user", nameof(name));
+    private SamDatabase.User RequireSamUser(string name) =>
+        _sam?.FindUser(name) ?? throw new ArgumentException("unknown SAM user", nameof(name));
     private static byte[] Hash(string password, byte[] salt) => Rfc2898DeriveBytes.Pbkdf2(password, salt, 100_000, HashAlgorithmName.SHA256, 32);
 
     public AccessToken Logon(string user, string password = "") => Logon(user, password, []);
@@ -173,6 +256,17 @@ public sealed class SecurityAccounts
     {
         lock (_gate)
         {
+            if (_sam is not null)
+            {
+                if (_sam.FindUser(user) is { } account && _sam.VerifyPassword(account, password))
+                {
+                    var token = CreateSamToken(account, localGroups);
+                    _trace.Emit(TraceKind.Security, $"SAM user logged on: '{account.Principal.Name}'");
+                    return token;
+                }
+                _trace.Emit(TraceKind.Security, $"SAM logon denied for '{user}'");
+                throw new UnauthorizedAccessException("invalid user or password");
+            }
             var u = FindAccount(user);
             if (u is null || !u.Enabled || u.Principal.Sid == "S-1-5-18" || !CryptographicOperations.FixedTimeEquals(Hash(password, u.Salt), u.Password))
             {
@@ -189,11 +283,22 @@ public sealed class SecurityAccounts
     {
         lock (_gate)
         {
+            if (_sam is not null && FindAccount(user) is null)
+            {
+                var account = RequireSamUser(user);
+                if ((account.Flags & SamDatabase.Disabled) != 0) throw new UnauthorizedAccessException("account is disabled");
+                return CreateSamToken(account, []);
+            }
             var u = RequireUser(user);
             if (!u.Enabled) throw new UnauthorizedAccessException("account is disabled");
             return CreateToken(u, []);
         }
     }
+
+    private AccessToken CreateSamToken(SamDatabase.User user, IReadOnlyList<SecurityPrincipal> localGroups) =>
+        new(user.Principal, _sam!.Membership(user).Concat([_groups["Everyone"], _groups["Authenticated Users"]])
+            .Concat(localGroups).DistinctBy(g => g.Sid),
+            _samPrivileges.TryGetValue(user.Principal.Sid, out var privileges) ? privileges : ["SeChangeNotifyPrivilege"]);
 
     private AccessToken CreateToken(Account account, IReadOnlyList<SecurityPrincipal> localGroups)
     {

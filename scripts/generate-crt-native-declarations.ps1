@@ -6,7 +6,7 @@
 .DESCRIPTION
     Reads docs/crt-api-classification.csv, keeps rows whose status is "safe-native", and emits
     src/ImaginedNT.Apis.Crt/CrtNativeApis.cs. Each declaration also gets a ucrtbase!name alias so
-    guests that import the backing DLL directly are covered by NativeApiPolicy.DeclaredOnly.
+    guests that import the backing DLL directly are covered when unimplemented API fallback is disabled.
 
     The CSV is the curated source of truth; do not hand-edit the generated C# file.
 

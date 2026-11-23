@@ -12,6 +12,7 @@ namespace ImaginedNT.AppShared.Gui;
 public sealed class WindowManager : IDisposable
 {
     public IWindowDrawing? Drawing { get; set; }
+    public event Action<int>? WindowClosed;
     private static readonly string[] BuiltInClasses = ["STATIC", "BUTTON", "EDIT", "COMBOBOX", "LISTBOX", "SCROLLBAR"];
 
     private static readonly uint[] LightColorsArgb =
@@ -941,6 +942,13 @@ public sealed class WindowManager : IDisposable
         }
     }
 
+    public int GetWindowProcessId(ulong handle)
+    {
+        lock (_gate) return _windows.TryGetValue(handle, out var window) ? window.ProcessId : 0;
+    }
+
+    public void NotifyWindowClosed(int processId) => WindowClosed?.Invoke(processId);
+
     private void AddSnapshotLocked(List<WindowSnapshot> result, GuestWindow window, int zOrder)
     {
         var visible = window.Visible && !window.Minimized && window.Desktop == _displayDesktop;
@@ -1341,7 +1349,7 @@ public sealed class WindowManager : IDisposable
         }
     }
 
-    public bool Character(char character)
+    public bool Character(char character, uint scanCode = 0, bool extended = false, uint repeatCount = 1)
     {
         lock (_gate)
         {
@@ -1349,7 +1357,11 @@ public sealed class WindowManager : IDisposable
             var target = _focusHwnd != 0 ? _focusHwnd : _foregroundHwnd;
             if (!CanInputLocked(target)) return false;
             var alt = IsKeyDownLocked(Win32.VK_MENU);
-            PostMessageLocked(target, alt ? Win32.WM_SYSCHAR : Win32.WM_CHAR, character, 1);
+            var lParam = Math.Clamp(repeatCount, 1u, 0xFFFFu)
+                | ((long)(scanCode & 0xFF) << 16)
+                | (extended ? 1L << 24 : 0)
+                | (alt ? 1L << 29 : 0);
+            PostMessageLocked(target, alt ? Win32.WM_SYSCHAR : Win32.WM_CHAR, character, lParam);
             return true;
         }
     }

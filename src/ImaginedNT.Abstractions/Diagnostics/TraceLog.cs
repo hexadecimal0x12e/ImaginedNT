@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace ImaginedNT.Core.Diagnostics;
 
@@ -42,8 +43,13 @@ public sealed class TraceLog : IDisposable
     private long _sequence;
     public string? FilePath { get; }
 
-    public TraceLog(TextWriter? console = null, string? filePath = null)
+    public bool VerboseMode { get; }
+
+    public TraceLog(TextWriter? console = null, string? filePath = null) : this(console, filePath, true) { }
+
+    public TraceLog(TextWriter? console, string? filePath, bool verboseMode)
     {
+        VerboseMode = verboseMode;
         _console = console;
         if (!string.IsNullOrWhiteSpace(filePath))
         {
@@ -64,16 +70,25 @@ public sealed class TraceLog : IDisposable
         get { lock (_gate) return _events.Count; }
     }
 
+    private bool IsEnabled(TraceKind kind) => VerboseMode ||
+        kind is TraceKind.Warning or TraceKind.Error or TraceKind.Process or TraceKind.Security;
+
+    public void Emit(TraceKind kind, [InterpolatedStringHandlerArgument("", nameof(kind))] ref MessageHandler message,
+        int processId = 0, int threadId = 0)
+    {
+        if (IsEnabled(kind)) Emit(kind, message.GetMessage(), processId, threadId);
+    }
+
     public void Emit(TraceKind kind, string message, int processId = 0, int threadId = 0)
     {
+        if (!IsEnabled(kind)) return;
         var ev = new TraceEvent(DateTimeOffset.Now, kind, processId, threadId, message);
         lock (_gate)
         {
             if (_disposed) return;
             var sequence = ++_sequence;
             _events.Add(ev);
-            var line = $"{ev.Timestamp:HH:mm:ss.fff} [p{ev.ProcessId}:t{ev.ThreadId}] {kind,-9} {message}";
-            _console?.WriteLine(line);
+            _console?.WriteLine($"{ev.Timestamp:HH:mm:ss.fff} [p{ev.ProcessId}:t{ev.ThreadId}] {kind,-9} {message}");
             if (_file is not null)
             {
                 _file.WriteLine($"{{\"ts\":\"{ev.Timestamp:O}\",\"seq\":{sequence},\"hostPid\":{Environment.ProcessId},\"managedTid\":{Environment.CurrentManagedThreadId},\"pid\":{ev.ProcessId},\"tid\":{ev.ThreadId},\"kind\":\"{kind}\",\"msg\":{JsonEscape(message)}}}");
@@ -86,6 +101,32 @@ public sealed class TraceLog : IDisposable
         }
     }
     
+
+    public void Info([InterpolatedStringHandlerArgument("")] ref MessageHandler message, int pid = 0, int tid = 0)
+        => Emit(TraceKind.Info, ref message, pid, tid);
+
+    [InterpolatedStringHandler]
+    public ref struct MessageHandler
+    {
+        private DefaultInterpolatedStringHandler _message;
+
+        public MessageHandler(int literalLength, int formattedCount, TraceLog log, out bool enabled)
+            : this(literalLength, formattedCount, log, TraceKind.Info, out enabled) { }
+
+        public MessageHandler(int literalLength, int formattedCount, TraceLog log, TraceKind kind, out bool enabled)
+        {
+            enabled = log.IsEnabled(kind);
+            _message = enabled ? new(literalLength, formattedCount) : default;
+        }
+
+        public void AppendLiteral(string value) => _message.AppendLiteral(value);
+        public void AppendFormatted<T>(T value, int alignment = 0, string? format = null)
+            => _message.AppendFormatted(value, alignment, format);
+        public void AppendFormatted(ReadOnlySpan<char> value, int alignment = 0, string? format = null)
+            => _message.AppendFormatted(value, alignment, format);
+
+        internal string GetMessage() => _message.ToStringAndClear();
+    }
 
     public void Info(string message, int pid = 0, int tid = 0) => Emit(TraceKind.Info, message, pid, tid);
     public void Warn(string message, int pid = 0, int tid = 0) => Emit(TraceKind.Warning, message, pid, tid);

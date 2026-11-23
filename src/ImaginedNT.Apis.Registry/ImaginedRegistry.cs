@@ -141,6 +141,7 @@ public static partial class ImaginedRegistry
     private static bool CanAccessKey(ApiCallContext ctx, RegistryKeyObject key, uint access)
     {
         var token = ctx.Thread.EffectiveToken;
+        if (key.Key.Hive.IsSamHive) return token.IsSystem;
         if (key.Key.Hive.Application) return true;
         if (token.IsSystem || token.Match("Administrators") >= 0) return true;
         if (key.Path.StartsWith("HKEY_USERS", StringComparison.OrdinalIgnoreCase)) return false;
@@ -150,6 +151,7 @@ public static partial class ImaginedRegistry
 
     private static bool CanCreateSubKey(RegistryKeyData key, AccessToken token)
     {
+        if (key.Hive.IsSamHive && !token.IsSystem) return false;
         if (key.UpdatedDacl is { } dacl) return dacl.Allows(token, CreateSubKey);
         if (key.SecurityDescriptor is not { } bytes ||
             new RawSecurityDescriptor(bytes, 0).DiscretionaryAcl is not { } acl) return true;
@@ -202,6 +204,7 @@ public static partial class ImaginedRegistry
     private static ulong NewHandle(ApiCallContext ctx, RegistryKeyObject parent, RegistryKeyData key,
         string path, uint access, bool inherit = false)
     {
+        if (key.Hive.IsSamHive && !ctx.Thread.EffectiveToken.IsSystem) return 0;
         if (key.UpdatedDacl is { } dacl && !dacl.Allows(ctx.Thread.EffectiveToken, access)) return 0;
         var suffix = string.Join("\\", path.Split('\\', StringSplitOptions.RemoveEmptyEntries));
         using var obj = new RegistryKeyObject(parent.Store, key,
@@ -376,7 +379,9 @@ public static partial class ImaginedRegistry
         }
         return WithKey(ctx, SetValue, key =>
         {
-            var target = key.Store.Create(key.Key, path, "", out _);
+            var target = key.Store.Create(key.Key, path, "", out _,
+                canCreate: parent => !parent.Hive.IsSamHive || ctx.Thread.EffectiveToken.IsSystem);
+            if (target.Hive.IsSamHive && !ctx.Thread.EffectiveToken.IsSystem) return Win32Error.AccessDenied;
             key.Store.SetValue(target, name, type, bytes);
             return 0;
         });
@@ -437,6 +442,7 @@ public static partial class ImaginedRegistry
                 return Win32Error.InvalidParameter;
             if ((flags & 0x00020000) != 0) return Win32Error.NotSupported;
             var target = RegistryStore.Find(key.Key, path);
+            if (target?.Hive.IsSamHive == true && !ctx.Thread.EffectiveToken.IsSystem) return Win32Error.AccessDenied;
             if (target is null || !target.Values.TryGetValue(name, out var value))
             {
                 if (key.Path.Contains(@"\Services\RpcSs", StringComparison.OrdinalIgnoreCase) ||
@@ -509,6 +515,7 @@ public static partial class ImaginedRegistry
         return WithKey(ctx, SetValue, key =>
         {
             var target = RegistryStore.Find(key.Key, path);
+            if (target?.Hive.IsSamHive == true && !ctx.Thread.EffectiveToken.IsSystem) return Win32Error.AccessDenied;
             if (target is null || !target.Values.ContainsKey(name)) return Win32Error.FileNotFound;
             key.Store.DeleteValue(target, name);
             return 0;
@@ -544,6 +551,7 @@ public static partial class ImaginedRegistry
             }
             var parent = RegistryStore.Find(key.Key, string.Join("\\", parts[..^1]));
             if (parent is null || !parent.SubKeys.TryGetValue(parts[^1], out var child)) return Win32Error.FileNotFound;
+            if (child.Hive.IsSamHive && !ctx.Thread.EffectiveToken.IsSystem) return Win32Error.AccessDenied;
             if (!recursive && child.SubKeys.Count != 0) return Win32Error.AccessDenied;
             key.Store.DeleteKey(parent, parts[^1]);
             return 0;

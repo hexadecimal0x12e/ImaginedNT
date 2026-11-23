@@ -7,6 +7,7 @@ using ImaginedNT.Core.Pe;
 using ImaginedNT.Core.Objects;
 using ImaginedNT.Core.Runtime;
 using ImaginedNT.Core.Security;
+using ImaginedNT.AppShared.Gui;
 
 namespace ImaginedNT.FullTrustApp.MockWindows;
 
@@ -14,10 +15,289 @@ internal sealed partial class VirtualWindowsSystem
 {
     internal bool UsesWindowsImages => _runtime.Installation is not null;
 
+    internal Task StartSystemConsoleAsync(uint id, bool automatic = false)
+    {
+        if (!UsesWindowsImages) throw new NotSupportedException("系统控制台仅适用于 Windows 镜像会话。");
+        VirtualInteractiveSession s;
+        lock (_gate) s = _sessions.FirstOrDefault(s => s.Id == id) ?? throw new ArgumentException("会话不存在。");
+        return EnqueueAsync(s.Commands, async (c, token) =>
+        {
+            if (s.State != VirtualSessionState.Active || s.Shell is not { ExitCode: null } shell ||
+                s.UserToken is not { } userToken || _runtime.WindowStations.GetInputDesktop(id) != s.Desktop)
+                throw new UnauthorizedAccessException("只能在当前交互桌面为已登录用户启动系统控制台。");
+
+            lock (_gate)
+                if (automatic && s.SystemConsoles.Count != 0) return;
+
+            await StartUserProcessOnDesktopAsync(s, shell, userToken, Path.Combine(_runtime.Installation!.SystemDirectory, "cmd.exe"),
+                "\"C:\\Windows\\System32\\cmd.exe\"", token);
+        });
+    }
+
+    private bool ConnectChildConsole(ImaginedProcess parent, ImaginedThread main, bool newConsole, string? title)
+    {
+        if (!UsesWindowsImages) return false;
+        VirtualInteractiveSession? session;
+        lock (_gate)
+        {
+            session = _sessions.FirstOrDefault(s => s.Id == main.Process.SessionId &&
+                s.State is (VirtualSessionState.Active or VirtualSessionState.Locked) &&
+                s.UserToken?.AuthenticationId == main.Process.Token.AuthenticationId &&
+                parent.Token.AuthenticationId == main.Process.Token.AuthenticationId &&
+                parent.StartupDesktop == s.Desktop && IsUserDesktopProcess(s, main.Process, s.Desktop.WindowStation.UserAuthenticationId));
+            if (session is not null)
+                newConsole |= !session.SystemConsoles.Any(h => h.Clients.Contains(parent));
+        }
+        if (session is null) return false;
+
+        var host = ConnectSystemConsoleAsync(session, parent, main, newConsole, title, _shutdown.Token)
+            .GetAwaiter().GetResult();
+        if (host is null) return false;
+        if (newConsole) _ = ShowChildConsoleAsync(host.Server!);
+        return true;
+    }
+
+    private async Task<SystemConsole?> ConnectSystemConsoleAsync(VirtualInteractiveSession s, ImaginedProcess parent,
+        ImaginedThread main, bool newConsole, string? title, CancellationToken token)
+    {
+        var client = main.Process;
+        SystemConsole? host;
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (s.State is not (VirtualSessionState.Active or VirtualSessionState.Locked))
+                throw new InvalidOperationException("交互会话已关闭。");
+            host = newConsole ? new SystemConsole() : s.SystemConsoles.FirstOrDefault(h =>
+                h.Server is { ExitCode: null, IsTerminating: false } && h.Clients.Contains(parent));
+            if (host is null) return null;
+            if (newConsole) s.SystemConsoles.Add(host);
+            host.Clients.Add(client);
+        }
+
+        try
+        {
+            if (newConsole)
+                await StartConhostAsync(parent, "WinSta0\\Default", host.Device, server =>
+                {
+                    lock (_gate) host.Server = server;
+                }, token);
+            using var device = new ConDrvFileObject(@"\Device\ConDrv", host.Device.DeviceControl);
+            client.Handles.Seed(ConDrvFileObject.ServerHandle, device, 0x0012_019F);
+            host.Device.ConnectConDrvClient(main, token, title);
+            return host;
+        }
+        catch
+        {
+            bool closeHost;
+            lock (_gate)
+            {
+                host.Clients.Remove(client);
+                closeHost = host.Clients.Count == 0 && s.SystemConsoles.Remove(host);
+            }
+            host.Device.DisconnectConDrvClient(client);
+            if (closeHost || newConsole)
+            {
+                host.Device.Complete();
+                await StopProcessAsync(host.Server);
+            }
+            throw;
+        }
+    }
+
+    private async Task ShowSystemConsoleAsync(ImaginedProcess server, CancellationToken token)
+    {
+        var manager = GuiLibrary.GetManager(_runtime);
+        var window = await WaitForConhostWindowAsync(manager, server, token);
+        if (!window.Maximized && !window.Minimized)
+        {
+            var positions = manager.Snapshot().Where(w => w.Handle != window.Handle && w.Desktop == window.Desktop &&
+                !w.IsChild && !w.Minimized && w.ClassName.Equals("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase))
+                .Select(w => (w.Outer.X, w.Outer.Y)).ToHashSet();
+            var rect = window.Outer;
+            var offset = 0;
+            while (rect.X + offset + 48 < manager.ScreenWidth && rect.Y + offset + 48 < manager.ScreenHeight &&
+                positions.Contains((rect.X + offset, rect.Y + offset)))
+                offset += 24;
+            if (offset != 0)
+                manager.MoveWindow(window.Handle, rect.X + offset, rect.Y + offset, rect.Width, rect.Height);
+        }
+        PresentSystemConsole(manager, window, initialize: true);
+    }
+
+    private async Task ShowChildConsoleAsync(ImaginedProcess server)
+    {
+        try { await ShowSystemConsoleAsync(server, _shutdown.Token); }
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (server.ExitCode is null) _runtime.Trace.Warn($"system console window failed: {ex}", server.Id);
+        }
+    }
+
+    private async Task<ImaginedProcess> StartConhostAsync(ImaginedProcess parent, string desktop,
+        VirtualConsole console, Action<ImaginedProcess> register, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var path = Path.Combine(_runtime.Installation!.SystemDirectory, "conhost.exe");
+        var process = _runtime.CreateProcess(new ProcessCreateOptions
+        {
+            ImagePath = path,
+            CommandLine = "\"C:\\Windows\\System32\\conhost.exe\" --server 0x4344",
+            CurrentDirectory = parent.CurrentDirectory,
+            ParentId = parent.Id,
+            SessionId = parent.SessionId,
+            Desktop = desktop,
+            SandboxRoot = parent.FileSystem.Root,
+            Token = parent.Token,
+            IsRoot = false,
+            Environment = parent.GetEnvironmentVariables()
+        });
+        register(process);
+        using (var device = new ConDrvFileObject(@"\Device\ConDrv", console.DeviceControl))
+            process.Handles.Seed(ConDrvFileObject.ServerHandle, device, 0x0012_019F, inheritable: true);
+        process.Handles.Close(0);
+        process.Handles.Close(1);
+        process.Handles.Close(2);
+        await Task.Run(() => { token.ThrowIfCancellationRequested(); process.LoadImage(path); }, token);
+        if (!process.EnsureMainThread().Start()) throw new InvalidOperationException("conhost 主线程未能启动。");
+        if (!console.WaitForServer(token, TimeSpan.FromSeconds(10)))
+            throw new TimeoutException("conhost.exe 未在 10 秒内注册 ConDrv 服务端。");
+        if (process.ExitCode is int exit)
+            throw new InvalidOperationException($"conhost.exe 已退出，退出码 0x{unchecked((uint)exit):X8}。");
+        return process;
+    }
+
+    private static async Task<WindowSnapshot> WaitForConhostWindowAsync(WindowManager manager, ImaginedProcess process,
+        CancellationToken token)
+    {
+        WindowSnapshot? window = null;
+        for (var i = 0; i < 100 && process.ExitCode is null; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            window = FindSystemConsoleWindow(manager, process.Id);
+            if (window is not null) break;
+            await Task.Delay(100, token);
+        }
+        if (process.ExitCode is int exitCode)
+            throw new InvalidOperationException($"conhost.exe 已退出，退出码 0x{unchecked((uint)exitCode):X8}。");
+        if (window is null) throw new TimeoutException("conhost.exe 未在 10 秒内创建桌面窗口。");
+        return window;
+    }
+
+    internal void EnsureLogonConhost(uint sessionId, bool reopen = false)
+    {
+        ImaginedProcess? running = null;
+        lock (_gate)
+        {
+            if (IsStopping || !UsesWindowsImages) return;
+            var s = _sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (s is null || s.Console is not { ForLogonUi: true, ScreenVersion: > 0 } console ||
+                s.SessionHost?.MainThread is not { IsFinished: false } client) return;
+            if (s.LogonConhostTask is { IsCompleted: false })
+            {
+                if (reopen) running = s.LogonConhost;
+            }
+            else if (reopen || s.LogonConhostSource != console)
+            {
+                s.LogonConhostSource = console;
+                s.LogonConhostTask = Task.Run(() => RunLogonConhostAsync(s, client, console, _shutdown.Token));
+            }
+        }
+        if (running is not { ExitCode: null, IsTerminating: false }) return;
+        var manager = GuiLibrary.GetManager(_runtime);
+        if (FindSystemConsoleWindow(manager, running.Id) is { } window)
+            PresentSystemConsole(manager, window);
+    }
+
+    private async Task RunLogonConhostAsync(VirtualInteractiveSession s, ImaginedThread client,
+        VirtualConsole source, CancellationToken token)
+    {
+        var console = new VirtualConsole();
+        ImaginedProcess? process = null;
+        try
+        {
+            process = await StartConhostAsync(client.Process, "WinSta0\\Winlogon", console, p =>
+            {
+                process = p;
+                lock (_gate)
+                {
+                    s.LogonConhost = p;
+                    s.LogonConhostDevice = console;
+                }
+            }, token);
+            console.ConnectConDrvClient(client, token, "登录");
+            var manager = GuiLibrary.GetManager(_runtime);
+            var window = await WaitForConhostWindowAsync(manager, process, token);
+            PresentSystemConsole(manager, window, initialize: true);
+            _runtime.Trace.Info($"logon conhost started: session={s.Id}, hwnd=0x{window.Handle:X}", process.Id);
+            long version = -1;
+            while (process.ExitCode is null && !process.IsTerminating && !client.IsFinished && !token.IsCancellationRequested)
+            {
+                lock (_gate)
+                    if (s.Console != source || s.State == VirtualSessionState.Stopped) break;
+
+                var current = source.ScreenVersion;
+                if (version != current)
+                {
+                    console.PresentConDrvScreen(client.Process, source, token);
+                    version = current;
+                }
+                console.RelayConDrvKeys(client.Process, source, token);
+                await Task.Delay(60, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested || process is { IsTerminating: true }) { }
+        catch (Exception ex)
+        {
+            _runtime.Trace.Error($"logon conhost failed: session={s.Id}: {ex}", process?.Id ?? client.Process.Id);
+        }
+        finally
+        {
+            console.Complete();
+            try { await StopProcessAsync(process); }
+            finally
+            {
+                lock (_gate)
+                {
+                    s.LogonConhost = null;
+                    s.LogonConhostDevice = null;
+                }
+            }
+        }
+    }
+
+    private static WindowSnapshot? FindSystemConsoleWindow(WindowManager manager, int processId) =>
+        manager.Snapshot().FirstOrDefault(w => w.ProcessId == processId && !w.IsChild &&
+            w.ClassName.Equals("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase));
+
+    private static void PresentSystemConsole(WindowManager manager, WindowSnapshot window, bool initialize = false)
+    {
+        if (window.Minimized) manager.ShowWindow(window.Handle, Win32.SW_RESTORE);
+        else if (!window.Visible)
+        {
+            manager.SetVisible(window.Handle, true);
+            manager.PostMessage(window.Handle, Win32.WM_SHOWWINDOW, 1, 0);
+        }
+
+        if (manager.GetWindowRect(window.Handle, out var rect, out _) &&
+            (rect.Width <= 1 || rect.Height <= 1 || rect.Right <= 0 || rect.Bottom <= 0 ||
+             rect.X >= manager.ScreenWidth || rect.Y >= manager.ScreenHeight))
+        {
+            manager.ResizeWindow(window.Handle, 0, 0,
+                rect.Width > 1 ? rect.Width : Math.Min(800, manager.ScreenWidth),
+                rect.Height > 1 ? rect.Height : Math.Min(480, manager.ScreenHeight));
+        }
+        manager.Activate(window.Handle);
+        if (initialize && manager.GetWindowRect(window.Handle, out _, out var client))
+            manager.PostMessage(window.Handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(client.Width, client.Height));
+        manager.Drawing?.Invalidate(window.Handle, erase: true);
+        manager.PostMessage(window.Handle, Win32.WM_PAINT, 0, 0);
+    }
+
     private async Task BootWindowsImagesAsync()
     {
         await Task.Run(InspectWindowsImages, _shutdown.Token);
-        EnsureImageAccounts();
+        _runtime.Trace.Info($"guest SAM account domain ready: {_runtime.Security.DomainSid}");
 
         await StartAsync("smss", null, 0, "WinSta0\\Default", async (c, token) =>
         {
@@ -139,6 +419,7 @@ internal sealed partial class VirtualWindowsSystem
             _runtime.WindowStations.SwitchDesktop(s.SecureDesktop);
             var commandHost = await StartAsync("sessionhost", c.Process, s.Id, "WinSta0\\Winlogon", EmptyAsync,
                 body: (host, ct) => ReadCommandsAsync(s.Commands, host, ct), ct: token);
+            lock (_gate) s.SessionHost = commandHost;
             _runtime.Trace.Info($"session command host ready: session={s.Id}, pid={commandHost.Id}");
             await StartCsrssAsync(c.Process, s.Id, "WinSta0\\Default", token);
             _runtime.Trace.Info($"interactive session prepared before LSM: session={s.Id}");
@@ -226,13 +507,12 @@ internal sealed partial class VirtualWindowsSystem
         var processes = _runtime.Processes.Where(p => !p.IsTerminating && p.ExitCode is null).ToArray();
         foreach (var s in _sessions.Where(s => s.Winlogon is not null && s.State != VirtualSessionState.Stopped))
         {
-            if (s.ConsoleShell is not null || s.LogonUI?.IsImaginedProcess == true ||
-                s.State == VirtualSessionState.SigningOut) continue;
+            if (s.State == VirtualSessionState.SigningOut) continue;
             if (s.Winlogon!.ExitCode is not null)
             {
                 s.LogonUI = s.Shell = null;
                 s.UserToken = null;
-                ResetUserConsole(s);
+                ResetSystemConsoles(s);
                 SetState(s, VirtualSessionState.Stopped);
                 continue;
             }
@@ -251,8 +531,8 @@ internal sealed partial class VirtualWindowsSystem
             else if (s.UserToken is { } previous && stationLogon != previous.AuthenticationId &&
                 (stationLogon != 0 || inputDesktop != s.Desktop)) s.UserToken = null;
 
-            if (s.UserToken is null && candidate is null && s.UserConsole is not null && stationLogon != s.UserConsoleLogon)
-                ResetUserConsole(s);
+            if (s.UserToken is null && candidate is null)
+                ResetSystemConsoles(s);
             var state = s.State;
             if (s.UserToken is not null)
                 state = inputDesktop == s.Desktop ? VirtualSessionState.Active : VirtualSessionState.Locked;
@@ -271,37 +551,16 @@ internal sealed partial class VirtualWindowsSystem
         p.SessionId == s.Id && p.StartupDesktop == s.Desktop && !p.Token.IsSystem &&
         p.Token.Match("S-1-5-4") >= 0 && (stationLogon is 0 or 0x3E7 || stationLogon == p.Token.AuthenticationId);
 
-    private static void ResetUserConsole(VirtualInteractiveSession s)
+    private static void ResetSystemConsoles(VirtualInteractiveSession s)
     {
-        s.UserConsole?.Complete();
-        s.UserConsole = null;
-        s.UserConsoleLogon = 0;
+        foreach (var host in s.SystemConsoles) host.Device.Complete();
+        s.SystemConsoles.Clear();
     }
 
-    private VirtualConsole? GetImageProcessConsole(VirtualInteractiveSession s, ImaginedProcess p)
+    private static VirtualConsole? GetImageProcessConsole(VirtualInteractiveSession s, ImaginedProcess p)
     {
         if (p.Token.IsSystem && p.StartupDesktop == s.SecureDesktop) return s.Console;
-        if (s.Desktop is null || !IsUserDesktopProcess(s, p, s.Desktop.WindowStation.UserAuthenticationId)) return null;
-        if (s.UserConsoleLogon == p.Token.AuthenticationId) return s.UserConsole;
-        if (!IsImage(p, "cmd.exe")) return null;
-        ResetUserConsole(s);
-        s.UserConsoleLogon = p.Token.AuthenticationId;
-        return s.UserConsole = new VirtualConsole();
-    }
-
-    internal const string ConsoleLogonUser = "void";
-
-    private void EnsureImageAccounts()
-    {
-        if (_runtime.Security.FindUser(ConsoleLogonUser) is not null)
-        {
-            _runtime.Trace.Info($"console logon account '{ConsoleLogonUser}' is available");
-            return;
-        }
-        var registry = RegistryStore.Get(_runtime, _runtime.Installation!.Root);
-        var user = _runtime.Security.CreateImageUser(ConsoleLogonUser, registry.ReadImageAccount(ConsoleLogonUser));
-        _runtime.Security.SetGroupMembership(ConsoleLogonUser, "Administrators");
-        _runtime.Trace.Info($"provisioned console logon account '{user.Name}' SID={user.Sid}");
+        return s.SystemConsoles.FirstOrDefault(h => h.Server == p || h.Clients.Contains(p))?.Device;
     }
 
     private async Task StartWindowsLogonUiAsync(VirtualInteractiveSession s, ImaginedProcess winlogon, CancellationToken token)
@@ -345,188 +604,37 @@ internal sealed partial class VirtualWindowsSystem
     private ImaginedProcess? FindWindowsLogonUi(VirtualInteractiveSession s) =>
         _runtime.Processes.FirstOrDefault(p => p.SessionId == s.Id && p.ExitCode is null && IsImage(p, "LogonUI.exe"));
 
-    /// <summary>
-    /// Starts the managed LogonUI console TUI.  The real LogonUI is a GUI process and this
-    /// Windows image has no guest GDI text stack, so the login experience is provided as a
-    /// Server Core style console process instead of a window.
-    /// </summary>
-    private Task StartConsoleLogonAsync(VirtualInteractiveSession s)
-    {
-        if (s.LogonUI is { ExitCode: null }) return Task.CompletedTask;
-        var console = s.Console ??= new VirtualConsole();
-        var path = Path.Combine(_runtime.Installation!.SystemDirectory, "LogonUI.exe");
-        var process = _runtime.CreateImaginedProcess(new ProcessCreateOptions
-        {
-            ImagePath = path,
-            CommandLine = "\"C:\\Windows\\System32\\LogonUI.exe\" /console",
-            CurrentDirectory = @"C:\Windows\System32",
-            ParentId = s.Winlogon?.Id,
-            SessionId = s.Id,
-            Desktop = "WinSta0\\Winlogon",
-            IsRoot = false,
-            Token = _runtime.Security.SystemToken,
-            StandardInput = console.InputStream,
-            StandardOutput = console.OutputStream,
-            StandardError = console.OutputStream
-        }, (context, token) => RunConsoleLogonAsync(s, context, token));
-        s.LogonUI = process;
-        try
-        {
-            if (!process.EnsureMainThread().Start()) throw new InvalidOperationException("无法启动登录控制台。");
-            _runtime.Trace.Info($"console LogonUI TUI started: session={s.Id}, pid={process.Id}");
-        }
-        catch (Exception ex)
-        {
-            _runtime.Trace.Error($"console LogonUI failed to start: session={s.Id}: {ex}", process.Id);
-        }
-        return Task.CompletedTask;
-    }
-
-    private async Task<int> RunConsoleLogonAsync(VirtualInteractiveSession s, ImaginedProcessContext c, CancellationToken token)
-    {
-        var console = s.Console ?? throw new InvalidOperationException("会话没有控制台。");
-        try
-        {
-            console.MaskInput = false;
-            console.Write(BuildLogonBanner());
-            while (!token.IsCancellationRequested)
-            {
-                console.MaskInput = false;
-                console.Write("用户名: ");
-                var user = await console.ReadLineAsync(token);
-                if (user is null) break;
-                user = user.Trim();
-                if (user.Length == 0) continue;
-                console.MaskInput = true;
-                console.Write("密码: ");
-                var password = await console.ReadLineAsync(token);
-                console.MaskInput = false;
-                if (password is null) break;
-                try
-                {
-                    var userToken = await AuthenticateAsync(user, password);
-                    console.Write($"\r\n登录成功：{userToken.User.Name} ({userToken.User.Sid})\r\n正在启动命令提示符...\r\n");
-                    await SignInConsoleAsync(s, c, userToken, token);
-                    return 0;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    console.Write("\r\n用户名或密码不正确，请重试。\r\n");
-                    _runtime.Trace.Warn($"console logon denied: session={s.Id}, user={user}", c.Process.Id);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    console.Write($"\r\n登录失败：{ex.Message}\r\n");
-                    _runtime.Trace.Error($"console logon failed: session={s.Id}, user={user}: {ex}", c.Process.Id);
-                }
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception ex)
-        {
-            _runtime.Trace.Error($"console LogonUI TUI failed: session={s.Id}: {ex}", c.Process.Id);
-            console.Write($"\r\n登录控制台发生错误：{ex.Message}\r\n");
-        }
-        finally { console.MaskInput = false; }
-        return 0;
-    }
-
-    private string BuildLogonBanner()
-    {
-        var version = _runtime.Options.SimulatedWindowsVersion ?? new Version(10, 0, 19041, 0);
-        return "\r\n" +
-            $"  Microsoft Windows [Version {version.Major}.{version.Minor}.{Math.Max(version.Build, 0)}.{Math.Max(version.Revision, 0)}]\r\n" +
-            "  (c) ImaginedNT Project.  All rights reserved.\r\n\r\n" +
-            "  ImaginedNT 虚拟会话登录（Server Core 风格）\r\n" +
-            "  输入用户名后按 Enter；无密码账户直接按 Enter 跳过密码。\r\n\r\n";
-    }
-
-    private async Task SignInConsoleAsync(VirtualInteractiveSession s, ImaginedProcessContext c,
-        AccessToken userToken, CancellationToken token)
-    {
-        SetState(s, VirtualSessionState.SigningIn);
-        lock (_gate)
-        {
-            s.UserToken = userToken;
-            s.Shell = null;
-        }
-        SetDesktopSecurity(s);
-        var shell = StartSandboxConsoleShell(s, userToken.User.Name);
-        lock (_gate) s.ConsoleShell = shell;
-        SwitchDesktop(c, s.Desktop);
-        _runtime.SetActiveConsoleSession(s.Id);
-        SetState(s, VirtualSessionState.Active);
-        _runtime.Trace.Info($"console user signed in: session={s.Id}, user={userToken.User.Name}, cmdPid={shell.ProcessId}");
-    }
-
-    private ExternalConsoleShell StartSandboxConsoleShell(VirtualInteractiveSession s, string userName)
-    {
-        var console = s.Console ?? throw new InvalidOperationException("会话没有控制台。");
-        var shell = ExternalConsoleShell.Start(userName, console,
-            (exited, code) => OnConsoleShellExited(s, exited, code));
-        _runtime.Trace.Info($"console shell started: hostPid={shell.ProcessId}, image=cmd.exe, session={s.Id}");
-        return shell;
-    }
-
-    private void OnConsoleShellExited(VirtualInteractiveSession s, ExternalConsoleShell shell, int exitCode)
-    {
-        var removed = false;
-        lock (_gate)
-        {
-            if (s.ConsoleShell == shell)
-            {
-                s.ConsoleShell = null;
-                removed = true;
-            }
-        }
-        _runtime.Trace.Info($"console shell exited: session={s.Id}, pid={shell.ProcessId}, exit=0x{unchecked((uint)exitCode):X8}");
-        if (!removed || _shutdown.IsCancellationRequested || IsStopping) return;
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                ClearUser(s);
-                SetDesktopSecurity(s);
-                _runtime.WindowStations.SwitchDesktop(s.SecureDesktop);
-                s.Console?.Complete();
-                s.Console = new VirtualConsole();
-                SetState(s, VirtualSessionState.SignedOut);
-                await StartConsoleLogonAsync(s);
-            }
-            catch (Exception ex)
-            {
-                _runtime.Trace.Error($"console logon restart after cmd exit failed: session={s.Id}: {ex}");
-            }
-        });
-    }
-
-    internal async Task SignOutConsoleSessionAsync(uint id)
+    internal Task SignOutWindowsSessionAsync(uint id)
     {
         VirtualInteractiveSession s;
         lock (_gate) s = _sessions.FirstOrDefault(s => s.Id == id) ?? throw new ArgumentException("会话不存在。");
-        if (s.State is not (VirtualSessionState.Active or VirtualSessionState.Locked or VirtualSessionState.SigningOut)) return;
-        SetState(s, VirtualSessionState.SigningOut);
-        var shell = s.Shell;
-        ExternalConsoleShell? sandbox;
-        lock (_gate)
+        return EnqueueAsync(s.Commands, async (c, token) =>
         {
-            s.Shell = null;
-            sandbox = s.ConsoleShell;
-            s.ConsoleShell = null;
-        }
-        if (sandbox is not null) await sandbox.StopAsync();
-        await StopProcessAsync(shell);
-        var logonUi = s.LogonUI;
-        lock (_gate) s.LogonUI = null;
-        await StopProcessAsync(logonUi);
-        ClearUser(s);
-        SetDesktopSecurity(s);
-        s.Console?.Complete();
-        s.Console = new VirtualConsole();
-        _runtime.WindowStations.SwitchDesktop(s.SecureDesktop);
-        _runtime.Trace.Info($"console user signed out: session={s.Id}");
-        SetState(s, VirtualSessionState.SignedOut);
-        await StartConsoleLogonAsync(s);
+            if (s.State is not (VirtualSessionState.Active or VirtualSessionState.Locked)) return;
+            SetState(s, VirtualSessionState.SigningOut);
+            var userLogon = s.UserToken?.AuthenticationId;
+            lock (_gate)
+                foreach (var host in s.SystemConsoles) host.Device.Complete();
+            foreach (var process in _runtime.Processes.Reverse().Where(p => p.SessionId == id &&
+                !p.Token.IsSystem && p.Token.AuthenticationId == userLogon))
+                await StopProcessAsync(process);
+            await StopProcessAsync(s.LogonUI);
+            ClearUser(s);
+            lock (_gate)
+            {
+                ResetSystemConsoles(s);
+                s.Console?.Complete();
+                s.Console = new VirtualConsole(forLogonUi: true);
+            }
+            _runtime.WindowStations.SwitchDesktop(s.SecureDesktop);
+            if (s.Winlogon is { ExitCode: null } winlogon)
+            {
+                var logon = await StartWindowsImageAsync("LogonUI.exe", winlogon, s.Id, "WinSta0\\Winlogon", token,
+                    $"/flags:0x0 /state0:0x0 /state1:0x0 /testclientprocessid:{winlogon.Id}", critical: false);
+                lock (_gate) s.LogonUI = logon;
+            }
+            SetState(s, VirtualSessionState.SignedOut);
+        });
     }
 
     private void InspectWindowsImages()

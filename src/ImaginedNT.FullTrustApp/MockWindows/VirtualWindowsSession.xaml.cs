@@ -4,10 +4,8 @@ using ImaginedNT.Core.Runtime;
 using ImaginedNT.FullTrustApp.Hosting;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Animation;
 using Windows.Storage.Pickers;
-using Windows.System;
 using WinRT.Interop;
 
 namespace ImaginedNT.FullTrustApp.MockWindows;
@@ -20,14 +18,12 @@ public sealed partial class VirtualWindowsSession : Window
     private bool _updating;
     private bool _busy;
     private bool _closed;
+    private bool _messageDialogOpen;
+    private HostSession? _subscribedSession;
     private Storyboard? _bootFade;
-    private readonly StringBuilder _pendingConsole = new();
     private readonly StringBuilder _diagnosticConsoleOutput = new();
+    private readonly HashSet<(uint SessionId, int ShellId)> _autoConhostRequests = [];
     private VirtualConsole? _console;
-    private CompositorConsoleHost? _nativeConsole;
-    private bool _consoleVisible = true;
-    private bool _consoleShown;
-    private long _consoleScreenVersion;
     private VirtualSessionSnapshot? Selected => SessionSelector.SelectedIndex >= 0 && SessionSelector.SelectedIndex < _sessions.Length
         ? _sessions[SessionSelector.SelectedIndex] : null;
 
@@ -38,8 +34,6 @@ public sealed partial class VirtualWindowsSession : Window
         SetTitleBar(AppTitleBar);
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1360, 900));
         Compositor.SetHostWindow(this);
-        // The image-mode session renders the guest's own console (LogonUI text-mode logon UI and the
-        // guest cmd.exe) through a native console window parented into the compositor; see Sync().
         AppRuntime.Changed += UpdateSession;
         _timer.Tick += OnTick;
         Closed += OnClosed;
@@ -56,11 +50,9 @@ public sealed partial class VirtualWindowsSession : Window
         MessageFlyout.Hide();
         Compositor.Attach(null);
         Compositor.SetHostWindow(null);
+        UnsubscribeFromSession();
         _session = null;
         _console = null;
-        _pendingConsole.Clear();
-        _nativeConsole?.Dispose();
-        _nativeConsole = null;
     }
 
     private void OnTick(object? sender, object args)
@@ -81,15 +73,53 @@ public sealed partial class VirtualWindowsSession : Window
         if (!ReferenceEquals(_session, session))
         {
             MessageFlyout.Hide();
+            UnsubscribeFromSession();
             _session = session;
+            if (session is not null)
+            {
+                _subscribedSession = session;
+                session.System.MessageRequested += OnMessageRequested;
+            }
+            _autoConhostRequests.Clear();
             _console = null;
-            _pendingConsole.Clear();
             _diagnosticConsoleOutput.Clear();
-            _consoleVisible = true;
-            _nativeConsole?.Attach(null);
             Compositor.Attach(session?.Windows);
         }
         Sync();
+    }
+
+    private void UnsubscribeFromSession()
+    {
+        if (_subscribedSession is not null)
+            _subscribedSession.System.MessageRequested -= OnMessageRequested;
+        _subscribedSession = null;
+    }
+
+    private void OnMessageRequested(string message)
+    {
+        DispatcherQueue.TryEnqueue(() => _ = ShowMessageDialogAsync(message));
+    }
+
+    private async Task ShowMessageDialogAsync(string message)
+    {
+        if (_closed || _messageDialogOpen) return;
+        _messageDialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = ((FrameworkElement)Content).XamlRoot,
+                Title = "提示",
+                Content = message,
+                CloseButtonText = "确定",
+                DefaultButton = ContentDialogButton.Close
+            };
+            await dialog.ShowAsync();
+        }
+        finally
+        {
+            _messageDialogOpen = false;
+        }
     }
 
     private void Sync()
@@ -121,106 +151,39 @@ public sealed partial class VirtualWindowsSession : Window
         if (BootProgressRing.IsActive != spinning) BootProgressRing.IsActive = spinning;
 
         var console = selected is not null ? _session?.System.GetConsole(selected.Id) : null;
-        if (console is not null && _nativeConsole is null && _session?.System.UsesWindowsImages == true)
-        {
-            // Image-mode sessions render the guest's console (LogonUI's text-mode logon UI and the
-            // guest cmd.exe) in a real conhost window parented over the compositor; the XAML console
-            // panel below is only used by the simulated (non-image) sessions.
-            _nativeConsole = new CompositorConsoleHost();
-        }
         if (!ReferenceEquals(console, _console))
         {
             _console = console;
-            _pendingConsole.Clear();
             _diagnosticConsoleOutput.Clear();
-            _consoleScreenVersion = 0;
-            _nativeConsole?.Attach(console);
+        }
+        if (native && selected is not null)
+        {
+            if (selected.State == VirtualSessionState.Active && desktop == inputDesktop &&
+                selected.ShellId is int shellId && _autoConhostRequests.Add((selected.Id, shellId)))
+                _ = StartAutomaticSystemConsoleAsync(_session!.System, selected.Id);
+            if (secure && selected.State is (VirtualSessionState.SignedOut or VirtualSessionState.SigningIn or VirtualSessionState.Locked))
+                _session!.System.EnsureLogonConhost(selected.Id);
+            if (secure && console is not null)
+            {
+                _diagnosticConsoleOutput.Append(console.DrainOutput());
+                if (_diagnosticConsoleOutput.Length > 65536)
+                    _diagnosticConsoleOutput.Remove(0, _diagnosticConsoleOutput.Length - 65536);
+            }
         }
         PollSecureAttentionRequest();
         PollConsoleDiagnostics();
-        var showConsole = false;
-        if (_nativeConsole is not null && console is not null)
-        {
-            _nativeConsole.EnsureStarted();
-            var hostHwnd = WindowNative.GetWindowHandle(this);
-            if (_nativeConsole.TryBind(hostHwnd) && _nativeConsole.IsBound)
-            {
-                _nativeConsole.Attach(console);
-                // The native console is a real top-level window that sits above the XAML tree, so
-                // showing it before the splash has faded would cover the boot animation.  Keep it
-                // hidden until the splash is gone; its streamed/repainted content is still applied.
-                showConsole = _consoleVisible && BootAnimationPanel.Visibility != Visibility.Visible &&
-                    selected?.State != VirtualSessionState.Stopped && AppWindow.IsVisible;
-                if (showConsole)
-                {
-                    try
-                    {
-                        var scale = Compositor.XamlRoot?.RasterizationScale ?? 1.0;
-                        var origin = Compositor.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point(0, 0));
-                        _nativeConsole.MoveToCompositor(hostHwnd, (int)Math.Round(origin.X), (int)Math.Round(origin.Y),
-                            Math.Max(1, (int)Math.Round(Compositor.ActualWidth)),
-                            Math.Max(1, (int)Math.Round(Compositor.ActualHeight)), scale);
-                    }
-                    catch (Exception ex)
-                    {
-                        AppRuntime.Log.Warn($"native console positioning failed: {ex.Message}");
-                    }
-                    _nativeConsole.SetVisible(true);
-                    if (!_consoleShown) _nativeConsole.Focus(hostHwnd);
-                }
-                else _nativeConsole.SetVisible(false);
-                // Size the window before delivering the first output so the console wraps at
-                // the real column count instead of its initial 1-column client area.
-                var chunk = console.DrainOutput();
-                if (chunk.Length != 0)
-                {
-                    _pendingConsole.Append(chunk);
-                    _diagnosticConsoleOutput.Append(chunk);
-                    if (_diagnosticConsoleOutput.Length > 65536)
-                        _diagnosticConsoleOutput.Remove(0, _diagnosticConsoleOutput.Length - 65536);
-                }
-                if (_pendingConsole.Length != 0)
-                {
-                    _nativeConsole.SendText(_pendingConsole.ToString());
-                    _pendingConsole.Clear();
-                }
-                // Text-mode UIs (the console logon UI) draw into the console's screen buffer rather
-                // than its output stream; repaint the hosted window with the whole screen.
-                var screenVersion = console.ScreenVersion;
-                if (screenVersion != _consoleScreenVersion)
-                {
-                    _consoleScreenVersion = screenVersion;
-                    _nativeConsole.SendScreen(console.ScreenText());
-                }
-                _nativeConsole.SetMask(console.MaskInput);
-                var localEcho = selected?.State != VirtualSessionState.Active;
-                _nativeConsole.SetLocalEcho(localEcho);
-            }
-        }
-        if (!showConsole) _nativeConsole?.SetVisible(false);
-        _consoleShown = showConsole;
-        var xamlConsoleVisible = !native && _consoleVisible && console is not null && selected?.State != VirtualSessionState.Stopped;
-        ConsolePanel.Visibility = xamlConsoleVisible ? Visibility.Visible : Visibility.Collapsed;
-        if (xamlConsoleVisible && console is not null)
-        {
-            var output = console.DrainOutput();
-            if (output.Length != 0)
-            {
-                ConsoleOutput.Text += output;
-                if (ConsoleOutput.Text.Length > 65536) ConsoleOutput.Text = ConsoleOutput.Text[^65536..];
-                ConsoleScroll.ChangeView(null, ConsoleScroll.ExtentHeight, null, true);
-            }
-        }
         SasButton.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
         SasButton.IsEnabled = !_busy && native && secure && selected is not null;
-        ConsoleToggleButton.Visibility = Visibility.Collapsed;// console is not null ? Visibility.Visible : Visibility.Collapsed;
-        ConsoleToggleButton.Content = _consoleVisible && console is not null ? "显示桌面" : "显示控制台";
-        ConsoleToggleButton.IsEnabled = !_busy && console is not null;
+        SystemConsoleButton.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
+        var logonConsole = secure && console is { ForLogonUi: true, ScreenVersion: > 0 } &&
+            selected?.State is (VirtualSessionState.SignedOut or VirtualSessionState.SigningIn or VirtualSessionState.Locked);
+        SystemConsoleButton.Content = logonConsole ? "打开登录控制台" : "新建命令提示符";
+        SystemConsoleButton.IsEnabled = !_busy && (logonConsole ||
+            (selected?.State == VirtualSessionState.Active && desktop == inputDesktop));
         SessionSelector.IsEnabled = !_busy;
         BroadcastButton.IsEnabled = _session is not null;
         DesktopTitle.Text = desktop is null ? "虚拟 Windows 桌面" : $"{desktop.WindowStation.Name}\\{desktop.Name}";
-        SessionStatus.Text = selected is null ? "" : $"会话 {selected.Id} · {selected.UserName} · {StateText(selected.State)}" +
-            (selected.ShellId is int pid ? $" · {selected.ShellName} PID {pid}" : "");
+        SessionStatus.Text = selected is null ? "" : $"{selected.UserName} ({StateText(selected.State)}){Environment.NewLine}" + (selected.ShellId is int pid ? $"{selected.ShellName} PID {pid}" : "");
         ErrorText.Text = AppRuntime.Error;
         Compositor.Sync();
     }
@@ -278,22 +241,6 @@ public sealed partial class VirtualWindowsSession : Window
         _ => "已停止"
     };
 
-    private void OnToggleConsole(object sender, RoutedEventArgs args)
-    {
-        _consoleVisible = !_consoleVisible;
-        if (_consoleVisible) _nativeConsole?.Focus(WindowNative.GetWindowHandle(this));
-        Sync();
-    }
-
-    private void OnConsoleInputKeyDown(object sender, KeyRoutedEventArgs args)
-    {
-        if (args.Key != VirtualKey.Enter || _console is null) return;
-        var line = ConsoleInput.Text;
-        ConsoleOutput.Text += $"\r\n{line}\r\n";
-        _console.SendLine(line);
-        ConsoleInput.Text = "";
-        args.Handled = true;
-    }
 
     private async Task ExecuteAsync(string action, Func<HostSession, Task> execute)
     {
@@ -313,38 +260,23 @@ public sealed partial class VirtualWindowsSession : Window
         finally { _busy = false; Sync(); }
     }
 
-    private async void OnAddUser(object sender, RoutedEventArgs args)
+    private async void OnSystemConsole(object sender, RoutedEventArgs args)
     {
-        if (Selected is not { } selected) return;
-        await ExecuteAsync("创建用户", async s =>
+        if (Selected is not { } selected || _session is not { } session) return;
+        if (selected.State == VirtualSessionState.Active)
+            await ExecuteAsync("新建命令提示符", s => s.System.StartSystemConsoleAsync(selected.Id));
+        else
         {
-            var name = new TextBox { Header = "用户名", MaxLength = 64 };
-            var password = new PasswordBox { Header = "密码" };
-            var confirm = new PasswordBox { Header = "确认密码" };
-            var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
-            var content = new StackPanel { Spacing = 12 };
-            content.Children.Add(name);
-            content.Children.Add(password);
-            content.Children.Add(confirm);
-            content.Children.Add(error);
-            var dialog = new ContentDialog
-            {
-                XamlRoot = ((FrameworkElement)Content).XamlRoot, Title = "创建用户", Content = content,
-                PrimaryButtonText = "创建", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary
-            };
-            dialog.PrimaryButtonClick += (_, e) =>
-            {
-                if (!string.IsNullOrWhiteSpace(name.Text) && password.Password == confirm.Password) return;
-                e.Cancel = true;
-                error.Text = string.IsNullOrWhiteSpace(name.Text) ? "请输入用户名。" : "两次输入的密码不一致。";
-            };
-            try
-            {
-                if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-                    await s.System.CreateUserAsync(selected.Id, name.Text.Trim(), password.Password);
-            }
-            finally { password.Password = confirm.Password = ""; }
-        });
+            session.System.EnsureLogonConhost(selected.Id, reopen: true);
+            Compositor.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private static async Task StartAutomaticSystemConsoleAsync(VirtualWindowsSystem system, uint id)
+    {
+        try { await system.StartSystemConsoleAsync(id, automatic: true); }
+        catch (OperationCanceledException) when (system.IsStopping) { }
+        catch (Exception ex) { AppRuntime.ReportError("自动启动系统控制台", ex); }
     }
 
     private async void OnLock(object sender, RoutedEventArgs args)
@@ -359,9 +291,8 @@ public sealed partial class VirtualWindowsSession : Window
             // The guest text-mode logon UI reads the secure attention sequence from its console
             // input buffer (LockedView unlocks on any key, and the credential page expects SAS), so
             // queue the KEY_EVENT records there instead of only focusing the window.
-            _consoleVisible = true;
             SendSecureAttentionSequence();
-            _nativeConsole?.Focus(WindowNative.GetWindowHandle(this));
+            Compositor.Focus(FocusState.Programmatic);
             Sync();
             return;
         }

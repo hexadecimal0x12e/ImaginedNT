@@ -51,6 +51,7 @@ public sealed unsafe class VirtualMemoryManager : IDisposable
     private readonly object _gate = new();
     private readonly List<MemoryRegion> _regions = new();
     private readonly Dictionary<ulong, ulong> _ownedAllocations = new();
+    private readonly Dictionary<ulong, ulong> _fileViews = new();
     private readonly RuntimeMemory _memory;
     private readonly Dictionary<ulong, (ulong Address, uint Count)> _functionTables = new();
     private readonly Diagnostics.TraceLog? _trace;
@@ -116,6 +117,45 @@ public sealed unsafe class VirtualMemoryManager : IDisposable
             return removed is not null && _regions.Remove(removed);
         }
     }
+
+    public uint RegisterFileView(ulong address, ulong size)
+    {
+        lock (_memory.Gate)
+        lock (_gate)
+        {
+            if (_disposed) return NtStatus.ProcessIsTerminating;
+            if (!_memory.CanAllocate(0, size)) return NtStatus.NoMemory;
+            AddRegion(new MemoryRegion
+            {
+                BaseAddress = address, RegionSize = size, AllocationBase = address, AllocationSize = size,
+                Protection = MemoryProtection.ReadOnly, State = MemoryState.Commit, Type = MemoryType.Mapped,
+                Label = "File section"
+            });
+            _fileViews.Add(address, size);
+            _memory.UpdateUsage(_pid, 0, 0, 0, size);
+            return NtStatus.Success;
+        }
+    }
+
+    public bool TryUnmapFileView(ulong address, out uint status)
+    {
+        lock (_memory.Gate)
+        lock (_gate)
+        {
+            var view = _fileViews.FirstOrDefault(v => address >= v.Key && address - v.Key < v.Value);
+            status = NtStatus.InvalidAddress;
+            if (view.Value == 0) return false;
+            status = HostUnmapFileView(-1, (nint)view.Key);
+            if (status != NtStatus.Success) return true;
+            _regions.RemoveAll(r => r.AllocationBase == view.Key);
+            _fileViews.Remove(view.Key);
+            _memory.UpdateUsage(_pid, 0, view.Value, 0, 0);
+            return true;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("ntdll.dll", EntryPoint = "NtUnmapViewOfSection")]
+    private static extern uint HostUnmapFileView(nint process, nint address);
 
     public ulong MapImage(ulong preferredBase, ulong sizeOfImage, string label)
     {
@@ -497,6 +537,11 @@ public sealed unsafe class VirtualMemoryManager : IDisposable
             {
                 var status = TryFree(baseAddress, 0, FreeType.Release);
                 if (!NtStatus.IsSuccess(status)) _trace?.Warn($"could not release guest allocation at 0x{baseAddress:X}: 0x{status:X8}", _pid);
+            }
+            foreach (var address in _fileViews.Keys.ToArray())
+            {
+                TryUnmapFileView(address, out var status);
+                if (status != NtStatus.Success) _trace?.Warn($"could not unmap guest file view at 0x{address:X}: 0x{status:X8}", _pid);
             }
         }
     }

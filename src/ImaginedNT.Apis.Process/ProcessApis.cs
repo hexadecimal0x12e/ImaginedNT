@@ -13,6 +13,9 @@ public static class ProcessApis
     private const uint StartfUseStdHandles = 0x0000_0100;
     private const uint CreateUnicodeEnvironment = 0x0000_0400;
     private const uint CreateSuspended = 0x0000_0004;
+    private const uint DetachedProcess = 0x0000_0008;
+    private const uint CreateNewConsole = 0x0000_0010;
+    private const uint CreateNoWindow = 0x0800_0000;
     private const int ProcessInformationSize = 24;
     private const int StartupInfoSize = 104;
 
@@ -100,9 +103,11 @@ public static class ProcessApis
                 ParentId = ctx.Process.Id,
                 IsRoot = false
             });
-            ConsoleOutputBridge.BindStandardHandles(child);
             child.LoadImage(imagePath);
             var main = child.EnsureMainThread(suspended: true);
+            if (child.Image?.Image.Subsystem == 3)
+                ConsoleOutputBridge.ConnectChild(ctx.Process, main, newConsole: false, title: null);
+            ConsoleOutputBridge.BindStandardHandles(child);
             if (!main.Start())
                 throw new InvalidOperationException("the child main thread could not be started");
 
@@ -159,6 +164,13 @@ public static class ProcessApis
 
             var inheritHandles = ctx.ArgBool(4);
             var creationFlags = ctx.Arg32(5);
+            var newConsole = (creationFlags & CreateNewConsole) != 0;
+            var detached = (creationFlags & DetachedProcess) != 0 || (!newConsole && (creationFlags & CreateNoWindow) != 0);
+            if (newConsole && (creationFlags & DetachedProcess) != 0)
+            {
+                ctx.SetLastError(Win32Error.InvalidParameter);
+                return 0;
+            }
             var environmentPtr = ctx.Arg(6);
             var currentDirectory = ReadGuestString(ctx, 7, unicode);
             var startupInfo = ReadStartupInfo(ctx, ctx.Arg(8));
@@ -196,12 +208,16 @@ public static class ProcessApis
                 Environment = environment
             });
 
-            ConsoleOutputBridge.BindStandardHandles(child);
             child.LoadImage(imagePath);
-            child.ApplyStartupHandles(ctx.Process, inheritHandles, startupInfo.UseStandardHandles,
-                startupInfo.StandardInput, startupInfo.StandardOutput, startupInfo.StandardError);
-
             var main = child.EnsureMainThread(suspended: true);
+            var consoleApp = child.Image?.Image.Subsystem == 3;
+            var connected = !detached && consoleApp &&
+                ConsoleOutputBridge.ConnectChild(ctx.Process, main, newConsole, newConsole ? ReadStartupTitle(ctx, ctx.Arg(8), unicode) : null);
+            if (!detached || !consoleApp) ConsoleOutputBridge.BindStandardHandles(child);
+            child.ApplyStartupHandles(ctx.Process, inheritHandles, startupInfo.UseStandardHandles,
+                startupInfo.StandardInput, startupInfo.StandardOutput, startupInfo.StandardError,
+                skipConsoleHandles: consoleApp && (connected || newConsole || detached));
+
             var processObject = new ProcessObject(child);
             processHandle = ctx.Handles.Create(processObject, 0x001F_FFFF);
             processObject.Release();
@@ -307,6 +323,13 @@ public static class ProcessApis
         if (pointer == 0 || ctx.Read<uint>(pointer) < 24) return null;
         var desktop = ctx.Read<ulong>(pointer + 16);
         return desktop == 0 ? null : unicode ? ctx.ReadUnicodeString(desktop) : ctx.ReadAnsiString(desktop);
+    }
+
+    private static string? ReadStartupTitle(ApiCallContext ctx, ulong pointer, bool unicode)
+    {
+        if (pointer == 0 || ctx.Read<uint>(pointer) < 32) return null;
+        var title = ctx.Read<ulong>(pointer + 24);
+        return title == 0 ? null : unicode ? ctx.ReadUnicodeString(title) : ctx.ReadAnsiString(title);
     }
 
     private static IReadOnlyDictionary<string, string>? ReadEnvironmentBlock(ApiCallContext ctx, ulong pointer, bool unicode)

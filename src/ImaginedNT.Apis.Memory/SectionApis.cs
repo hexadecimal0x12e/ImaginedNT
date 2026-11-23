@@ -1,16 +1,15 @@
 using System.Runtime.InteropServices;
+using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Memory;
 using ImaginedNT.Core.Nt;
 using ImaginedNT.Core.Objects;
+using Microsoft.Win32.SafeHandles;
 using static ImaginedNT.Apis.ApiHelpers;
 
 namespace ImaginedNT.Core.Runtime;
 
 /// <summary>
-/// A pagefile-backed section (shared memory) object.  Guest addresses are host addresses in this
-/// runtime, so a section simply owns one host allocation and every mapped view aliases it; that
-/// gives real cross-process sharing for the named state RPCSS/RPCRT4 keep in
-/// <c>\RPC Control\DSEC*</c> sections.
+/// A section backed by a shared host allocation or a read-only file mapping.
 /// </summary>
 public sealed class SectionObject : NtObject
 {
@@ -19,6 +18,7 @@ public sealed class SectionObject : NtObject
     internal string? Path;
     internal uint Attributes;
     internal MemoryProtection InitialProtection;
+    internal SafeFileHandle? FileSection;
     internal readonly List<SectionView> Views = new();
     internal readonly object Gate = new();
 
@@ -29,6 +29,7 @@ public sealed class SectionObject : NtObject
 
     protected override void OnDispose()
     {
+        FileSection?.Dispose();
         if (Backing != 0)
         {
             VirtualFree((nint)Backing, 0, 0x8000 /* MEM_RELEASE */);
@@ -87,10 +88,10 @@ public static class SectionApis
     [VirtualApi("ntdll.dll", "NtCreateSection", ApiCategory.Memory, "ntdll!ZwCreateSection")]
     private static ulong CreateSection(ApiCallContext c)
     {
-        if (c.Arg(0) == 0 || !c.Memory.IsWritable(c.Arg(0), 8) || !c.Memory.IsWritable(c.Arg(1), 4))
+        if (!c.Memory.IsWritable(c.Arg(0), 8))
             return NtStatus.AccessViolation;
         c.Write(c.Arg(0), 0UL);
-        var access = c.Read<uint>(c.Arg(1));
+        var access = c.Arg32(1);
         if (c.Arg(2) != 0 && !c.Memory.IsReadable(c.Arg(2), 0x10)) return NtStatus.AccessViolation;
         var attributes = c.ReadObjectAttributes(c.Arg(2));
         if (c.Arg(2) != 0 && attributes.Length is < 0x18 or > 0x30) return NtStatus.InvalidParameter;
@@ -103,14 +104,10 @@ public static class SectionApis
         var pageProtection = (uint)c.Arg32(4);
         var allocationAttributes = c.Arg32(5);
         var fileHandle = c.Arg(6);
-        if (fileHandle != 0)
-        {
-            c.Runtime.Trace.Warn($"NtCreateSection: file-backed sections are not implemented (handle=0x{fileHandle:X}, name='{attributes.FullPath ?? attributes.Name}')",
-                c.Process.Id, c.Thread.Id);
-            return NtStatus.NotSupported;
-        }
-        if (maximumSize == 0) return NtStatus.InvalidParameter;
-        if ((maximumSize & 0xFFF) != 0) return NtStatus.InvalidParameter;
+        if (fileHandle != 0) return CreateFileSection(c, access, maximumSize, pageProtection, allocationAttributes,
+            fileHandle, attributes.FullPath ?? attributes.Name, (attributes.Attributes & (uint)ObjectAttributesFlags.Inherit) != 0);
+        if (maximumSize == 0 || maximumSize > long.MaxValue) return NtStatus.InvalidParameter;
+        maximumSize = VirtualMemoryManager.PageAlign(maximumSize);
         var protection = Translate(pageProtection);
         var name = attributes.FullPath ?? attributes.Name;
         var store = GetStore(c.Runtime);
@@ -167,13 +164,53 @@ public static class SectionApis
         }
     }
 
+    private static unsafe uint CreateFileSection(ApiCallContext c, uint access, ulong size, uint protection, uint attributes,
+        ulong fileHandle, string? name, bool inherit)
+    {
+        const uint sectionRead = 0x000F0005;
+        if (protection != (uint)MemoryProtection.ReadOnly || attributes is not (0x08000000 or 0x04000000) ||
+            !string.IsNullOrEmpty(name)) return NtStatus.NotSupported;
+        if (size > long.MaxValue) return NtStatus.InvalidParameter;
+        if ((access & ~sectionRead) != 0) return NtStatus.AccessDenied;
+        var status = c.Handles.TryGet(fileHandle, NtAccess.FileReadData, out var obj);
+        if (status != NtStatus.Success) return status;
+        if (obj is not (DiskFileObject or MappedFileObject) || obj is not FileObject { CanRead: true })
+            return NtStatus.ObjectTypeMismatch;
+        status = c.Handles.AcquireNative(fileHandle, expand: true, out var file);
+        if (status != NtStatus.Success) return status;
+        using (file!)
+        {
+            status = HostCreateSection(out var native, sectionRead, 0, c.Arg(3) == 0 ? null : &size,
+                protection, attributes, file!.GetNativeHandle());
+            if (!NtStatus.IsSuccess(status))
+            {
+                native?.Dispose();
+                return status;
+            }
+            using var section = new SectionObject
+            {
+                FileSection = native,
+                Attributes = attributes,
+                InitialProtection = MemoryProtection.ReadOnly
+            };
+            status = HostQuerySection(native, 0, out var basic, 24, 0);
+            if (!NtStatus.IsSuccess(status)) return status;
+            section.Size = basic.Size;
+            section.Attributes = basic.Attributes;
+            var handle = c.Handles.Create(section, access, inheritable: inherit);
+            if (handle == 0) return NtStatus.AccessDenied;
+            c.Write(c.Arg(0), handle);
+            return status;
+        }
+    }
+
     [VirtualApi("ntdll.dll", "NtOpenSection", ApiCategory.Memory, "ntdll!ZwOpenSection")]
     private static ulong OpenSection(ApiCallContext c)
     {
-        if (c.Arg(0) == 0 || !c.Memory.IsWritable(c.Arg(0), 8) || !c.Memory.IsWritable(c.Arg(1), 4))
+        if (!c.Memory.IsWritable(c.Arg(0), 8))
             return NtStatus.AccessViolation;
         c.Write(c.Arg(0), 0UL);
-        var access = c.Read<uint>(c.Arg(1));
+        var access = c.Arg32(1);
         var attributes = c.ReadObjectAttributes(c.Arg(2));
         var name = attributes.FullPath ?? attributes.Name;
         if (string.IsNullOrEmpty(name)) return NtStatus.InvalidParameter;
@@ -206,6 +243,7 @@ public static class SectionApis
         if (status != NtStatus.Success) return status;
         if (c.Arg(2) == 0 || !c.Memory.IsWritable(c.Arg(2), 8)) return NtStatus.AccessViolation;
         if (c.Arg(6) == 0 || !c.Memory.IsWritable(c.Arg(6), 8)) return NtStatus.AccessViolation;
+        if (section.FileSection is { } native) return MapFileView(c, memory, native);
         ulong offset = 0;
         if (c.Arg(5) != 0)
         {
@@ -251,11 +289,48 @@ public static class SectionApis
         return NtStatus.Success;
     }
 
+    private static unsafe uint MapFileView(ApiCallContext c, VirtualMemoryManager memory, SafeFileHandle section)
+    {
+        var status = c.Handles.TryGet(c.Arg(0), 4, out _); // SECTION_MAP_READ
+        if (status != NtStatus.Success) return status;
+        if (c.Arg32(9) != (uint)MemoryProtection.ReadOnly) return NtStatus.AccessDenied;
+        var offsetPointer = c.Arg(5);
+        if (offsetPointer != 0 && (!c.Memory.IsReadable(offsetPointer, 8) || !c.Memory.IsWritable(offsetPointer, 8)))
+            return NtStatus.AccessViolation;
+        var offset = offsetPointer == 0 ? 0UL : c.Read<ulong>(offsetPointer);
+        var address = (nint)c.Read<ulong>(c.Arg(2));
+        var size = (nuint)c.Read<ulong>(c.Arg(6));
+        status = HostMapView(section, -1, ref address, (nuint)c.Arg(3), (nuint)c.Arg(4),
+            offsetPointer == 0 ? null : &offset, ref size, 2, c.Arg32(8), c.Arg32(9));
+        if (!NtStatus.IsSuccess(status)) return status;
+        var mapped = memory.RegisterFileView((ulong)address, (ulong)size);
+        if (mapped != NtStatus.Success)
+        {
+            HostUnmapView(-1, address);
+            return mapped;
+        }
+        try
+        {
+            c.Write(c.Arg(2), (ulong)address);
+            c.Write(c.Arg(6), (ulong)size);
+            if (offsetPointer != 0) c.Write(offsetPointer, offset);
+        }
+        catch
+        {
+            memory.TryUnmapFileView((ulong)address, out _);
+            throw;
+        }
+        return status;
+    }
+
     [VirtualApi("ntdll.dll", "NtUnmapViewOfSection", ApiCategory.Memory, "ntdll!ZwUnmapViewOfSection")]
+    [VirtualApi("ntdll.dll", "NtUnmapViewOfSectionEx", ApiCategory.Memory, "ntdll!ZwUnmapViewOfSectionEx")]
     private static ulong UnmapView(ApiCallContext c)
     {
+        if (c.Name == "NtUnmapViewOfSectionEx" && c.Arg32(2) != 0) return NtStatus.NotSupported;
         var status = MemoryApis.TargetMemory(c, c.Arg(0), 8, out var memory);
         if (status != NtStatus.Success) return status;
+        if (memory.TryUnmapFileView(c.Arg(1), out status)) return status;
         var address = c.Arg(1) & ~0xFFFUL;
         var region = memory.FindRegion(address);
         if (region is null || region.Type != MemoryType.Mapped || region.BaseAddress != address)
@@ -304,4 +379,27 @@ public static class SectionApis
         c.Runtime.Trace.Warn($"NtQuerySection: unsupported information class {infoClass}", c.Process.Id, c.Thread.Id);
         return NtStatus.NotSupported;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SectionBasicInformation
+    {
+        public nint Base;
+        public uint Attributes;
+        public ulong Size;
+    }
+
+    [DllImport("ntdll.dll", EntryPoint = "NtCreateSection")]
+    private static extern unsafe uint HostCreateSection(out SafeFileHandle section, uint access, nint attributes,
+        ulong* size, uint protection, uint allocation, nint file);
+
+    [DllImport("ntdll.dll", EntryPoint = "NtQuerySection")]
+    private static extern uint HostQuerySection(SafeFileHandle section, uint infoClass, out SectionBasicInformation info,
+        nuint length, nint returnLength);
+
+    [DllImport("ntdll.dll", EntryPoint = "NtMapViewOfSection")]
+    private static extern unsafe uint HostMapView(SafeFileHandle section, nint process, ref nint address, nuint zeroBits,
+        nuint commit, ulong* offset, ref nuint size, uint inheritDisposition, uint allocation, uint protection);
+
+    [DllImport("ntdll.dll", EntryPoint = "NtUnmapViewOfSection")]
+    private static extern uint HostUnmapView(nint process, nint address);
 }

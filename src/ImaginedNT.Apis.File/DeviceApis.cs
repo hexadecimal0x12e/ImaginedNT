@@ -50,6 +50,20 @@ public static partial class FileApis
             else if (c.Arg(2) != 0) status = NtStatus.NotSupported;
             else if ((c.Arg32(7) != 0 && !c.Memory.IsReadable(c.Arg(6), c.Arg32(7))) ||
                 (c.Arg32(9) != 0 && !c.Memory.IsWritable(c.Arg(8), c.Arg32(9)))) status = NtStatus.AccessViolation;
+            else if (obj is ConDrvFileObject conDrv)
+            {
+                status = conDrv.DeviceControl(c);
+                if (status == NtStatus.Pending) return status;
+                var information = status != NtStatus.Success ? 0UL : c.Arg32(5) switch
+                {
+                    0x00500006 or 0x00500016 => c.Memory.Read<ulong>(c.Arg(4) + 8),
+                    0x00500023 => 4UL,
+                    0x00500027 or 0x0050003B => 8UL,
+                    _ => 0UL
+                };
+                WriteNtStatus(c, c.Arg(4), status, information);
+                return status;
+            }
             else if (obj is SecurityDeviceFile device && device.Path.Equals(@"\Device\KsecDD", StringComparison.OrdinalIgnoreCase) &&
                 c.Arg32(5) is 0x0039000E or 0x00390012 or 0x00390016 or 0x0039001A or 0x0039001E or 0x00390022 or
                     0x0039007A or 0x0039007E)

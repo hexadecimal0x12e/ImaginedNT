@@ -15,7 +15,7 @@ public static class ComputerNameApis
             ? Encoding.Unicode.GetString(value.Data).TrimEnd('\0') : "";
     }
 
-    private static string Name(ApiCallContext c, uint format)
+    internal static string Name(ApiCallContext c, uint format)
     {
         if (c.Runtime.Installation is null) return format is 2 or 6 ? "" : "IMAGINEDNT";
         var store = RegistryStore.Get(c.Runtime, c.Process.FileSystem.Root);

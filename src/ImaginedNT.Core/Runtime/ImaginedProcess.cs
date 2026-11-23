@@ -103,7 +103,7 @@ public sealed class ImaginedProcess : IDisposable
         ObjectManager = runtime.Objects;
         Handles = new HandleTable(Trace, id) { TokenProvider = () => EffectiveToken };
         FileSystem = new SandboxFileSystem(sandboxRoot, _options.AllowFileWrites, Trace, id, _options.Drives,
-            () => EffectiveToken);
+            () => EffectiveToken, runtime.Installation?.Root, _options.RegistryOverlayRoot);
         foreach (var drive in FileSystem.Drives)
         {
             ObjectManager.EnsureDirectory(drive.DevicePath);
@@ -641,6 +641,14 @@ public sealed class ImaginedProcess : IDisposable
     internal void BindConsole(Stream input, Stream output) =>
         InitializeStandardHandles(input, output, output, attachInput: true);
 
+    internal void BindConsole(FileObject input, FileObject output, FileObject error)
+    {
+        Handles.Seed(0, input, 0x0012_019F, inheritable: true);
+        Handles.Seed(1, output, 0x0012_019F, inheritable: true);
+        Handles.Seed(2, error, 0x0012_019F, inheritable: true);
+        Handles.Create(input, 0x0012_019F, inheritable: true);
+    }
+
     private void InitializeStandardHandles(Stream input, Stream output, Stream error, bool attachInput = false)
     {
         var stdin = new ConsoleFileObject("\\Device\\ConDrv\\Input", input, canRead: true, canWrite: false);
@@ -660,7 +668,7 @@ public sealed class ImaginedProcess : IDisposable
     /// STARTF_USESTDHANDLES.  Called before the child main thread is released.
     /// </summary>
     public void ApplyStartupHandles(ImaginedProcess? parent, bool inheritHandles, bool useStandardHandles,
-        ulong standardInput, ulong standardOutput, ulong standardError)
+        ulong standardInput, ulong standardOutput, ulong standardError, bool skipConsoleHandles = false)
     {
         if (parent is null) return;
 
@@ -668,19 +676,19 @@ public sealed class ImaginedProcess : IDisposable
         {
             foreach (var entry in parent.Handles.Snapshot())
             {
-                if (!entry.Inheritable) continue;
+                if (!entry.Inheritable || (skipConsoleHandles && entry.Object is ConDrvFileObject or ConsoleFileObject)) continue;
                 Handles.Seed(entry.Handle, entry.Object, entry.GrantedAccess, inheritable: true);
             }
             Trace.Emit(TraceKind.Process, $"inherited {parent.Handles.Snapshot().Count(e => e.Inheritable)} handle(s) from process {parent.Id}", Id);
         }
 
         if (!useStandardHandles) return;
-        SeedStandardHandle(0, parent, standardInput);
-        SeedStandardHandle(1, parent, standardOutput);
-        SeedStandardHandle(2, parent, standardError);
+        SeedStandardHandle(0, parent, standardInput, skipConsoleHandles);
+        SeedStandardHandle(1, parent, standardOutput, skipConsoleHandles);
+        SeedStandardHandle(2, parent, standardError, skipConsoleHandles);
     }
 
-    private void SeedStandardHandle(ulong childHandle, ImaginedProcess parent, ulong parentHandle)
+    private void SeedStandardHandle(ulong childHandle, ImaginedProcess parent, ulong parentHandle, bool skipConsoleHandles)
     {
         if (parentHandle == 0 || parentHandle == unchecked((ulong)(-1)) || parentHandle == unchecked((ulong)(-2))) return;
         if (!parent.Handles.TryGet(parentHandle, out var obj) || obj is null)
@@ -688,7 +696,8 @@ public sealed class ImaginedProcess : IDisposable
             Trace.Warn($"STARTF_USESTDHANDLES: parent handle 0x{parentHandle:X} is not valid; keeping the default", Id);
             return;
         }
-        Handles.Seed(childHandle, obj, 0x0012_019F, inheritable: true);
+        if (!skipConsoleHandles || obj is not (ConDrvFileObject or ConsoleFileObject))
+            Handles.Seed(childHandle, obj, 0x0012_019F, inheritable: true);
     }
 
     public PeMappedImage LoadImage(string path, ulong forcedBase = 0)

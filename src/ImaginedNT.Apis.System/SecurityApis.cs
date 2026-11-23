@@ -216,11 +216,17 @@ public static class SecurityApis
             return BoolResult(c, false, Win32Error.InvalidParameter);
         c.Write(c.Arg(5), 0UL);
         string Read(int i) => c.Arg(i) == 0 ? "" : c.Name.EndsWith('W') ? c.ReadUnicodeString(c.Arg(i)) : c.ReadAnsiString(c.Arg(i));
-        if (Read(1) is { Length: > 0 } domain && domain != "." && !domain.Equals("ImaginedMachine", StringComparison.OrdinalIgnoreCase))
-            return BoolResult(c, false, 1326);
+        if (!LsaLookupApis.IsLocalAccountDomain(c, Read(1))) return BoolResult(c, false, 1326);
+        var user = Read(0);
+        var separator = user.IndexOf('\\');
+        if (separator >= 0)
+        {
+            if (!LsaLookupApis.IsLocalAccountDomain(c, user[..separator])) return BoolResult(c, false, 1326);
+            user = user[(separator + 1)..];
+        }
         try
         {
-            using var obj = new TokenObject(c.Runtime.Security.Logon(Read(0), Read(2)), c.Arg32(3) == 3);
+            using var obj = new TokenObject(c.Runtime.Security.Logon(user, Read(2)), c.Arg32(3) == 3);
             c.Write(c.Arg(5), c.Handles.Create(obj, TokenAllAccess));
             return 1;
         }
@@ -485,7 +491,7 @@ public static class SecurityApis
             1 or 4 => new[] { Sid(token.Token.User.Sid) },
             5 => new[] { Sid(token.Token.Groups.FirstOrDefault()?.Sid ?? token.Token.User.Sid) },
             2 => token.Token.Groups.Select(g => Sid(g.Sid)).ToArray(),
-            25 => new[] { Sid(token.Token.IsSystem ? "S-1-16-16384" : token.Token.Match("Administrators") >= 0 ? "S-1-16-12288" : "S-1-16-8192") },
+            25 => new[] { Sid(token.Token.IsSystem ? "S-1-16-16384" : token.Token.Match("S-1-5-32-544") >= 0 ? "S-1-16-12288" : "S-1-16-8192") },
             _ => Array.Empty<byte[]>()
         };
         var header = type switch
@@ -547,7 +553,7 @@ public static class SecurityApis
             9 => token.Token.ImpersonationLevel,
             12 => token.Token.SessionId,
             18 => 1u,
-            20 => token.Token.Match("Administrators") >= 0 ? 1u : 0u,
+            20 => token.Token.Match("S-1-5-32-544") >= 0 ? 1u : 0u,
             _ => 0u
         });
         return nt ? NtStatus.Success : 1;

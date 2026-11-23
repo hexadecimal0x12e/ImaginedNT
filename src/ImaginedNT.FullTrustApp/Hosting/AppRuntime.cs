@@ -21,7 +21,7 @@ internal static class AppRuntime
     public static string DiagnosticDirectory { get; }
     public static Dictionary<char, string> Drives { get; } = new();
     public static string SandboxRoot { get; set; }
-    public static string RootProcessPath { get; private set; } = Path.Combine(AppContext.BaseDirectory, "conhost.exe");
+    public static string RootProcessPath { get; private set; } = "";
     public static string RootProcessArguments { get; private set; } = "";
     public static Dictionary<char, string> DriveYaml { get; } = new();
     public static HostSession? Session { get; private set; }
@@ -70,7 +70,7 @@ internal static class AppRuntime
                 DriveYaml.Remove('C');
             }
             if (map.TryGetValue("C", out var root)) SandboxRoot = root;
-            if (map.TryGetValue("rootProcess", out var image) && !string.IsNullOrWhiteSpace(image)) RootProcessPath = image;
+            if (map.TryGetValue("rootProcess", out var image) && !IsLegacyConsoleHost(image)) RootProcessPath = image;
             if (map.TryGetValue("rootArguments", out var arguments)) RootProcessArguments = arguments;
             foreach (var p in map.Where(p => p.Key != "C"))
                 if (p.Key.Length == 1 && char.IsAsciiLetter(p.Key[0]) && Path.IsPathFullyQualified(p.Value))
@@ -79,6 +79,11 @@ internal static class AppRuntime
         }
         catch (Exception ex) { ReportError("读取配置", ex); }
     }
+
+    private static bool IsLegacyConsoleHost(string path) =>
+        path.Equals(Path.Combine(AppContext.BaseDirectory, "conhost.exe"), StringComparison.OrdinalIgnoreCase) ||
+        (Path.IsPathFullyQualified(path) && Path.GetFileName(path).Equals("conhost.exe", StringComparison.OrdinalIgnoreCase) &&
+            !File.Exists(path));
 
     public static Dictionary<char, string> GetDrivePaths() =>
         Drives.Append(new KeyValuePair<char, string>('C', SandboxRoot)).ToDictionary(d => d.Key, d => d.Value);
@@ -99,18 +104,6 @@ internal static class AppRuntime
         RootProcessArguments = mappings["rootArguments"];
         Log.Info($"sandbox configuration saved: {root}");
         SetMessage("配置已保存");
-    }
-
-    private static void EnsureSamples()
-    {
-        if (DriveYaml.ContainsKey('C')) return;
-        Directory.CreateDirectory(SandboxRoot);
-        foreach (var name in new[] { "conhost.exe" })
-        {
-            var source = Path.Combine(AppContext.BaseDirectory, name);
-            var target = Path.Combine(SandboxRoot, name);
-            if (File.Exists(source) && !File.Exists(target)) File.Copy(source, target);
-        }
     }
 
     public static async Task StartAsync(string? imagePath = null, string? arguments = null)
@@ -198,9 +191,6 @@ internal static class AppRuntime
                 options.RegistryOverlayRoot ??= Path.Combine(AppRuntime.DiagnosticDirectory, "Windows", key, "registry");
                 Log.Info($"Using Windows installation root: {options.WindowsInstallationRoot}, registry overlay: {options.RegistryOverlayRoot}");
             }
-            if (options.WindowsInstallationRoot is null) EnsureSamples();
-            else if (imagePath.Equals(Path.Combine(AppContext.BaseDirectory, "conhost.exe"), StringComparison.OrdinalIgnoreCase))
-                imagePath = "";
             var image = !options.ExecuteImage || imagePath.Length == 0 ? "" : Path.IsPathFullyQualified(imagePath) ? Path.GetFullPath(imagePath)
                 : DriveYaml.ContainsKey('C') ? imagePath
                 : Path.GetFullPath(imagePath, SandboxRoot);

@@ -89,8 +89,10 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }
         foreach (var source in _dllRedirects.Keys) ResolveLibraryName(source);
         var console = Options.TraceToConsole ? (Options.DiagnosticWriter ?? Console.Error) : null;
-        Trace = new TraceLog(console, Options.TraceFile);
-        Security = new SecurityAccounts(Trace);
+        Trace = new TraceLog(console, Options.WriteTrace ? Options.TraceFile : null, Options.VerboseMode);
+        Etw = new EtwEventRecorder(Options.VerboseMode);
+        Security = new SecurityAccounts(Trace, Installation is { } installation
+            ? new SamDatabase(RegistryStore.Get(this, installation.Root)) : null);
         Memory = new ImaginedNT.Core.Memory.RuntimeMemory(Options.MaximumPhysicalMemoryBytes, Options.MaximumVirtualMemoryBytes, Trace);
         foreach (var source in _dllRedirects.Keys)
             Trace.Emit(TraceKind.Image, $"DLL redirect: {source}.dll -> {ResolveLibraryName(source)}");
@@ -160,7 +162,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
         Trace.Emit(TraceKind.Info,
             $"ImaginedNT runtime started: managed APIs={Apis.Count} native declarations={NativeDeclarations.Count} " +
-            $"policy={Options.ImportPolicy} nativePolicy={Options.NativeApiPolicy} nativeFallback={Options.AllowUnimplementedApiForwarding} termination={Options.TerminationMode} " +
+            $"policy={Options.ImportPolicy} nativeFallback={Options.AllowUnimplementedApiForwarding} termination={Options.TerminationMode} " +
             $"hostPid={Environment.ProcessId} systemPid={ProcessInformation.SystemProcessId}");
     }
 
@@ -244,7 +246,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     public RuntimeOptions Options { get; }
     public Memory.RuntimeMemory Memory { get; }
     public TraceLog Trace { get; }
-    public EtwEventRecorder Etw { get; } = new();
+    public EtwEventRecorder Etw { get; }
     public SecurityAccounts Security { get; }
     public ApiRegistry Apis { get; }
     public NativeApiRegistry NativeDeclarations { get; }
@@ -658,7 +660,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
         var message = $"unresolved import {import.ModuleName}!{import.DisplayName} " +
                       $"(policy={Options.ImportPolicy}, nativeForwarding={Options.AllowNativeForwarding}, " +
-                      $"nativeFallback={Options.AllowUnimplementedApiForwarding}, nativeApiPolicy={Options.NativeApiPolicy})";
+                      $"nativeFallback={Options.AllowUnimplementedApiForwarding})";
         if (Options.FailOnUnresolvedImport) throw new BadImageFormatException(message);
         Trace.Warn(message);
         var failThunk = Thunks.Register(frame =>
@@ -971,7 +973,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     /// </summary>
     public bool IsNativeForwardingAllowed(string moduleName, string? exportName, ushort? ordinal = null)
     {
-        if (Options.AllowUnimplementedApiForwarding && Options.NativeApiPolicy == NativeApiPolicy.AllowAll) return true;
+        if (Options.AllowUnimplementedApiForwarding) return true;
         if (exportName is not null) return NativeDeclarations.IsDeclared(moduleName, exportName);
         // Ordinal-only imports have no stable name to audit. They are accepted only if a
         // declaration explicitly uses the "#ordinal" spelling.
@@ -1033,7 +1035,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                         thread?.Process.Id ?? 0, thread?.Id ?? 0);
                 // RPCRT4 registers named ncalrpc endpoints through this call; the strings tell us
                 // which port the component expects to publish (for example LSM's LSMApi).
-                if (api.Contains("useprotseqep", StringComparison.OrdinalIgnoreCase) && thread is not null)
+                if (Trace.VerboseMode && api.Contains("useprotseqep", StringComparison.OrdinalIgnoreCase) && thread is not null)
                 {
                     string ReadWide(ulong address)
                     {
@@ -1045,10 +1047,10 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                         $"endpoint='{ReadWide(frame->R8)}', security={frame->R9:X}, phase={thread.InitializationPhase}",
                         thread.Process.Id, thread.Id);
                 }
-                var traceNative = Options.TraceNativeCalls ||
+                var traceNative = Trace.VerboseMode && (Options.TraceNativeCalls ||
                     (thread?.Process is { } tracedProcess && Options.MatchesTraceCommand(tracedProcess) &&
                      (api.Contains("Wait", StringComparison.OrdinalIgnoreCase) ||
-                      api.Contains("Sleep", StringComparison.OrdinalIgnoreCase)));
+                      api.Contains("Sleep", StringComparison.OrdinalIgnoreCase))));
                 if (traceNative)
                 {
                     // Logged before the native call: a blocking forward has no completion line.
@@ -1102,7 +1104,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             if (thread!.TerminationRequested && !thread.IsImaginedEntry)
                 context.PendingThreadExitCode = thread.TerminationExitCode;
             var lastError = ImaginedNT.Core.Native.NativeMethods.GetLastError();
-            if (lastError == 2 && Options.MatchesTraceCommand(process))
+            if (Trace.VerboseMode && lastError == 2 && Options.MatchesTraceCommand(process))
                 Trace.Info($"API lastError=2: {registration.DisplayName}, result=0x{result:X}", process.Id, thread.Id);
             context.Complete(result);
             ImaginedNT.Core.Native.NativeMethods.SetLastError(lastError);
@@ -1212,7 +1214,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             // Tracing writes files/console and would otherwise clobber the host thread's
             // last-error slot between the handler and the guest's next GetLastError.
             var lastError = ImaginedNT.Core.Native.NativeMethods.GetLastError();
-            if (lastError == 2 && Options.MatchesTraceCommand(process))
+            if (Trace.VerboseMode && lastError == 2 && Options.MatchesTraceCommand(process))
                 Trace.Info($"API lastError=2: {registration.DisplayName}, result=0x{result:X}", process.Id, thread.Id);
             if (registration.Category is ApiCategory.Library or ApiCategory.Process)
                 Trace.Emit(TraceKind.Api, $"API leave: {registration.DisplayName}, result=0x{result:X}, lastError={lastError}", process.Id, thread.Id);
@@ -1241,7 +1243,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         }
         catch (Memory.NtMemoryException ex)
         {
-            var stack = ex.StackTrace;
+            var stack = Trace.VerboseMode ? ex.StackTrace : null;
             var frames = string.Empty;
             if (!string.IsNullOrEmpty(stack))
             {

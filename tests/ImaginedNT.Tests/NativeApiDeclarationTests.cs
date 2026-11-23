@@ -41,40 +41,36 @@ internal static class NativeApiDeclarationTests
 
     private static void DeclaredOnly()
     {
-        foreach (var policy in new[] { NativeApiPolicy.AllowAll, NativeApiPolicy.DeclaredOnly })
+        var options = RuntimeOptions.ForTests();
+        options.InterceptSyscalls = false;
+        options.AllowUnimplementedApiForwarding = false;
+        options.AllowNativeForwarding = true;
+        options.FailOnUnresolvedImport = true;
+        using var runtime = new ImaginedRuntime(options, new[] { typeof(NativeApiDeclarationTests).Assembly });
+
+        Assert.True(runtime.IsNativeForwardingAllowed("api-ms-win-crt-math-l1-1-0.dll", "sin"),
+            "declared export allowed");
+        Assert.False(runtime.IsNativeForwardingAllowed("api-ms-win-crt-stdio-l1-1-0.dll", "fopen"),
+            "undeclared export denied");
+        Assert.False(runtime.IsNativeForwardingAllowed("api-ms-win-crt-math-l1-1-0.dll", null, 1),
+            "ordinal import denied");
+
+        var declared = runtime.ResolveImport(new PeImport
         {
-            var options = RuntimeOptions.ForTests();
-            options.InterceptSyscalls = false;
-            options.AllowUnimplementedApiForwarding = false;
-            options.AllowNativeForwarding = true;
-            options.FailOnUnresolvedImport = true;
-            options.NativeApiPolicy = policy;
-            using var runtime = new ImaginedRuntime(options, new[] { typeof(NativeApiDeclarationTests).Assembly });
+            ModuleName = "api-ms-win-crt-math-l1-1-0.dll",
+            Name = "sin",
+            IatRva = 0,
+            Index = 0
+        });
+        Assert.Equal(ImportResolutionKind.Native, declared.Kind, "declared native resolution");
+        Assert.True(declared.Address != 0, "declared native address");
 
-            Assert.True(runtime.IsNativeForwardingAllowed("api-ms-win-crt-math-l1-1-0.dll", "sin"),
-                $"{policy}: declared export allowed");
-            Assert.False(runtime.IsNativeForwardingAllowed("api-ms-win-crt-stdio-l1-1-0.dll", "fopen"),
-                $"{policy}: undeclared export denied");
-            Assert.False(runtime.IsNativeForwardingAllowed("api-ms-win-crt-math-l1-1-0.dll", null, 1),
-                $"{policy}: ordinal import denied");
-
-            var declared = runtime.ResolveImport(new PeImport
-            {
-                ModuleName = "api-ms-win-crt-math-l1-1-0.dll",
-                Name = "sin",
-                IatRva = 0,
-                Index = 0
-            });
-            Assert.Equal(ImportResolutionKind.Native, declared.Kind, $"{policy}: declared native resolution");
-            Assert.True(declared.Address != 0, $"{policy}: declared native address");
-
-            Assert.Throws<BadImageFormatException>(() => runtime.ResolveImport(new PeImport
-            {
-                ModuleName = "api-ms-win-crt-stdio-l1-1-0.dll",
-                Name = "fopen",
-                IatRva = 0,
-                Index = 0
-            }), $"{policy}: undeclared native import must fail");
-        }
+        Assert.Throws<BadImageFormatException>(() => runtime.ResolveImport(new PeImport
+        {
+            ModuleName = "api-ms-win-crt-stdio-l1-1-0.dll",
+            Name = "fopen",
+            IatRva = 0,
+            Index = 0
+        }), "undeclared native import must fail");
     }
 }

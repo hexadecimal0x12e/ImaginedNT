@@ -264,6 +264,16 @@ public static partial class FileApis
     [VirtualApi("ntdll.dll", "NtQueryVolumeInformationFile", ApiCategory.File, "ntdll.dll!ZwQueryVolumeInformationFile")]
     private static ulong NtQueryVolumeInformationFile(ApiCallContext ctx)
     {
+        if (ctx.TryGetFile(ctx.Arg(0), out var file) && file is ConDrvFileObject)
+        {
+            if (ctx.Arg32(4) != 4) return FailIoStatus(ctx, ctx.Arg(1), NtStatus.InvalidInfoClass);
+            if (ctx.Arg(2) == 0 || ctx.Arg32(3) < 8)
+                return FailIoStatus(ctx, ctx.Arg(1), NtStatus.BufferTooSmall);
+            ctx.Write(ctx.Arg(2), ConDrvFileObject.DeviceType);
+            ctx.Write(ctx.Arg(2) + 4, 0u);
+            WriteNtStatus(ctx, ctx.Arg(1), NtStatus.Success, 8);
+            return NtStatus.Success;
+        }
         var drive = VolumeFromHandle(ctx);
         if (drive is null) return FailIoStatus(ctx, ctx.Arg(1), NtStatus.InvalidHandle);
         var label = Encoding.Unicode.GetBytes(drive.Label);

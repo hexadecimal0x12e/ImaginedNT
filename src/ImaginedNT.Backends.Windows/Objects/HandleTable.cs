@@ -106,6 +106,11 @@ public sealed class HandleTable : IDisposable
         lock (_gate) return _handles.Values.ToArray();
     }
 
+    public string? GetName(ulong handle)
+    {
+        lock (_gate) return _handles.TryGetValue(handle, out var entry) ? entry.Name ?? entry.Object.FullPath : null;
+    }
+
     public ulong Create(NtObject obj, uint grantedAccess = 0x01FF_FFFF, ulong fixedHandle = 0, string? name = null,
         bool inheritable = false, bool bypassSecurity = false)
     {

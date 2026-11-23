@@ -440,14 +440,13 @@ The companion CSV is [docs/crt-api-classification.csv](docs/crt-api-classificati
 inventory can be regenerated with `scripts/crt-export-inventory.ps1`.
 
 The 346 safe-native exports are declared in
-[src/ImaginedNT.Apis.Crt/CrtNativeApis.cs](src/ImaginedNT.Apis.Crt/CrtNativeApis.cs) and can be
-enforced with `--native-declared-only` (or `--native-policy declared-only`). The default
-`--native-policy allow-all` keeps the existing behavior; `--strict` still disables native
+[src/ImaginedNT.Apis.Crt/CrtNativeApis.cs](src/ImaginedNT.Apis.Crt/CrtNativeApis.cs).
+`--no-native-fallback` restricts forwarding to declared exports; `--strict` disables native
 forwarding entirely.
 
 `RuntimeOptions.AllowUnimplementedApiForwarding` defaults to `true`, allowing native fallback
 for APIs without a runtime implementation. Set it to `false` (CLI: `--no-native-fallback`)
-to retain only native forwards declared with `[PartiallyImaginedNativeApi]`.
+to retain only native forwards declared with `[PartiallyImaginedNativeApi]` or `[NativeApi]`.
 Registered runtime implementations always take priority over native exports.
 
 ## How it works

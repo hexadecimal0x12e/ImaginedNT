@@ -48,9 +48,28 @@ public sealed class EtwEventRecorder
     private readonly Dictionary<ulong, Provider> _providers = new();
     private readonly Dictionary<Guid, byte[]> _providerTraits = new();
     private readonly List<EtwEventRecord> _events = new();
+    private readonly bool _verboseMode;
     private ulong _nextHandle = 0x10000;
 
-    public EtwEventRecorder() => StartSession("ImaginedNT Event Recorder", true);
+    public EtwEventRecorder() : this(true) { }
+
+    internal EtwEventRecorder(bool verboseMode)
+    {
+        _verboseMode = verboseMode;
+        StartSession("ImaginedNT Event Recorder", true);
+    }
+
+    public bool ShouldCollect(ulong handle, int processId, byte level, ulong keyword)
+    {
+        if (_verboseMode || level <= 3) return true;
+        lock (_gate)
+        {
+            if (!_providers.TryGetValue(handle, out var provider) || provider.ProcessId != processId) return false;
+            foreach (var session in _sessions.Values)
+                if (CanCollect(session, provider.Id, level, keyword)) return true;
+            return false;
+        }
+    }
 
     public ulong RegisterProvider(Guid id, int processId)
     {
@@ -126,7 +145,7 @@ public sealed class EtwEventRecorder
         lock (_gate)
         {
             if (!_providers.TryGetValue(handle, out var provider) || provider.ProcessId != processId) return false;
-            var sessions = _sessions.Values.Where(s => s.IsActive && IsEnabled(s, provider.Id, level, keyword)).ToArray();
+            var sessions = _sessions.Values.Where(s => CanCollect(s, provider.Id, level, keyword)).ToArray();
             if (sessions.Length == 0) return false;
             _events.Add(new(DateTimeOffset.Now, provider.Id, processId, threadId, activityId, relatedActivityId,
                 eventId, version, level, opcode, task, keyword, payload)
@@ -213,6 +232,10 @@ public sealed class EtwEventRecorder
     {
         lock (_gate) return _events.ToArray();
     }
+
+    private bool CanCollect(Session session, Guid providerId, byte level, ulong keyword) =>
+        session.IsActive && (_verboseMode || level <= 3 || !session.EnableAllProviders) &&
+        IsEnabled(session, providerId, level, keyword);
 
     private static bool IsEnabled(Session session, Guid providerId, byte level, ulong keyword)
     {

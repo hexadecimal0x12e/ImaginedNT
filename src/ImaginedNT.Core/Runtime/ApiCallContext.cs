@@ -169,7 +169,7 @@ public sealed unsafe class ApiCallContext
     {
         if (handle == unchecked((ulong)(-1))) return "\\Device\\ImaginedProcess";
         if (handle == unchecked((ulong)(-2))) return "\\Device\\ImaginedThread";
-        return Handles.TryGet(handle, out var obj) ? obj?.FullPath : null;
+        return Handles.GetName(handle);
     }
 
     public ObjectAttributes ReadObjectAttributes(ulong address) =>
@@ -193,9 +193,9 @@ public sealed unsafe class ApiCallContext
 
     public ulong Complete(ulong result)
     {
-        if (Runtime.Options.ShouldTraceApi(Module) || Runtime.Options.ShouldTraceFailure(Process.ImagePath, result, LastError) ||
+        if (Runtime.Trace.VerboseMode && (Runtime.Options.ShouldTraceApi(Module) || Runtime.Options.ShouldTraceFailure(Process.ImagePath, result, LastError) ||
             (result >= 0x80000000UL && Runtime.Options.MatchesTraceCommand(Process)) ||
-            Runtime.Options.ShouldTraceCall(Process.ImagePath, Module))
+            Runtime.Options.ShouldTraceCall(Process.ImagePath, Module)))
         {
             var a = $"{Arg(0):X},{Arg(1):X},{Arg(2):X},{Arg(3):X}";
             var error = Runtime.Options.ShouldTraceCall(Process.ImagePath, Module) ? $", lastError={LastError}" : "";

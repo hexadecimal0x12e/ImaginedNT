@@ -2,6 +2,8 @@ using System.Threading.Channels;
 using ImaginedNT.Core.Runtime;
 using ImaginedNT.Core.Security;
 using ImaginedNT.Core.Io;
+using ImaginedNT.AppShared.Gui;
+using ImaginedNT.FullTrustApp.Hosting;
 
 namespace ImaginedNT.FullTrustApp.MockWindows;
 
@@ -14,17 +16,27 @@ internal sealed class VirtualInteractiveSession(uint id)
     internal AccessToken? UserToken { get; set; }
     internal VirtualSessionState State { get; set; } = VirtualSessionState.Starting;
     internal ImaginedProcess? Winlogon { get; set; }
+    internal ImaginedProcess? SessionHost { get; set; }
     internal ImaginedProcess? LogonUI { get; set; }
     internal Task? LogonUiStartup { get; set; }
     internal ImaginedProcess? Dwm { get; set; }
     internal ImaginedProcess? Shell { get; set; }
-    internal ExternalConsoleShell? ConsoleShell { get; set; }
+    internal List<SystemConsole> SystemConsoles { get; } = [];
+    internal ImaginedProcess? LogonConhost { get; set; }
+    internal VirtualConsole? LogonConhostDevice { get; set; }
+    internal VirtualConsole? LogonConhostSource { get; set; }
+    internal Task? LogonConhostTask { get; set; }
     internal VirtualConsole? Console { get; set; }
-    internal VirtualConsole? UserConsole { get; set; }
-    internal ulong UserConsoleLogon { get; set; }
     internal DesktopObject Desktop { get; set; } = null!;
     internal DesktopObject SecureDesktop { get; set; } = null!;
     internal Channel<SessionCommand> Commands { get; } = Channel.CreateUnbounded<SessionCommand>(new() { SingleReader = true });
+}
+
+internal sealed class SystemConsole
+{
+    internal VirtualConsole Device { get; } = new();
+    internal ImaginedProcess? Server { get; set; }
+    internal HashSet<ImaginedProcess> Clients { get; } = [];
 }
 
 internal sealed record VirtualSessionSnapshot(uint Id, string UserName, VirtualSessionState State, int? ShellId, string? ShellName);
@@ -49,12 +61,40 @@ internal sealed partial class VirtualWindowsSystem
     private Task? _boot;
     private Task? _stop;
 
+    internal event Action<string>? MessageRequested;
+
     internal VirtualWindowsSystem(ImaginedRuntime runtime)
     {
         _runtime = runtime;
         VirtualSessionApis.Systems.Add(runtime, this);
+        GuiLibrary.GetManager(runtime).WindowClosed += pid =>
+        {
+            ImaginedProcess? server;
+            lock (_gate)
+            {
+                var host = _sessions.SelectMany(s => s.SystemConsoles).FirstOrDefault(h => h.Server?.Id == pid);
+                if (host is not null)
+                {
+                    host.Device.CancelConDrvRequests();
+                    server = host.Server;
+                }
+                else
+                {
+                    var session = _sessions.FirstOrDefault(s => s.LogonConhost?.Id == pid);
+                    session?.LogonConhostDevice?.CancelConDrvRequests();
+                    server = session?.LogonConhost;
+                }
+            }
+            server?.Terminate(0);
+        };
         ConsoleOutputBridge.Register(runtime, p => GetProcessConsole(p) is { } console
-            ? (console.InputSource, console.OutputStream) : null);
+                ? (console.InputSource, console.OutputStream) : null,
+            OpenConDrvDevice,
+            (p, handle, bytes) => GetProcessConsole(p) is { } console && IsConDrvClient(console, p) &&
+                console.WriteRawToConDrv(p, handle, bytes),
+            ReadConDrvInput,
+            p => GetProcessConsole(p) is { } console && IsConDrvClient(console, p),
+            ConnectChildConsole);
         runtime.ProcessExited += OnProcessExited;
     }
 
@@ -72,8 +112,7 @@ internal sealed partial class VirtualWindowsSystem
                 if (UsesWindowsImages) RefreshWindowsSessions();
                 return _sessions.Select(s => s.Shell is { ExitCode: null } p
                     ? new VirtualSessionSnapshot(s.Id, s.UserName, s.State, p.Id, Path.GetFileName(p.ImagePath))
-                    : new VirtualSessionSnapshot(s.Id, s.UserName, s.State, s.ConsoleShell?.ProcessId,
-                        s.ConsoleShell is null ? null : "cmd.exe")).ToArray();
+                    : new VirtualSessionSnapshot(s.Id, s.UserName, s.State, null, null)).ToArray();
             }
         }
     }
@@ -386,25 +425,29 @@ internal sealed partial class VirtualWindowsSystem
         }
     }
 
-    internal Task CreateUserAsync(uint sessionId, string user, string password) => UsesWindowsImages
-        ? Task.FromException(new NotSupportedException("安装模式下账户由来宾 Windows 管理。")) : EnqueueAsync(_lsaCommands, (c, token) =>
+    internal Task CreateUserAsync(uint sessionId, string user, string password)
     {
-        var first = NeedsAccount;
+        VirtualInteractiveSession session;
         lock (_gate)
+            session = _sessions.FirstOrDefault(s => s.Id == sessionId) ?? throw new ArgumentException("会话不存在。");
+        return EnqueueAsync(UsesWindowsImages ? session.Commands : _lsaCommands, (c, token) =>
         {
-            var s = _sessions.FirstOrDefault(s => s.Id == sessionId) ?? throw new ArgumentException("会话不存在。");
-            if (first)
+            var first = NeedsAccount;
+            lock (_gate)
             {
-                if (s.State != VirtualSessionState.SignedOut) throw new UnauthorizedAccessException("当前会话不能创建用户。");
+                if (first)
+                {
+                    if (session.State != VirtualSessionState.SignedOut) throw new UnauthorizedAccessException("当前会话不能创建用户。");
+                }
+                else if (session.State != VirtualSessionState.Active || session.UserToken?.Match("S-1-5-32-544") is not >= 0)
+                    throw new UnauthorizedAccessException("创建用户需要以管理员登录。");
             }
-            else if (s.State != VirtualSessionState.Active || s.UserToken is null || s.UserToken.Match("Administrators") < 0)
-                throw new UnauthorizedAccessException("创建用户需要以管理员登录。");
-        }
-        try { _runtime.Security.CreateUser(user, password); }
-        catch (ArgumentException) { throw new ArgumentException("用户名无效，或账户名称已存在。"); }
-        if (first) _runtime.Security.SetGroupMembership(user, "Administrators");
-        return Task.CompletedTask;
-    });
+            try { _runtime.Security.CreateUser(user, password); }
+            catch (ArgumentException ex) { throw new ArgumentException("用户名或密码无效，或账户名称已存在。", ex); }
+            if (first) _runtime.Security.SetGroupMembership(user, "Administrators");
+            return Task.CompletedTask;
+        });
+    }
 
     private Task<AccessToken> AuthenticateAsync(string user, string password)
     {
@@ -484,7 +527,7 @@ internal sealed partial class VirtualWindowsSystem
         SetState(s, VirtualSessionState.Locked);
     });
 
-    internal Task SignOutAsync(uint id) => UsesWindowsImages ? SignOutConsoleSessionAsync(id) : SendAsync(id, async (s, c, token) =>
+    internal Task SignOutAsync(uint id) => UsesWindowsImages ? SignOutWindowsSessionAsync(id) : SendAsync(id, async (s, c, token) =>
     {
         if (s.State is not (VirtualSessionState.Active or VirtualSessionState.Locked or VirtualSessionState.SigningOut)) return;
         SetState(s, VirtualSessionState.SigningOut);
@@ -543,15 +586,27 @@ internal sealed partial class VirtualWindowsSystem
 
     internal VirtualConsole? GetConsole(uint sessionId)
     {
+        var manager = GuiLibrary.GetManager(_runtime);
+        var foreground = manager.GetWindowProcessId(manager.ForegroundWindow);
         lock (_gate)
         {
             var s = _sessions.FirstOrDefault(s => s.Id == sessionId);
             if (s is null || s.State == VirtualSessionState.Stopped) return null;
-            if (UsesWindowsImages && s.ConsoleShell is null && _runtime.WindowStations.GetInputDesktop(sessionId) == s.Desktop &&
+            if (UsesWindowsImages && _runtime.WindowStations.GetInputDesktop(sessionId) == s.Desktop &&
                 s.State is VirtualSessionState.Active or VirtualSessionState.SigningIn)
-                return s.UserConsole;
+                return (s.SystemConsoles.FirstOrDefault(h => h.Server?.Id == foreground) ??
+                    s.SystemConsoles.LastOrDefault())?.Device;
             return s.Console;
         }
+    }
+
+    private static bool IsConDrvClient(VirtualConsole console, ImaginedProcess process) =>
+        console.ServerProcessId != 0 && console.ServerProcessId != process.Id;
+
+    private (bool Handled, byte[] Bytes) ReadConDrvInput(ImaginedProcess process, ulong handle, int count, bool unicode)
+    {
+        if (GetProcessConsole(process) is not { } console || !IsConDrvClient(console, process)) return (false, []);
+        return console.ReadFromConDrv(process, handle, count, unicode);
     }
 
     internal VirtualConsole? GetProcessConsole(ImaginedProcess process)
@@ -560,8 +615,27 @@ internal sealed partial class VirtualWindowsSystem
         {
             var s = _sessions.FirstOrDefault(s => s.Id == process.SessionId);
             if (s is null || s.State == VirtualSessionState.Stopped) return null;
+            if (s.LogonConhost == process) return s.LogonConhostDevice;
             return UsesWindowsImages ? GetImageProcessConsole(s, process) : s.Console;
         }
+    }
+
+    private FileObject? OpenConDrvDevice(ImaginedProcess process, string path)
+    {
+        if (GetProcessConsole(process) is not { } console) return null;
+        if (path.Equals(@"\Device\ConDrv", StringComparison.OrdinalIgnoreCase))
+            return new ConDrvFileObject(path, console.DeviceControl);
+        return new ConDrvFileObject(path, console.DeviceControl, console.InputSource, console.OutputStream,
+            count => IsConDrvClient(console, process)
+                ? console.ReadFromConDrv(process, 0, count) : (false, []),
+            bytes => IsConDrvClient(console, process) &&
+                console.WriteRawToConDrv(process, 0, bytes),
+            (handle, count) => IsConDrvClient(console, process)
+                ? console.ReadFromConDrv(process, handle, count) : (false, []),
+            (handle, bytes) => IsConDrvClient(console, process) &&
+                console.WriteRawToConDrv(process, handle, bytes),
+            (handle, bytes) => IsConDrvClient(console, process) &&
+                console.WriteToConDrv(process, handle, bytes, unicode: true, out var written) ? written : null);
     }
 
     internal bool AttachConsole(uint sessionId)
@@ -580,7 +654,7 @@ internal sealed partial class VirtualWindowsSystem
         lock (_gate)
         {
             var session = _sessions.FirstOrDefault(s => s.Id == sessionId);
-            if (session?.Console is not { } console || session.ConsoleShell is not null) return;
+            if (session?.Console is not { } console) return;
             console.Detach();
             session.Console = null;
         }
@@ -593,8 +667,10 @@ internal sealed partial class VirtualWindowsSystem
 
     internal bool CanManageUsers(uint id)
     {
-        if (UsesWindowsImages) return false;
-        lock (_gate) return _sessions.Any(s => s.Id == id && s.State == VirtualSessionState.Active && s.UserToken?.Match("Administrators") >= 0);
+        var first = NeedsAccount;
+        lock (_gate) return _sessions.Any(s => s.Id == id && (first
+            ? s.State == VirtualSessionState.SignedOut
+            : s.State == VirtualSessionState.Active && s.UserToken?.Match("S-1-5-32-544") >= 0));
     }
 
     internal Task<ImaginedProcess> StartUserProcessAsync(string image, DesktopObject? desktop, string commandLine)
@@ -617,27 +693,37 @@ internal sealed partial class VirtualWindowsSystem
                 _ = shell.FileSystem.MapPath(image, "C:\\", FileOperation.Execute);
                 path = shell.FileSystem.MapPath(image, "C:\\", FileOperation.Read);
             }
-            var process = _runtime.CreateProcess(new ProcessCreateOptions
-            {
-                ImagePath = path, CommandLine = commandLine, CurrentDirectory = shell.CurrentDirectory,
-                ParentId = shell.Id, SessionId = session.Id, Desktop = "WinSta0\\Default", IsRoot = false, Token = userToken
-            });
-            try
-            {
-                await Task.Run(() =>
-                {
-                    token.ThrowIfCancellationRequested();
-                    process.LoadImage(path);
-                    if (!process.EnsureMainThread().Start()) throw new InvalidOperationException("无法启动进程主线程。");
-                }, token);
-                return process;
-            }
-            catch
-            {
-                await StopProcessAsync(process);
-                throw;
-            }
+            return await StartUserProcessOnDesktopAsync(session, shell, userToken, path, commandLine, token);
         });
+    }
+
+    private async Task<ImaginedProcess> StartUserProcessOnDesktopAsync(VirtualInteractiveSession session,
+        ImaginedProcess shell, AccessToken userToken, string path, string commandLine, CancellationToken token)
+    {
+        var process = _runtime.CreateProcess(new ProcessCreateOptions
+        {
+            ImagePath = path, CommandLine = commandLine, CurrentDirectory = shell.CurrentDirectory,
+            ParentId = shell.Id, SessionId = session.Id, Desktop = "WinSta0\\Default", IsRoot = false, Token = userToken
+        });
+        try
+        {
+            await Task.Run(() => { token.ThrowIfCancellationRequested(); process.LoadImage(path); }, token);
+            var main = process.EnsureMainThread();
+            SystemConsole? host = null;
+            if (UsesWindowsImages && process.Image?.Image.Subsystem == 3)
+            {
+                host = await ConnectSystemConsoleAsync(session, shell, main, newConsole: true, title: null, token: token);
+                ConsoleOutputBridge.BindStandardHandles(process);
+            }
+            if (!main.Start()) throw new InvalidOperationException("无法启动进程主线程。");
+            if (host?.Server is { } server) _ = ShowChildConsoleAsync(server);
+            return process;
+        }
+        catch
+        {
+            await StopProcessAsync(process);
+            throw;
+        }
     }
 
     private Task SendAsync(uint id, Func<VirtualInteractiveSession, ImaginedProcessContext, CancellationToken, Task> execute)
@@ -709,13 +795,46 @@ internal sealed partial class VirtualWindowsSystem
         _runtime.Trace.Info($"virtual session state: session={s.Id}, state={state}");
     }
 
+    private bool HandleSystemConsoleExit(ImaginedProcess process)
+    {
+        SystemConsole? host;
+        ImaginedProcess[] clients = [];
+        bool serverExited;
+        bool closeHost;
+        lock (_gate)
+        {
+            var session = _sessions.FirstOrDefault(s => s.Id == process.SessionId);
+            host = session?.SystemConsoles.FirstOrDefault(h => h.Server == process || h.Clients.Contains(process));
+            if (host is null) return false;
+            _expectedExit.Remove(process);
+
+            serverExited = host.Server == process;
+            if (serverExited) clients = host.Clients.ToArray();
+            else host.Clients.Remove(process);
+            closeHost = serverExited || host.Clients.Count == 0;
+            if (closeHost) session!.SystemConsoles.Remove(host);
+        }
+
+        if (closeHost)
+        {
+            host.Device.Complete();
+            if (!serverExited) host.Server?.Terminate(0);
+            foreach (var client in clients) client.Terminate(process.ExitCode ?? 0);
+        }
+        else host.Device.DisconnectConDrvClient(process);
+        return true;
+    }
+
     private void OnProcessExited(ImaginedProcess p)
     {
         VirtualInteractiveSession? session;
+        if (HandleSystemConsoleExit(p)) return;
         var image = Path.GetFileName(p.ImagePath);
         lock (_gate)
         {
             if (_stopping != 0 || _expectedExit.Remove(p)) return;
+            if (_sessions.FirstOrDefault(s => s.LogonConhost == p) is { } owner)
+                owner.LogonConhostDevice?.CancelConDrvRequests();
             session = _sessions.FirstOrDefault(s => s.Dwm == p ||
                 (s.Shell == p && (s.State is VirtualSessionState.Active or VirtualSessionState.Locked)) ||
                 (UsesWindowsImages && s.Id == p.SessionId &&
@@ -727,6 +846,10 @@ internal sealed partial class VirtualWindowsSystem
         {
             if (UsesWindowsImages)
             {
+                if (Path.GetFileName(p.ImagePath).ToLowerInvariant() == "logonui.exe" && p.ExitCode != 0)
+                {
+                    AppRuntime.SetMessage("LogonUI 意外地退出了");
+                }
                 _runtime.Trace.Warn($"Windows session process exited: session={session.Id}, image={image}, exit=0x{unchecked((uint)(p.ExitCode ?? -1)):X8}");
             }
             else _ = RestartSessionProcessAsync(session, p);
@@ -780,21 +903,17 @@ internal sealed partial class VirtualWindowsSystem
         if (_boot is not null)
             try { await _boot; }
             catch (Exception ex) { _runtime.Trace.Info($"virtual boot interrupted: {ex.Message}"); }
-        ExternalConsoleShell[] shells;
         Task[] logonUiStarts;
         lock (_gate)
         {
-            shells = _sessions.Select(s => s.ConsoleShell).OfType<ExternalConsoleShell>().ToArray();
-            logonUiStarts = _sessions.Select(s => s.LogonUiStartup).OfType<Task>().ToArray();
+            logonUiStarts = _sessions.SelectMany(s => new[] { s.LogonUiStartup, s.LogonConhostTask }).OfType<Task>().ToArray();
             foreach (var s in _sessions)
             {
-                s.ConsoleShell = null;
                 s.Console?.Complete();
-                ResetUserConsole(s);
+                ResetSystemConsoles(s);
             }
         }
         await Task.WhenAll(logonUiStarts);
-        foreach (var shell in shells) await shell.StopAsync();
         var processes = _runtime.Processes.Reverse().ToArray();
         foreach (var p in processes)
         {

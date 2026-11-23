@@ -354,10 +354,9 @@ An API assembly may also declare native exports with assembly-level `[NativeApi]
 These declarations are collected by `NativeApiScanner` into `ImaginedRuntime.NativeDeclarations`
 and do not create a managed handler. Registered runtime implementations always take priority.
 `AllowUnimplementedApiForwarding` defaults to `true`; disabling it keeps declared native forwards
-while blocking undeclared fallback (`--no-native-fallback`). `NativeApiPolicy.DeclaredOnly`
-also restricts forwarding to declared module/name pairs. The built-in CRT declaration set is
+while blocking undeclared fallback (`--no-native-fallback`). The built-in CRT declaration set is
 `ImaginedNT.Apis.Crt/CrtNativeApis.cs` (346 safe-native UCRT exports, each with a `ucrtbase!name`
-alias). Ordinal-only imports are denied under `DeclaredOnly` because they have no auditable name.
+alias). Ordinal-only imports are denied when fallback is disabled because they have no auditable name.
 This is an import-resolution policy, not a security boundary: arbitrary guest machine code can
 still parse a loaded module and call an export directly, just as it can execute any mapped code.
 Keep host-process isolation for untrusted guests.

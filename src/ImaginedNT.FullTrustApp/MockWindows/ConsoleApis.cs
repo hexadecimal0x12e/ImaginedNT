@@ -1,19 +1,10 @@
 using System.Text;
 using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Runtime;
+using ImaginedNT.AppShared.Gui;
 
 namespace ImaginedNT.FullTrustApp.MockWindows;
 
-/// <summary>
-/// Console APIs for image-mode sessions.
-///
-/// Each console is rendered by the native console window in the compositor.
-/// Console output is
-/// therefore answered in text form: both the stream API (<c>WriteConsoleW</c>) and the
-/// screen-buffer APIs the text-mode logon UI uses (<c>WriteConsoleOutputW</c> /
-/// <c>WriteConsoleOutputCharacterW</c>) append UTF-8 text to the console, and the cursor/screen
-/// geometry calls are answered without going anywhere near conhost's own (absent) server side.
-/// </summary>
 internal static class ConsoleApis
 {
     private const uint InvalidHandle = 6;
@@ -49,7 +40,8 @@ internal static class ConsoleApis
     private static bool IsConsoleHandle(ApiCallContext c, int index, out FileObject? file)
     {
         file = null;
-        return c.TryGetFile(c.Arg(index), out var candidate) && (file = candidate) is not null;
+        return c.TryGetFile(c.Arg(index), out var candidate) && candidate is (ConsoleFileObject or ConDrvFileObject) &&
+            (file = candidate) is not null;
     }
 
     [VirtualApi("kernel32.dll", "AllocConsole", ApiCategory.Console)]
@@ -79,7 +71,8 @@ internal static class ConsoleApis
     private static void EnsureInputHandle(ApiCallContext c, VirtualConsole console)
     {
         foreach (var entry in c.Handles.Snapshot())
-            if (entry.Handle != 0 && entry.Object is ConsoleFileObject { CanRead: true }) return;
+            if (entry.Handle != 0 && entry.Object is FileObject { CanRead: true } file &&
+                file is (ConsoleFileObject or ConDrvFileObject)) return;
         var input = new ConsoleFileObject("\\Device\\ConDrv\\Input", console.InputSource, canRead: true, canWrite: false);
         var handle = c.Handles.Create(input, 0x0012_019F);
         input.Release();
@@ -88,7 +81,14 @@ internal static class ConsoleApis
     }
 
     [VirtualApi("kernel32.dll", "GetConsoleWindow", ApiCategory.Console)]
-    private static ulong GetConsoleWindow(ApiCallContext c) => (ulong)(nuint)(GetConsole(c)?.WindowHandle ?? 0);
+    private static ulong GetConsoleWindow(ApiCallContext c)
+    {
+        var console = GetConsole(c);
+        if (console is null || console.ServerProcessId == 0) return 0;
+        return GuiLibrary.GetManager(c.Runtime).Snapshot()
+            .FirstOrDefault(w => w.ProcessId == console.ServerProcessId && !w.IsChild &&
+                w.ClassName.Equals("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase))?.Handle ?? 0;
+    }
 
     [VirtualApi("kernel32.dll", "WriteConsoleA", ApiCategory.Console)]
     private static ulong WriteConsoleA(ApiCallContext c) => WriteConsole(c, unicode: false);
@@ -103,8 +103,14 @@ internal static class ConsoleApis
         byte[] bytes;
         try
         {
-            byte[] raw = count == 0 ? [] : c.ReadBytes(c.Arg(1), (int)count * size);
-            bytes = unicode ? Encoding.UTF8.GetBytes(Encoding.Unicode.GetString(raw)) : raw;
+            bytes = count == 0 ? [] : c.ReadBytes(c.Arg(1), (int)count * size);
+            if (unicode && c.TryGetFile(c.Arg(0), out var file) && file is ConDrvFileObject device &&
+                device.WriteUnicode(c.Arg(0), bytes) is int written)
+            {
+                if (writtenPtr != 0) c.Write(writtenPtr, (uint)(written / size));
+                return count == 0 || written != 0 ? 1UL : Fail(c, InvalidHandle);
+            }
+            if (unicode) bytes = Encoding.UTF8.GetBytes(Encoding.Unicode.GetString(bytes));
         }
         catch { return Fail(c, InvalidHandle); }
         if (!Emit(c, bytes)) return Fail(c, InvalidHandle);
@@ -251,8 +257,8 @@ internal static class ConsoleApis
         var count = (int)Math.Min(c.Arg32(2), 4096u);
         var (x, y) = SplitCoord(c.Arg32(3));
         Note(c, $"'{character}' x{count} at ({x},{y})");
-        console.FillCellsTo(BufferOf(c.Arg(0)), x, y, character == '\0' ? ' ' : character, count);
-        if (c.Arg(4) != 0) c.Write(c.Arg(4), (uint)count);
+        var written = console.FillCellsTo(BufferOf(c.Arg(0)), x, y, character == '\0' ? ' ' : character, count);
+        if (c.Arg(4) != 0) c.Write(c.Arg(4), (uint)written);
         return 1;
     }
 
@@ -328,10 +334,6 @@ internal static class ConsoleApis
     private static ulong SetConsoleTitle(ApiCallContext c) => 1UL;
 
     // ---- input side -------------------------------------------------------------------------
-    // The virtual console's input arrives from the app (CompositorConsoleHost types a line into the
-    // hosted console window and hands it to VirtualConsole.SendLine).  Keystrokes are turned into
-    // KEY_EVENT records here so the text-mode logon UI can read them.
-
     /// <summary>Characters typed into the session console but not yet consumed by the guest.</summary>
     private sealed class ConsoleInput
     {
@@ -484,6 +486,24 @@ internal static class ConsoleApis
         var lineMode = c.Runtime.Installation is not null && !c.Process.Token.IsSystem;
         if (capacity != 0 && !c.Memory.IsWritable(address, (ulong)(capacity * (unicode ? 2 : 1))))
             return Fail(c, InvalidParameter);
+        var consoleHandle = c.Arg(0);
+        var conDrvBytes = Array.Empty<byte>();
+        var hasConDrv = capacity != 0 && ConsoleOutputBridge.TryRead(c.Process, consoleHandle,
+            capacity * (unicode ? 2 : 1), unicode, out conDrvBytes);
+        if (!hasConDrv && capacity != 0 && c.TryGetFile(consoleHandle, out var inputFile) && inputFile is ConDrvFileObject conDrv)
+        {
+            var raw = new byte[capacity * (unicode ? 2 : 1)];
+            var read = conDrv.ReadForHandle(consoleHandle, raw);
+            conDrvBytes = raw.AsSpan(0, read).ToArray();
+            hasConDrv = true;
+        }
+        if (hasConDrv)
+        {
+            if (conDrvBytes.Length > 0) c.WriteBytes(address, conDrvBytes);
+            var conDrvChars = conDrvBytes.Length / (unicode ? 2 : 1);
+            if (c.Arg(3) != 0) c.Write(c.Arg(3), (uint)conDrvChars);
+            return 1;
+        }
         if (capacity != 0) PumpKeys(console, lineMode ? c : null);
         var queue = KeysFor(console);
         var echo = lineMode ? new StringBuilder() : null;
@@ -523,13 +543,21 @@ internal static class ConsoleApis
     private static bool Emit(ApiCallContext c, ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length == 0) return true;
+        var handle = c.Arg(0);
+        if (c.TryGetFile(handle, out var consoleFile) && consoleFile is ConDrvFileObject conDrv)
+        {
+            conDrv.WriteForHandle(handle, bytes);
+            return true;
+        }
+        if (ConsoleOutputBridge.TryWrite(c.Process, handle, bytes)) return true;
         var console = GetConsole(c);
         if (console is not null)
         {
             console.Write(bytes);
             return true;
         }
-        if (!IsConsoleHandle(c, 0, out var file) || file is not ConsoleFileObject { CanWrite: true }) return false;
+        if (!IsConsoleHandle(c, 0, out var file) || file is not { CanWrite: true } ||
+            file is not (ConsoleFileObject or ConDrvFileObject)) return false;
         try
         {
             file.Write(bytes.ToArray());

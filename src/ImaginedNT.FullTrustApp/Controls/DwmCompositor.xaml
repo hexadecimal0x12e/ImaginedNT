@@ -59,7 +59,7 @@
             <StackPanel x:Name="MinimizedWindows" Orientation="Horizontal" Spacing="4" />
         </ScrollViewer>
         <StackPanel x:Name="EmptyHint" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6" IsHitTestVisible="False">
-            <TextBlock Text="目前没有任何来宾窗口；请启动一些应用程序" FontSize="20" Foreground="#59636F"
+            <TextBlock Text="没有任何来宾窗口参与合成" FontSize="20" Foreground="#59636F"
                        HorizontalAlignment="Center" />
         </StackPanel>
     </Grid>

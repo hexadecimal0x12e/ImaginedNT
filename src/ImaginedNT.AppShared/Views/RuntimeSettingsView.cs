@@ -59,10 +59,10 @@ internal sealed class RuntimeSettingsView : UserControl
         actions.Children.Add(reset);
         _panel.Children.Add(actions);
         _panel.Children.Add(_status);
-        _panel.Children.Add(new TextBlock { Text = "标准输入、输出、错误流、诊断输出目标及本机转发器工厂由宿主会话提供。", TextWrapping = TextWrapping.Wrap });
         var sandbox = new Button { Content = "配置沙盒目录和驱动器…" };
         sandbox.Click += (_, _) => openSandbox();
 #if FULL_TRUST_APP
+        AddHeading(_panel, "虚拟文件系统");
         _panel.Children.Add(new SettingsCard { Header = "沙盒目录与驱动器", Description = _root, Content = sandbox });
 #else
         _panel.Children.Add(_root);
@@ -82,10 +82,21 @@ internal sealed class RuntimeSettingsView : UserControl
         string? group = null;
         foreach (var p in RuntimeSettings.Properties.OrderBy(p => Describe(p.Name).Group switch
         {
-            "运行与身份" => 0, "DLL 与本机 API" => 1, "资源与访问" => 2, "诊断日志" => 3, _ => 4
+            "虚拟 Windows 会话" => 0, "运行与身份" => 1, "DLL 与本机 API" => 2, "资源与访问" => 3, "诊断与日志" => 4, _ => 5
         }))
         {
-            if (p.Name is nameof(RuntimeOptions.PackageIdentity) or nameof(RuntimeOptions.Drives)) continue;
+            if (p.Name is nameof(RuntimeOptions.PackageIdentity) //see below for package identity fields
+                or nameof(RuntimeOptions.Drives) // in another page
+                or nameof(RuntimeOptions.WindowsInstallationRoot) // in volume config page
+                or nameof(RuntimeOptions.ExecutionTimeout) // not applicable to the sandboxed full os
+                or nameof(RuntimeOptions.AllowProcessCreation) // not applicable to the sandboxed full os
+                or nameof(RuntimeOptions.IsPackaged) // not applicable to the sandboxed full os
+                or nameof(RuntimeOptions.TraceToConsole) // not applicable in gui app
+                or nameof(RuntimeOptions.WrapFailFast) // not applicable in gui app
+                or nameof(RuntimeOptions.TerminationMode) // useless
+                or nameof(RuntimeOptions.SimulatedWindowsVersion) // runtime will set this to simulated target OS version
+                or nameof(RuntimeOptions.SandboxRoot) // set by runtime itself, and not applicable in full os (smss is imagined)
+               ) continue;
             var info = Describe(p.Name);
             if (group != info.Group)
             {
@@ -93,17 +104,6 @@ internal sealed class RuntimeSettingsView : UserControl
                 AddHeading(_options, group);
             }
             _fields.Add((p, AddEditor(_options, p, p.GetValue(options), info.Label, info.Hint)));
-        }
-        AddHeading(_options, "模拟包身份");
-        foreach (var p in typeof(PackageIdentity).GetProperties().Where(p => p.CanWrite))
-        {
-            var label = p.Name switch
-            {
-                "Name" => "包名称", "Publisher" => "发布者", "PublisherId" => "发布者 ID（留空自动生成）",
-                "Version" => "包版本（四段版本号）", "Architecture" => "架构（x86 / x64 / arm / arm64 / neutral）",
-                "ResourceId" => "资源 ID", "InstallPath" => "来宾安装路径", "ApplicationId" => "应用 ID", _ => p.Name
-            };
-            _packageFields.Add((p, AddEditor(_options, p, p.GetValue(options.PackageIdentity), label, "")));
         }
         AddHeading(_options, "驱动器卷信息");
         _options.Children.Add(_volumes);
@@ -129,7 +129,7 @@ internal sealed class RuntimeSettingsView : UserControl
             AddHeading(_volumes, $"{d.Key}:\\ → {d.Value}");
             var volume = options.Drives.GetValueOrDefault(d.Key) ?? new VirtualDriveOptions(d.Value);
             var fields = new List<(PropertyInfo, Func<object?>)>();
-            foreach (var p in typeof(VirtualDriveOptions).GetProperties().Where(p => p.Name != "HostDirectory"))
+            foreach (var p in typeof(VirtualDriveOptions).GetProperties().Where(p => p.Name != "HostDirectory" || (d.Key == 'C' && p.Name != "MapTablePath")))
             {
                 var label = p.Name switch
                 {
@@ -282,38 +282,38 @@ internal sealed class RuntimeSettingsView : UserControl
 
     private static (string Group, string Label, string Hint) Describe(string name) => name switch
     {
+        "ExecuteImage" => ("虚拟 Windows 会话", "自动启动虚拟 Windows 会话", "启动宿主时自动启动虚拟 Windows 会话。"),
+        "RegistryOverlayRoot" => ("虚拟 Windows 会话", "注册表覆盖根目录", "虚拟 Windows 会话的注册表覆盖根目录。"),
         "IsPackaged" => ("运行与身份", "模拟 MSIX 包身份", "包身份字段在下方配置。"),
-        "ExecuteImage" => ("运行与身份", "执行来宾映像", "关闭时仅初始化环境，由持有方手动创建和启动进程。"),
         "InterceptSyscalls" => ("运行与身份", "拦截直接系统调用", "修补映像中的直接系统调用指令。"),
-        "TerminationMode" => ("运行与身份", "根进程退出方式", "ThreadExit：仅退出线程；HostExit：退出整个应用；ReturnToHost：返回来宾代码，仅供测试。"),
-        "ExecutionTimeout" => ("运行与身份", "执行超时（秒）", "-1 表示无限；超时后终止来宾进程线程。"),
-        "AllowProcessCreation" => ("运行与身份", "允许创建来宾子进程", ""),
-        "SimulatedWindowsVersion" => ("运行与身份", "模拟 Windows 版本", "留空使用宿主版本，例如 10.0.19045.0。"),
-        "CopyrightText" => ("运行与身份", "版权文本", "留空使用宿主结果。"),
-        "ProductName" => ("运行与身份", "产品名称", "留空按模拟 Windows 版本选择默认名称。"),
+        "CopyrightText" => ("运行与身份", "版权文本", "模拟大部分用于获取版权文本的 API 结果，留空使用宿主结果。"),
+        "ProductName" => ("运行与身份", "产品名称", "模拟大部分用于获取产品名称的 API 结果，留空按模拟 Windows 版本选择默认名称。"),
+        "DefaultSessionId" => ("运行与身份", "默认会话 ID", "无父进程时的默认会话，在运行时启动时创建。"),
         "ImportPolicy" => ("DLL 与本机 API", "导入解析策略", "ManagedFirst：运行时实现优先；ManagedOnly：仅托管。"),
         "DllRedirects" => ("DLL 与本机 API", "DLL 重定向（JSON）", "例如 {\"example.dll\": \"replacement.dll\"}，目标也可使用宿主完整路径。"),
         "ComServerPaths" => ("DLL 与本机 API", "COM 服务器 DLL 路径", "每行一个来宾沙盒路径或宿主路径。"),
-        "FailOnUnresolvedImport" => ("DLL 与本机 API", "未解析导入时加载失败", "关闭时生成返回入口点未找到状态的占位函数。"),
-        "AllowNativeForwarding" => ("DLL 与本机 API", "允许本机 API 转发", "仍受导入解析策略约束。"),
-        "AllowUnimplementedApiForwarding" => ("DLL 与本机 API", "未实现 API 的本机保底转发", "默认开启；关闭后仅允许 Partially Imagined 声明的本机转发。"),
-        "NativeApiPolicy" => ("DLL 与本机 API", "本机转发声明策略", "AllowAll：允许启用未实现 API 保底转发；DeclaredOnly：仅已声明导出。"),
-        "WrapNativeHandles" => ("DLL 与本机 API", "包装本机句柄为来宾句柄", ""),
-        "ExpandManagedHandles" => ("DLL 与本机 API", "为托管句柄创建本机表示", ""),
+        "FailOnUnresolvedImport" => ("DLL 与本机 API", "未解析导入时加载失败", "阻止创建含有未解析导入的来宾进程。"),
+        "AllowNativeForwarding" => ("DLL 与本机 API", "允许本机 API 转发", "允许将 Partially Imagined 声明的本机 API 转发到宿主。"),
+        "AllowUnimplementedApiForwarding" => ("DLL 与本机 API", "未实现 API 的本机保底转发", "允许将未定义的 API 转发到宿主，可能造成宿主或者来宾进程的意外崩溃。"),
+        "WrapNativeHandles" => ("DLL 与本机 API", "包装本机句柄为来宾句柄", "将本机句柄包装为来宾进程可以使用的句柄。"),
+        "ExpandManagedHandles" => ("DLL 与本机 API", "为托管句柄创建本机表示", "为受支持的托管句柄创建对应的本机表示。"),
         "PreferHostSystemDlls" => ("DLL 与本机 API", "优先使用宿主系统 DLL", "导入系统 DLL 时优先使用宿主 System32 版本。"),
         "LimitJobObject" => ("资源与访问", "启用 Windows 作业对象限制", "将宿主进程加入作业对象，限制作用于整个宿主。"),
         "JobMemoryLimitBytes" => ("资源与访问", "作业内存上限（字节）", "启用作业对象限制时生效。"),
         "MaximumPhysicalMemoryBytes" => ("资源与访问", "来宾内存额度（字节）", "所有来宾共享已提交内存额度；0 不限制，统计容量从 8 GiB 起自动扩展。"),
         "MaximumVirtualMemoryBytes" => ("资源与访问", "来宾虚拟内存额度（字节）", "所有来宾共享预留额度；0 不限制，统计容量从 128 TiB 起自动扩展。"),
         "JobActiveProcessLimit" => ("资源与访问", "作业最大活动进程数", "启用作业对象限制时生效；0 按 1 处理。"),
-        "AllowFileWrites" => ("资源与访问", "允许沙盒文件写入", ""),
-        "ApplySectionProtections" => ("资源与访问", "按 PE 节属性设置内存保护", ""),
-        "AllowWithCET" => ("资源与访问", "允许在启用 CET 的宿主上运行", ""),
-        "WrapFailFast" => ("资源与访问", "将根进程 FailFast 包装为宿主异常", ""),
-        "TraceFile" => ("诊断日志", "跟踪日志文件路径", "留空不写日志文件；使用宿主可访问的路径。"),
-        "TraceToConsole" => ("诊断日志", "向诊断输出目标写入跟踪日志", ""),
-        "TraceApiArguments" => ("诊断日志", "记录 API 调用参数", ""),
-        "TraceNativeCalls" => ("诊断日志", "记录每次本机转发调用", "输出量较大，适合诊断时启用。"),
+        "AllowFileWrites" => ("资源与访问", "允许沙盒文件写入", "允许来宾进程写入沙盒中的文件。"),
+        "ApplySectionProtections" => ("资源与访问", "按 PE 节属性设置内存保护", "根据 PE 文件的节属性设置内存的访问保护。"),
+        "WriteTrace" => ("诊断与日志", "写入运行时日志文件", "关闭后停止写入运行时日志文件，仍可在日志页面查看本次运行的日志。"),
+        "TraceFile" => ("诊断与日志", "跟踪日志文件路径", "指定跟踪日志的输出文件路径。日志可能非常大，取决于诊断配置。"),
+        "VerboseMode" => ("诊断与日志", "详细运行时日志", "关闭后减少日志的采集和写入，可提升性能，但会使调试和问题排查变得困难。"),
+        "TraceApiArguments" => ("诊断与日志", "记录 API 调用参数", "在日志中记录 API 调用的参数。这会导致日志非常大，此参数可能被运行时诊断标识覆盖。"),
+        "TraceApiFailures" => ("诊断与日志", "记录 API 调用失败", "在日志中记录 API 调用失败的信息。此参数可能被运行时诊断标识覆盖。"),
+        "TraceFileCommand" => ("诊断与日志", "跟踪命令标记", "检查进程命令行是否包含指定的跟踪命令。此参数可能被运行时诊断标识覆盖。"),
+        "TraceNativeCalls" => ("诊断与日志", "记录每次本机转发调用", "输出量较大，适合诊断时启用。此参数可能被运行时诊断标识覆盖。"),
+        "AllowWithCET" => ("诊断与日志", "允许在启用 CET 的宿主上运行", "ImaginedNT 需要改写线程的返回位置来捕获来宾进程 FailFast。在启用 CET 的宿主上运行时，来宾进程崩溃时会触发宿主异常。"),
+        "AllowWithDebugger" => ("诊断与日志", "允许在附加到调试器时运行", "调试器和 ImaginedNT 的一部分 Native 功能存在兼容性问题，使用调试器可能导致意外行为。"),
         _ => ("其他", name, "")
     };
 }

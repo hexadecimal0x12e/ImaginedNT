@@ -92,10 +92,12 @@ public static class Program
               --redirect-dll <a=b>   Redirect DLL a to DLL name or host path b (repeatable)
               --timeout <seconds>   Guest execution timeout (default: no timeout)
               --trace <file>        Write an event trace (JSONL) to <file>
+              --no-write-trace      Disable runtime trace file output
               --verbose             Mirror the trace to stderr
               --trace-methods       Log every instrumented method entry (requires an instrumented build)
               --trace-methods-filter <list>  Only log methods whose Type.Method contains one of the comma-separated substrings
               --trace-methods-file <file>    Write method-entry logs to <file> instead of stderr
+              --quiet-runtime       Reduce runtime diagnostic and ETW logging
               --trace-native        Log every native-forwarded call with its arguments (diagnostics)
               --no-wrap-failfast    Do not turn a guest fail-fast into a host Environment.FailFast
               --syscalls            Rewrite and trap direct syscall instructions (opt-in)
@@ -105,10 +107,8 @@ public static class Program
               --max-virtual-memory <bytes>   Shared guest virtual-memory reservation budget (0: unlimited)
               --job                 Apply an OS job object (memory limit, kill-on-close)
               --strict              Managed-only imports, no native forwarding, fail if unresolved
-              --native-declared-only  Allow only declared native APIs; fail on anything else
-              --policy <name>       managed-first (default), managed-only
               --no-native-fallback  Disable undeclared native fallback; keep declared native forwards
-              --native-policy <name> allow-all (default), declared-only
+              --policy <name>       managed-first (default), managed-only
               --no-exec             Load and patch the image, then stop (safe inspection)
               --base <hex>          Force a load base (relocations are applied when possible)
               --no-protect          Leave mapped sections RWX (diagnostics only)
@@ -298,6 +298,12 @@ public static class Program
                 case "--verbose":
                     options.TraceToConsole = true;
                     break;
+                case "--no-write-trace":
+                    options.WriteTrace = false;
+                    break;
+                case "--quiet-runtime":
+                    options.VerboseMode = false;
+                    break;
                 case "--trace-native":
                     options.TraceNativeCalls = true;
                     break;
@@ -335,11 +341,6 @@ public static class Program
                     options.AllowNativeForwarding = false;
                     options.FailOnUnresolvedImport = true;
                     break;
-                case "--native-declared-only":
-                    options.NativeApiPolicy = NativeApiPolicy.DeclaredOnly;
-                    options.AllowNativeForwarding = true;
-                    options.FailOnUnresolvedImport = true;
-                    break;
                 case "--no-native-forward":
                     options.AllowNativeForwarding = false;
                     break;
@@ -348,14 +349,6 @@ public static class Program
                     break;
                 case "--fail-on-unresolved":
                     options.FailOnUnresolvedImport = true;
-                    break;
-                case "--native-policy":
-                    options.NativeApiPolicy = RequireValue(args, ref i, arg).ToLowerInvariant() switch
-                    {
-                        "allow-all" => NativeApiPolicy.AllowAll,
-                        "declared-only" => NativeApiPolicy.DeclaredOnly,
-                        var value => throw new ArgumentException($"unknown native policy: {value}")
-                    };
                     break;
                 case "--policy":
                     options.ImportPolicy = RequireValue(args, ref i, arg).ToLowerInvariant() switch

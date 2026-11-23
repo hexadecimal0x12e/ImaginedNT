@@ -94,11 +94,19 @@ public sealed partial class ProcessesPage : Page
         var selected = ProcessList.SelectedIndex >= 0 && ProcessList.SelectedIndex < _processes.Length ? _processes[ProcessList.SelectedIndex].Id : -1;
         _processes = AppRuntime.Session?.Runtime.Processes.ToArray() ?? [];
         var rows = _processes.Select(p => new ProcessRow(p,
-            $"{p.Id}　{Path.GetFileName(p.ImagePath)} ({(p.IsImaginedProcess ? "Imagined" : "Real")})　·　{(p.ExitCode is int code ? $"已退出 ({code})" : p.CancellationRequested ? "正在结束" : p.MainThread?.State.ToString() ?? "正在加载")}\n父进程 {p.ParentId?.ToString() ?? "宿主"}　线程 {p.Threads.Count}　句柄 {p.Handles.Count}",
+            $"{p.Id}　{Path.GetFileName(p.ImagePath)} ({(p.IsImaginedProcess ? "Imagined" : "Real")})　·　{ProcessState(p)}\n父进程 {p.ParentId?.ToString() ?? "宿主"}　线程 {p.Threads.Count}　句柄 {p.Handles.Count}",
             p.ExitCode is null && !p.IsTerminating && !p.CancellationRequested)).ToArray();
         if (ProcessList.ItemsSource is not ProcessRow[] old || !old.SequenceEqual(rows)) ProcessList.ItemsSource = rows;
         ProcessList.SelectedIndex = _processes.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(_processes, p => p.Id == selected));
         ShowProcessDetails();
+    }
+
+    private static string ProcessState(ImaginedProcess process)
+    {
+        if (process.ExitCode is int code) return $"已退出 ({code})";
+        if (process.IsTerminating || process.CancellationRequested) return "正在结束";
+        if (process.Threads.Any(t => t.State == ImaginedNT.Core.Runtime.ThreadState.Running)) return "Running";
+        return process.MainThread is null ? "正在加载" : "Created";
     }
 
     private void OnProcessSelected(object sender, SelectionChangedEventArgs args) => ShowProcessDetails();
@@ -107,7 +115,7 @@ public sealed partial class ProcessesPage : Page
         if (ProcessList.SelectedIndex < 0 || ProcessList.SelectedIndex >= _processes.Length) { ProcessDetails.Text = "暂无进程"; return; }
         var p = _processes[ProcessList.SelectedIndex];
         var regions = p.Memory.Regions;
-        var text = new StringBuilder().AppendLine($"PID: {p.Id}    {p.MainThread?.State}")
+        var text = new StringBuilder().AppendLine($"PID: {p.Id}    {ProcessState(p)}")
             .AppendLine($"会话: {p.SessionId}    窗口站: {p.WindowStation.Name}    启动桌面: {p.StartupDesktop.Name}")
             .AppendLine($"映像: {p.ImagePath}").AppendLine($"命令行: {p.CommandLine}")
             .AppendLine($"工作目录: {p.CurrentDirectory}").AppendLine($"启动时间: {p.StartTime:yyyy-MM-dd HH:mm:ss}")

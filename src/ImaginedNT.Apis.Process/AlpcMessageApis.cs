@@ -136,7 +136,7 @@ public static unsafe partial class AlpcApis
             RepostCompletion(peer);
             if (peer.Parent is { } parent && !ReferenceEquals(parent, peer)) RepostCompletion(parent);
             c.Runtime.Trace.Info($"ALPC paired send: port={label}, pid={c.Process.Id}, to=0x{peer.GetNativeHandle():X}, bytes={message.Length}, " +
-                $"receive={(c.Arg(4) == 0 ? "no" : "yes")}, timeout=0x{(c.Arg(7) == 0 ? 0UL : c.Read<long>(c.Arg(7))):X}",
+                $"receive={(c.Arg(4) == 0 ? "no" : "yes")}, timeout=0x{(c.Arg(7) == 0 ? 0L : c.Read<long>(c.Arg(7))):X}",
                 c.Process.Id, c.Thread.Id);
             if (label.Contains("LSMApi", StringComparison.OrdinalIgnoreCase) && message.Length >= 40)
             {

@@ -44,7 +44,7 @@ guest respects the API layer.
    runtime, the thunk arena, the object namespace and the sandbox root, and guest code can
    read/write all of it.
 
-   `NativeApiPolicy.DeclaredOnly` narrows **import resolution** to the audited `[NativeApi]`
+   Disabling `AllowUnimplementedApiForwarding` narrows **import resolution** to the audited `[NativeApi]`
    declarations, but it is not a sandbox: guest machine code can still parse a loaded module and
    call an export directly. Use a separate host process for isolation.
 4. **Direct syscalls inside native DLLs.** The VEH patch only rewrites `syscall` instructions in
