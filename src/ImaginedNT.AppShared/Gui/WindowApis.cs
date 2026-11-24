@@ -54,7 +54,7 @@ public static class WindowApis
             ctx.SetLastError(Win32Error.InvalidParameter);
             return 0;
         }
-        return RegisterClassAt(ctx, address, ansi);
+        return RegisterClassAt(ctx, address, ansi, extended: true);
     }
 
     private static ulong RegisterClassCore(ApiCallContext ctx, bool ansi)
@@ -65,13 +65,12 @@ public static class WindowApis
             ctx.SetLastError(Win32Error.InvalidParameter);
             return 0;
         }
-        return RegisterClassAt(ctx, address, ansi);
+        return RegisterClassAt(ctx, address, ansi, extended: false);
     }
 
-    private static ulong RegisterClassAt(ApiCallContext ctx, ulong address, bool ansi)
+    private static ulong RegisterClassAt(ApiCallContext ctx, ulong address, bool ansi, bool extended)
     {
-        // WNDCLASSEXW and WNDCLASSW share the same first 72 bytes on x64.
-        var style = ctx.Read<uint>(address + 4);
+        var style = ctx.Read<uint>(address + (extended ? 4UL : 0UL));
         var wndProc = ctx.Read<ulong>(address + 8);
         var instance = ctx.Read<ulong>(address + 24);
         var background = ctx.Read<ulong>(address + 48);
@@ -83,7 +82,12 @@ public static class WindowApis
             return 0;
         }
         var name = ansi ? ctx.ReadAnsiString(namePointer) : ctx.ReadUnicodeString(namePointer);
-        var menu = menuPointer == 0 ? null : ansi ? ctx.ReadAnsiString(menuPointer) : ctx.ReadUnicodeString(menuPointer);
+        var menu = menuPointer switch
+        {
+            0 => null,
+            <= ushort.MaxValue => $"#{menuPointer}",
+            _ => ansi ? ctx.ReadAnsiString(menuPointer) : ctx.ReadUnicodeString(menuPointer)
+        };
         var info = Manager(ctx).RegisterClass(ctx.Process.Id, name, wndProc, style, background, instance, menu);
         if (info is null)
         {
@@ -117,6 +121,7 @@ public static class WindowApis
     // --- window creation and lifetime -------------------------------------------
 
     [VirtualApi("user32.dll", "CreateWindowExW", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "CreateWindowInBand", ApiCategory.Gui)]
     private static ulong CreateWindowExW(ApiCallContext ctx) => CreateWindowExCore(ctx, ansi: false);
 
     [VirtualApi("user32.dll", "CreateWindowExA", ApiCategory.Gui)]
@@ -155,7 +160,7 @@ public static class WindowApis
         }
         if (windowClass is null)
         {
-            ctx.SetLastError(1410); // ERROR_CLASS_DOES_NOT_EXIST
+            ctx.SetLastError(1407); // ERROR_CANNOT_FIND_WND_CLASS
             return 0;
         }
 
@@ -170,7 +175,7 @@ public static class WindowApis
         }
 
         var window = manager.CreateWindow(ctx.Process.Id, ctx.Thread.Id, windowClass, title, style, exStyle,
-            x, y, width, height, parent, menu, instance);
+            x, y, width, height, parent, menu, instance, ctx.Name == "CreateWindowInBand" ? ctx.Arg32(12) : 1u);
         if (window is null)
         {
             ctx.SetLastError(Win32Error.InvalidParameter);
@@ -434,7 +439,7 @@ public static class WindowApis
     {
         var manager = Manager(ctx);
         var handle = ctx.Arg(0);
-        if (!manager.GetWindowRect(handle, out var previous, out _))
+        if (!manager.GetWindowPosition(handle, out var previous))
         {
             ctx.SetLastError(1400);
             return 0;
@@ -445,11 +450,18 @@ public static class WindowApis
         var height = unchecked((int)ctx.Arg32(4));
         var repaint = ctx.ArgBool(5);
         manager.MoveWindow(handle, x, y, width, height);
+        if (width != previous.Width || height != previous.Height)
+            SendWindowPosChanged(ctx, manager, handle, 0, Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
         if (x != previous.X || y != previous.Y)
             SendCore(ctx, manager, handle, Win32.WM_MOVE, 0, Win32.MakePoint(x, y));
-        if (width != previous.Width || height != previous.Height)
-            SendCore(ctx, manager, handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(width, height));
-        if (repaint) SendCore(ctx, manager, handle, Win32.WM_PAINT, 0, 0);
+        if ((width != previous.Width || height != previous.Height) &&
+            manager.GetWindowRect(handle, out _, out var client))
+            SendCore(ctx, manager, handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(client.Width, client.Height));
+        if (repaint)
+        {
+            manager.Drawing?.Invalidate(handle, erase: true);
+            SendCore(ctx, manager, handle, Win32.WM_PAINT, 0, 0);
+        }
         return 1;
     }
 
@@ -458,7 +470,7 @@ public static class WindowApis
     {
         var manager = Manager(ctx);
         var handle = ctx.Arg(0);
-        if (!manager.GetWindowRect(handle, out var previous, out _))
+        if (!manager.GetWindowPosition(handle, out var previous))
         {
             ctx.SetLastError(1400);
             return 0;
@@ -484,10 +496,25 @@ public static class WindowApis
         if ((flags & Win32.SWP_NOZORDER) == 0) manager.SetZOrder(handle, insertAfter);
         if ((flags & Win32.SWP_SHOWWINDOW) != 0) manager.SetVisible(handle, true);
         if ((flags & Win32.SWP_HIDEWINDOW) != 0) manager.SetVisible(handle, false);
+        if (x != previous.X || y != previous.Y || width != previous.Width || height != previous.Height ||
+            (flags & (Win32.SWP_FRAMECHANGED | Win32.SWP_SHOWWINDOW | Win32.SWP_HIDEWINDOW)) != 0)
+        {
+            if (width == previous.Width && height == previous.Height) flags |= Win32.SWP_NOSIZE;
+            if (x == previous.X && y == previous.Y) flags |= Win32.SWP_NOMOVE;
+            SendWindowPosChanged(ctx, manager, handle, insertAfter, flags);
+        }
         if (x != previous.X || y != previous.Y)
             SendCore(ctx, manager, handle, Win32.WM_MOVE, 0, Win32.MakePoint(x, y));
-        if (width != previous.Width || height != previous.Height)
-            SendCore(ctx, manager, handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(width, height));
+        if ((width != previous.Width || height != previous.Height) &&
+            manager.GetWindowRect(handle, out _, out var client))
+        {
+            SendCore(ctx, manager, handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(client.Width, client.Height));
+            if ((flags & Win32.SWP_NOREDRAW) == 0)
+            {
+                manager.Drawing?.Invalidate(handle, erase: true);
+                manager.PostMessage(handle, Win32.WM_PAINT, 0, 0);
+            }
+        }
         return 1;
     }
 
@@ -583,6 +610,10 @@ public static class WindowApis
 
     [VirtualApi("user32.dll", "GetWindowTextW", ApiCategory.Gui)]
     private static ulong GetWindowTextW(ApiCallContext ctx) => GetWindowTextCore(ctx, ansi: false);
+
+    [VirtualApi("user32.dll", "InternalGetWindowText", ApiCategory.Gui, "win32u!NtUserInternalGetWindowText")]
+    private static ulong InternalGetWindowText(ApiCallContext ctx) =>
+        TryWindow(ctx, 0, out _, out _) ? GetWindowTextCore(ctx, ansi: false) : 0;
 
     [VirtualApi("user32.dll", "GetWindowTextA", ApiCategory.Gui)]
     private static ulong GetWindowTextA(ApiCallContext ctx) => GetWindowTextCore(ctx, ansi: true);
@@ -722,6 +753,14 @@ public static class WindowApis
     private static ulong IsWindowEnabled(ApiCallContext ctx) =>
         Manager(ctx).IsEnabled(ctx.Arg(0)) ? 1UL : 0UL;
 
+    [VirtualApi("user32.dll", "IsIconic", ApiCategory.Gui)]
+    private static ulong IsIconic(ApiCallContext ctx) =>
+        TryWindow(ctx, 0, out _, out var window) && window is { Minimized: true } ? 1UL : 0UL;
+
+    [VirtualApi("user32.dll", "IsZoomed", ApiCategory.Gui)]
+    private static ulong IsZoomed(ApiCallContext ctx) =>
+        TryWindow(ctx, 0, out _, out var window) && window is { Maximized: true } ? 1UL : 0UL;
+
     [VirtualApi("user32.dll", "IsWindowUnicode", ApiCategory.Gui)]
     private static ulong IsWindowUnicode(ApiCallContext ctx) =>
         Manager(ctx).TryGetWindow(ctx.Arg(0), out _) ? 1UL : 0UL;
@@ -757,7 +796,8 @@ public static class WindowApis
         var desktop = ctx.Thread.Desktop;
         if (ctx.Arg(0) != 0)
         {
-            if (!ctx.TryGetObject(ctx.Arg(0), out var obj, 0x40) || obj is not DesktopObject d || d.IsDisposed)
+            const uint desktopReadObjects = 0x0001;
+            if (!ctx.TryGetObject(ctx.Arg(0), out var obj, desktopReadObjects) || obj is not DesktopObject d || d.IsDisposed)
             {
                 ctx.SetLastError(Win32Error.InvalidHandle);
                 return 0;
@@ -775,6 +815,34 @@ public static class WindowApis
     [VirtualApi("user32.dll", "EnumWindows", ApiCategory.Gui)]
     private static ulong EnumWindows(ApiCallContext ctx) =>
         EnumerateWindows(ctx, Manager(ctx).GetDesktopWindows(ctx.Thread.Desktop), 0);
+
+    [VirtualApi("user32.dll", "GetWindow", ApiCategory.Gui)]
+    private static ulong GetWindow(ApiCallContext ctx) =>
+        Manager(ctx).GetRelatedWindow(ctx.Arg(0), ctx.Arg32(1), ctx.Thread.Desktop);
+
+    [VirtualApi("user32.dll", "GetWindowBand", ApiCategory.Gui)]
+    private static ulong GetWindowBand(ApiCallContext ctx)
+    {
+        if (!Manager(ctx).TryGetWindow(ctx.Arg(0), out var window) || window is null ||
+            window.Desktop != ctx.Thread.Desktop || !ctx.Memory.IsWritable(ctx.Arg(1), 4)) return 0;
+        ctx.Write(ctx.Arg(1), window.Band);
+        return 1;
+    }
+
+    [VirtualApi("user32.dll", "GetWindowCompositionAttribute", ApiCategory.Gui)]
+    private static ulong GetWindowCompositionAttribute(ApiCallContext ctx)
+    {
+        const uint cloaked = 21;
+        var data = ctx.Arg(1);
+        if (!ctx.Memory.IsReadable(data, 24) || ctx.Read<uint>(data) != cloaked ||
+            ctx.Read<ulong>(data + 16) < 4 ||
+            !Manager(ctx).TryGetWindow(ctx.Arg(0), out var window) || window is null ||
+            window.Desktop != ctx.Thread.Desktop) return 0;
+        var output = ctx.Read<ulong>(data + 8);
+        if (!ctx.Memory.IsWritable(output, 4)) return 0;
+        ctx.Write(output, 0u);
+        return 1;
+    }
 
     [VirtualApi("user32.dll", "EnumThreadWindows", ApiCategory.Gui)]
     private static ulong EnumThreadWindows(ApiCallContext ctx) =>
@@ -832,6 +900,55 @@ public static class WindowApis
     [VirtualApi("user32.dll", "GetFocus", ApiCategory.Gui)]
     private static ulong GetFocus(ApiCallContext ctx) => Manager(ctx).GetDesktopFocus(ctx.Thread.Desktop).Focus;
 
+    [VirtualApi("user32.dll", "GetCapture", ApiCategory.Gui)]
+    private static ulong GetCapture(ApiCallContext ctx) => Manager(ctx).GetCapture(ctx.Thread);
+
+    [VirtualApi("user32.dll", "SetCapture", ApiCategory.Gui, "win32u!NtUserSetCapture")]
+    private static ulong SetCapture(ApiCallContext ctx) =>
+        Manager(ctx).SetCapture(ctx.Thread, ctx.Arg(0), out var previous) ? previous : 0;
+
+    [VirtualApi("user32.dll", "ReleaseCapture", ApiCategory.Gui)]
+    private static ulong ReleaseCapture(ApiCallContext ctx) =>
+        Manager(ctx).SetCapture(ctx.Thread, 0, out _) ? 1UL : 0UL;
+
+    [VirtualApi("user32.dll", "GetGUIThreadInfo", ApiCategory.Gui, "win32u!NtUserGetGUIThreadInfo")]
+    private static ulong GetGuiThreadInfo(ApiCallContext ctx)
+    {
+        const int size = 72;
+        var output = ctx.Arg(1);
+        if (!ctx.Memory.IsReadable(output, 4) || ctx.Read<uint>(output) != size ||
+            !ctx.Memory.IsWritable(output, size))
+        {
+            ctx.SetLastError(Win32Error.InvalidParameter);
+            return 0;
+        }
+
+        var manager = Manager(ctx);
+        var desktop = ctx.Thread.Desktop;
+        var (focus, foreground) = manager.GetDesktopFocus(desktop);
+        var id = ctx.ArgInt32(0);
+        ImaginedThread? target;
+        if (id == 0)
+            target = manager.TryGetWindow(foreground, out var active) ? active?.Thread : null;
+        else
+            target = ctx.Runtime.Processes.Where(p => p.SessionId == ctx.Process.SessionId)
+                .Select(p => p.FindThreadByVirtualId(id))
+                .FirstOrDefault(t => t is not null && t.Desktop == desktop);
+        if (target is null || target.IsFinished)
+        {
+            ctx.SetLastError(Win32Error.InvalidParameter);
+            return 0;
+        }
+
+        var info = new NativeGuiThreadInfo { Size = size, Capture = manager.GetCapture(target) };
+        if (manager.TryGetWindow(foreground, out var activeWindow) && activeWindow?.Thread == target)
+            info.Active = foreground;
+        if (manager.TryGetWindow(focus, out var focusedWindow) && focusedWindow?.Thread == target)
+            info.Focus = focus;
+        ctx.Write(output, info);
+        return 1;
+    }
+
     [VirtualApi("user32.dll", "SetFocus", ApiCategory.Gui)]
     private static ulong SetFocus(ApiCallContext ctx)
     {
@@ -881,7 +998,8 @@ public static class WindowApis
         }
         var manager = Manager(ctx);
         var cancelled = () => ctx.Thread.TerminationRequested || ctx.Process.IsTerminating;
-        if (!manager.GetMessage(ctx.Thread.Id, ctx.Arg(1), ctx.Arg32(2), ctx.Arg32(3), cancelled, out var message))
+        if (!manager.GetMessage(ctx.Thread.Id, ctx.Arg(1), ctx.Arg32(2), ctx.Arg32(3), cancelled,
+            out var message, sent => DispatchSentMessage(ctx, manager, sent)))
             return 0;
         WriteMessage(ctx, messagePointer, message);
         return message.Message == Win32.WM_QUIT ? 0UL : 1UL;
@@ -902,7 +1020,9 @@ public static class WindowApis
             return 0;
         }
         var remove = (ctx.Arg32(4) & Win32.PM_REMOVE) != 0;
-        if (!Manager(ctx).PeekMessage(ctx.Thread.Id, ctx.Arg(1), ctx.Arg32(2), ctx.Arg32(3), remove, out var message))
+        var manager = Manager(ctx);
+        manager.DispatchSentMessages(ctx.Thread.Id, sent => DispatchSentMessage(ctx, manager, sent));
+        if (!manager.PeekMessage(ctx.Thread.Id, ctx.Arg(1), ctx.Arg32(2), ctx.Arg32(3), remove, out var message))
             return 0;
         WriteMessage(ctx, messagePointer, message);
         return 1;
@@ -924,8 +1044,44 @@ public static class WindowApis
         var pointer = ctx.Arg(0);
         if (pointer == 0) return 0;
         var message = ctx.Read<NativeMessage>(pointer);
+        if (message.Message == Win32.WM_TIMER && message.LParam != 0)
+        {
+            ctx.Thread.InvokeGuest(unchecked((ulong)message.LParam), [message.Hwnd, Win32.WM_TIMER, message.WParam, message.Time]);
+            return 0;
+        }
         if (message.Hwnd == 0) return 0;
-        return SendCore(ctx, Manager(ctx), message.Hwnd, message.Message, message.WParam, message.LParam);
+        var manager = Manager(ctx);
+        if (message.Message == Win32.WM_WINDOWPOSCHANGED && message.LParam == 0)
+            return SendWindowPosChanged(ctx, manager, message.Hwnd, 0, Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
+        return SendCore(ctx, manager, message.Hwnd, message.Message, message.WParam, message.LParam);
+    }
+
+    private static ulong SendWindowPosChanged(ApiCallContext ctx, WindowManager manager, ulong handle,
+        ulong insertAfter, uint flags)
+    {
+        if (!manager.TryGetWindow(handle, out var window) || window is null || window.ProcessId != ctx.Process.Id ||
+            window.Desktop != ctx.Thread.Desktop ||
+            !manager.GetWindowRect(handle, out var rect, out _)) return 0;
+        var address = ctx.Process.Heap.Allocate((ulong)Marshal.SizeOf<NativeWindowPos>(), zero: true, threadId: ctx.Thread.Id);
+        if (address == 0) return 0;
+        try
+        {
+            ctx.Write(address, new NativeWindowPos
+            {
+                Hwnd = handle,
+                InsertAfter = insertAfter,
+                X = window.X,
+                Y = window.Y,
+                Width = rect.Width,
+                Height = rect.Height,
+                Flags = flags
+            });
+            return SendCore(ctx, manager, handle, Win32.WM_WINDOWPOSCHANGED, 0, unchecked((long)address));
+        }
+        finally
+        {
+            ctx.Process.Heap.Free(address, ctx.Thread.Id);
+        }
     }
 
     [VirtualApi("user32.dll", "PostMessageW", ApiCategory.Gui)]
@@ -984,6 +1140,83 @@ public static class WindowApis
     private static ulong SendMessageCore(ApiCallContext ctx) =>
         SendCore(ctx, Manager(ctx), ctx.Arg(0), ctx.Arg32(1), ctx.Arg(2), unchecked((long)ctx.Arg(3)));
 
+    [VirtualApi("user32.dll", "SendMessageTimeoutW", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "SendMessageTimeoutA", ApiCategory.Gui)]
+    private static ulong SendMessageTimeout(ApiCallContext ctx)
+    {
+        if (!TryWindow(ctx, 0, out var handle, out var window) || window is null)
+        {
+            ctx.SetLastError(1400);
+            return 0;
+        }
+        var output = ctx.Arg(6);
+        if (output != 0 && !ctx.Memory.IsWritable(output, 8))
+        {
+            ctx.SetLastError(Win32Error.InvalidParameter);
+            return 0;
+        }
+
+        var manager = Manager(ctx);
+        var message = ctx.Arg32(1);
+        var lParam = unchecked((long)ctx.Arg(3));
+        ulong result;
+        if (window.ThreadId == ctx.Thread.Id)
+            result = SendCore(ctx, manager, handle, message, ctx.Arg(2), lParam);
+        else
+        {
+            // These messages carry scalar values and need no cross-process marshalling.
+            if (lParam != 0 || (message != 0x007F &&
+                (message != Win32.WM_SYSCOMMAND || (ctx.Arg32(2) & 0xFFF0) != Win32.SC_CLOSE)))
+            {
+                ctx.SetLastError(Win32Error.NotSupported);
+                return 0;
+            }
+            var reply = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!manager.PostSentMessage(handle, message, ctx.Arg(2), lParam, reply))
+            {
+                ctx.SetLastError(1400);
+                return 0;
+            }
+            var deadline = Environment.TickCount64 + ctx.Arg32(5);
+            while (!reply.Task.IsCompleted && !ctx.Process.IsTerminating && !ctx.Thread.TerminationRequested)
+            {
+                var remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0) break;
+                if ((ctx.Arg32(4) & 1) == 0)
+                    manager.DispatchSentMessages(ctx.Thread.Id, sent => DispatchSentMessage(ctx, manager, sent));
+                if (!reply.Task.IsCompleted) Thread.Sleep((int)Math.Min(remaining, 5));
+            }
+            if (!reply.Task.IsCompletedSuccessfully)
+            {
+                reply.TrySetCanceled();
+                ctx.SetLastError(1460);
+                return 0;
+            }
+            result = reply.Task.Result;
+        }
+        if (output != 0) ctx.Write(output, result);
+        return 1;
+    }
+
+    private static void DispatchSentMessage(ApiCallContext ctx, WindowManager manager, SentWindowMessage sent)
+    {
+        if (sent.Result.Task.IsCompleted) return;
+        var message = sent.Message;
+        if (!manager.TryGetWindow(message.Hwnd, out var window) || window?.ThreadId != ctx.Thread.Id)
+        {
+            sent.Result.TrySetCanceled();
+            return;
+        }
+        try
+        {
+            sent.Result.TrySetResult(SendCore(ctx, manager, message.Hwnd, message.Message, message.WParam, message.LParam));
+        }
+        finally
+        {
+            sent.Result.TrySetCanceled();
+        }
+    }
+
     [VirtualApi("user32.dll", "PostQuitMessage", ApiCategory.Gui)]
     private static ulong PostQuitMessage(ApiCallContext ctx)
     {
@@ -1005,6 +1238,13 @@ public static class WindowApis
     private static ulong WaitMessage(ApiCallContext ctx) => 1;
 
     // --- system metrics and cursor ---------------------------------------------
+
+    [VirtualApi("user32.dll", "GetDpiForSystem", ApiCategory.Gui, "win32u!NtUserGetDpiForCurrentProcess")]
+    private static ulong GetDpiForSystem(ApiCallContext ctx) => 96;
+
+    [VirtualApi("user32.dll", "GetDpiForWindow", ApiCategory.Gui)]
+    private static ulong GetDpiForWindow(ApiCallContext ctx) =>
+        Manager(ctx).GetWindowRect(ctx.Arg(0), out _, out _) ? 96UL : 0;
 
     [VirtualApi("user32.dll", "GetSystemMetrics", ApiCategory.Gui)]
     private static ulong GetSystemMetrics(ApiCallContext ctx)
@@ -1038,6 +1278,26 @@ public static class WindowApis
         ctx.Write(output, new NativePoint { X = x, Y = y });
         return 1;
     }
+
+    [VirtualApi("user32.dll", "GetCursorInfo", ApiCategory.Gui, "win32u!NtUserGetCursorInfo")]
+    private static ulong GetCursorInfo(ApiCallContext ctx)
+    {
+        var output = ctx.Arg(0);
+        if (!ctx.Memory.IsReadable(output, 4) || ctx.Read<uint>(output) != 24 ||
+            !ctx.Memory.IsWritable(output, 24))
+        {
+            ctx.SetLastError(Win32Error.InvalidParameter);
+            return 0;
+        }
+        var (x, y) = Manager(ctx).GetCursorPosition();
+        ctx.Write(output + 4, 1u); // CURSOR_SHOWING
+        ctx.Write(output + 8, CursorHandle);
+        ctx.Write(output + 16, new NativePoint { X = x, Y = y });
+        return 1;
+    }
+
+    [VirtualApi("user32.dll", "GetDoubleClickTime", ApiCategory.Gui, "win32u!NtUserGetDoubleClickTime")]
+    private static ulong GetDoubleClickTime(ApiCallContext ctx) => 500;
 
     [VirtualApi("user32.dll", "SetCursorPos", ApiCategory.Gui)]
     private static ulong SetCursorPos(ApiCallContext ctx)
@@ -1121,9 +1381,9 @@ public static class WindowApis
     [VirtualApi("user32.dll", "SetTimer", ApiCategory.Gui)]
     private static ulong SetTimer(ApiCallContext ctx)
     {
-        if (ctx.Arg(3) != 0) return 0; // Callback timers are intentionally unsupported.
-        var timer = Manager(ctx).SetTimer(ctx.Arg(0), ctx.Arg(1), ctx.Arg32(2));
-        return timer;
+        var manager = Manager(ctx);
+        if (!manager.TryGetWindow(ctx.Arg(0), out var window) || window?.Thread != ctx.Thread) return 0;
+        return manager.SetTimer(ctx.Arg(0), ctx.Arg(1), ctx.Arg32(2), ctx.Arg(3));
     }
 
     [VirtualApi("user32.dll", "KillTimer", ApiCategory.Gui)]
@@ -1173,6 +1433,32 @@ public static class WindowApis
 
     [VirtualApi("user32.dll", "MessageBeep", ApiCategory.Gui)]
     private static ulong MessageBeep(ApiCallContext ctx) => 1;
+
+    [VirtualApi("user32.dll", "MessageBoxW", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "MessageBoxExW", ApiCategory.Gui)]
+    private static ulong MessageBoxW(ApiCallContext ctx) => MessageBoxCore(ctx, ansi: false);
+
+    [VirtualApi("user32.dll", "MessageBoxA", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "MessageBoxExA", ApiCategory.Gui)]
+    private static ulong MessageBoxA(ApiCallContext ctx) => MessageBoxCore(ctx, ansi: true);
+
+    private static ulong MessageBoxCore(ApiCallContext ctx, bool ansi)
+    {
+        var textPointer = ctx.Arg(1);
+        var captionPointer = ctx.Arg(2);
+        var text = textPointer == 0 ? string.Empty
+            : ansi ? ctx.ReadAnsiString(textPointer) : ctx.ReadUnicodeString(textPointer);
+        var caption = captionPointer == 0 ? string.Empty
+            : ansi ? ctx.ReadAnsiString(captionPointer) : ctx.ReadUnicodeString(captionPointer);
+        var request = Manager(ctx).RequestMessageBox(ctx.Process.Id, ctx.Thread.Id, ctx.Arg(0), text, caption,
+            ctx.Arg32(3), ctx.Thread.Desktop);
+        if (request is null)
+        {
+            ctx.SetLastError(Win32Error.NotSupported);
+            return 0;
+        }
+        return request.Completion.GetAwaiter().GetResult();
+    }
 
     // --- helpers ----------------------------------------------------------------
 

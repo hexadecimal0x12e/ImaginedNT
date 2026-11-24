@@ -53,6 +53,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     internal string AlpcNamespace { get; } = Guid.NewGuid().ToString("N");
     internal HashSet<NativeAlpcPort> AlpcPorts { get; } = new();
 
+    public event Action<string>? GlobalMessageRequired;
+
     public ImaginedRuntime(RuntimeOptions? options = null, IEnumerable<Assembly>? apiAssemblies = null)
     {
         Options = options ?? new RuntimeOptions();
@@ -768,6 +770,13 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
     private static bool CanRedirectApi(ImaginedProcess? process, ApiRegistration registration)
     {
+        if (registration.Module == "pdh" ||
+            (registration.Module == "kernelbase" && registration.Name is
+                ("PcwCreateQuery" or "PcwAddQueryItem" or "PcwCollectData")) ||
+            ((registration.Module is "kernel32" or "kernelbase") && registration.Name == "QueueUserWorkItem") ||
+            (registration.Module == "ntdll" && registration.Name == "RtlQueueWorkItem"))
+            return process is not null && process.Runtime.Installation is not null &&
+                string.Equals(Path.GetFileName(process.ImagePath), "Taskmgr.exe", StringComparison.OrdinalIgnoreCase);
         if (registration.Module is not ("sspicli" or "secur32") ||
             registration.Name is not ("LsaConnectUntrusted" or "LsaRegisterLogonProcess" or "LsaDeregisterLogonProcess" or
                 "LsaLookupAuthenticationPackage" or "LsaCallAuthenticationPackage" or "LsaLogonUser" or
@@ -1458,6 +1467,15 @@ public sealed unsafe class ImaginedRuntime : IDisposable
             catch (Exception ex) { Trace.Error($"bugcheck notification failed: {ex}"); }
             Dispose();
         }
+    }
+
+    /// <summary>
+    /// Show a message to the end user.
+    /// </summary>
+    /// <param name="message"></param>
+    public void SendGlobalMessage(string message)
+    {
+        GlobalMessageRequired?.Invoke(message);
     }
 
     public void Dispose()

@@ -1,10 +1,12 @@
-using System.Globalization;
-using System.Text;
+using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Runtime;
 using ImaginedNT.FullTrustApp.Hosting;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Animation;
+using System.Globalization;
+using System.Text;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
@@ -24,21 +26,33 @@ public sealed partial class VirtualWindowsSession : Window
     private readonly StringBuilder _diagnosticConsoleOutput = new();
     private readonly HashSet<(uint SessionId, int ShellId)> _autoConhostRequests = [];
     private VirtualConsole? _console;
+    private LogConsole? _logConsole;
+    private TraceLog? _subscribedRuntimeTrace;
     private VirtualSessionSnapshot? Selected => SessionSelector.SelectedIndex >= 0 && SessionSelector.SelectedIndex < _sessions.Length
         ? _sessions[SessionSelector.SelectedIndex] : null;
 
-    public VirtualWindowsSession()
+    public VirtualWindowsSession(bool isBoot = true)
     {
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
+        if (isBoot)
+        {
+            AppWindow.TitleBar.ExtendsContentIntoTitleBar = true;
+            if (AppWindow.TitleBar.ExtendsContentIntoTitleBar)
+            {
+                AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+            }
+            AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));
+        }
         SetTitleBar(AppTitleBar);
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1360, 900));
         Compositor.SetHostWindow(this);
         AppRuntime.Changed += UpdateSession;
         _timer.Tick += OnTick;
         Closed += OnClosed;
         _timer.Start();
         UpdateSession();
+        ShowBootAnimation();
+        Compositor.EmptyHint.Visibility = Visibility.Collapsed;
     }
 
     private void OnClosed(object sender, WindowEventArgs args)
@@ -51,13 +65,19 @@ public sealed partial class VirtualWindowsSession : Window
         Compositor.Attach(null);
         Compositor.SetHostWindow(null);
         UnsubscribeFromSession();
+        CloseLogConsole();
         _session = null;
         _console = null;
     }
 
     private void OnTick(object? sender, object args)
     {
-        try { Sync(); }
+        try
+        {
+            if (((App)Application.Current).MainWindow is null) AppRuntime.DrainOutput();
+            Sync();
+            CheckLogConsole();
+        }
         catch (Exception ex)
         {
             _timer.Stop();
@@ -67,18 +87,30 @@ public sealed partial class VirtualWindowsSession : Window
 
     private void UpdateSession()
     {
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            DispatcherQueue.TryEnqueue(UpdateSession);
+            return;
+        }
+
         var session = AppRuntime.IsRunning ? AppRuntime.Session : null;
-        RuntimeButton.Content = AppRuntime.IsStopping ? "正在停止…" : session is not null ? "停止运行时" : "启动运行时";
-        RuntimeButton.IsEnabled = AppRuntime.IsRunning || AppRuntime.CanConfigure;
+        Compositor.Visibility = session is null ? Visibility.Collapsed : Visibility.Visible;
+        //StartSessionItem.IsEnabled = AppRuntime.CanConfigure;
+        //ShutdownSessionItem.IsEnabled = AppRuntime.IsRunning;
+        //ShutdownAndExitSessionItem.IsEnabled = !AppRuntime.IsClosed;
+        //RestartSessionItem.IsEnabled = AppRuntime.IsRunning;
         if (!ReferenceEquals(_session, session))
         {
             MessageFlyout.Hide();
             UnsubscribeFromSession();
+            SetRuntimeTraceSubscription(null);
             _session = session;
+            if (_logConsole is not null) SetRuntimeTraceSubscription(session?.Runtime.Trace);
             if (session is not null)
             {
                 _subscribedSession = session;
                 session.System.MessageRequested += OnMessageRequested;
+                session.Runtime.GlobalMessageRequired += OnMessageRequested;
             }
             _autoConhostRequests.Clear();
             _console = null;
@@ -91,7 +123,10 @@ public sealed partial class VirtualWindowsSession : Window
     private void UnsubscribeFromSession()
     {
         if (_subscribedSession is not null)
+        {
             _subscribedSession.System.MessageRequested -= OnMessageRequested;
+            _subscribedSession.Runtime.GlobalMessageRequired -= OnMessageRequested;
+        }
         _subscribedSession = null;
     }
 
@@ -145,7 +180,12 @@ public sealed partial class VirtualWindowsSession : Window
         // ring start spinning, so the splash shows slow image/registry inspection without motion.
         var booting = _session is not null && (selected is null || selected.State == VirtualSessionState.Starting);
         if (booting) ShowBootAnimation();
-        else if (BootAnimationPanel.Visibility == Visibility.Visible && _bootFade is null) FadeOutBootAnimation();
+        else if (BootAnimationPanel.Visibility == Visibility.Visible && _bootFade is null)
+        {
+            FadeOutBootAnimation(); 
+            Compositor.EmptyHint.Visibility = Visibility.Visible;
+        }
+
         // Keep the ring spinning through the fade so it stops with the splash, not before it.
         var spinning = _session?.System.SmssStarted == true && BootAnimationPanel.Visibility == Visibility.Visible;
         if (BootProgressRing.IsActive != spinning) BootProgressRing.IsActive = spinning;
@@ -172,7 +212,6 @@ public sealed partial class VirtualWindowsSession : Window
         }
         PollSecureAttentionRequest();
         PollConsoleDiagnostics();
-        SasButton.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
         SasButton.IsEnabled = !_busy && native && secure && selected is not null;
         SystemConsoleButton.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
         var logonConsole = secure && console is { ForLogonUi: true, ScreenVersion: > 0 } &&
@@ -437,17 +476,25 @@ public sealed partial class VirtualWindowsSession : Window
             await s.StartProcessAsync(file.Path, desktop);
     });
 
-    private async void OnRuntimeClicked(object sender, RoutedEventArgs args)
+    private async void StartSession(object sender, RoutedEventArgs args) => await AppRuntime.StartAsync();
+
+    private async void ShutdownSession(object sender, RoutedEventArgs args)
     {
         if (AppRuntime.IsRunning) await AppRuntime.StopAsync();
-        else if (AppRuntime.CanConfigure) await AppRuntime.StartAsync();
     }
 
-    private void OnManageStations(object sender, RoutedEventArgs args)
+    private async void ShutdownAndExitSession(object sender, RoutedEventArgs args) =>
+        await ((App)Application.Current).ExitAsync();
+
+    private async void RestartSession(object sender, RoutedEventArgs args)
     {
-        AppRuntime.Navigate("stations");
-        ((App)Application.Current).MainWindow?.Activate();
+        if (!AppRuntime.IsRunning) return;
+        await AppRuntime.StopAsync();
+        await AppRuntime.StartAsync();
     }
+
+    private void OnRuntimeOptions(object sender, RoutedEventArgs args) =>
+        ((App)Application.Current).ShowMainWindow();
 
     private void OnFollowInput(object sender, RoutedEventArgs args)
     {
@@ -484,5 +531,60 @@ public sealed partial class VirtualWindowsSession : Window
         if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var signed)) return false;
         value = unchecked((ulong)signed);
         return true;
+    }
+
+    private void OnLogWindowButtonToggled(object sender, RoutedEventArgs e)
+    {
+        if (LogWindowToggleButton.IsChecked == true)
+        {
+            try { OpenLogConsole(); }
+            catch (Exception ex)
+            {
+                LogWindowToggleButton.IsChecked = false;
+                AppRuntime.ReportError("打开宿主机日志控制台", ex);
+            }
+        }
+        else CloseLogConsole();
+    }
+
+    private void OpenLogConsole()
+    {
+        if (_logConsole is not null) return;
+        _logConsole = new LogConsole();
+        _logConsole.WriteLine($"ImaginedNT 实时日志 · {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}");
+        AppRuntime.Log.EventWritten += OnTraceEvent;
+        SetRuntimeTraceSubscription(_session?.Runtime.Trace);
+    }
+
+    private void CloseLogConsole()
+    {
+        AppRuntime.Log.EventWritten -= OnTraceEvent;
+        SetRuntimeTraceSubscription(null);
+        Interlocked.Exchange(ref _logConsole, null)?.Dispose();
+    }
+
+    private void SetRuntimeTraceSubscription(TraceLog? trace)
+    {
+        if (ReferenceEquals(_subscribedRuntimeTrace, trace)) return;
+        if (_subscribedRuntimeTrace is not null) _subscribedRuntimeTrace.EventWritten -= OnTraceEvent;
+        _subscribedRuntimeTrace = trace;
+        if (_subscribedRuntimeTrace is not null) _subscribedRuntimeTrace.EventWritten += OnTraceEvent;
+    }
+
+    private void OnTraceEvent(TraceEvent traceEvent) =>
+        Volatile.Read(ref _logConsole)?.WriteLine(TraceLog.TraceEventToReadable(traceEvent));
+
+    private void CheckLogConsole()
+    {
+        if (_logConsole is not { } console) return;
+        if (console.HasExited)
+        {
+            LogWindowToggleButton.IsChecked = false;
+        }
+        else if (console.Output.Exception is { } error)
+        {
+            LogWindowToggleButton.IsChecked = false;
+            AppRuntime.ReportError("写入宿主机日志控制台", error.GetBaseException());
+        }
     }
 }

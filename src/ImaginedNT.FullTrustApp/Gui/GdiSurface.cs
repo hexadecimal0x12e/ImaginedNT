@@ -128,6 +128,7 @@ internal static class GdiNative
     [DllImport("user32.dll")] internal static extern nint GetSysColorBrush(int index);
     [DllImport("user32.dll")] internal static extern int FillRect(nint dc, ref NativeRect rect, nint brush);
     [DllImport("user32.dll")] internal static extern bool InvertRect(nint dc, ref NativeRect rect);
+    [DllImport("user32.dll")] internal static extern bool DrawFocusRect(nint dc, ref NativeRect rect);
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern unsafe int ScrollDC(nint dc, int dx, int dy, NativeRect* scroll, NativeRect* clip,
         nint updateRegion, NativeRect* updateRect);

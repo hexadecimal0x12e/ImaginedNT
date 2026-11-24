@@ -42,6 +42,7 @@ public sealed class TraceLog : IDisposable
     private bool _disposed;
     private long _sequence;
     public string? FilePath { get; }
+    public event Action<TraceEvent>? EventWritten;
 
     public bool VerboseMode { get; }
 
@@ -68,6 +69,21 @@ public sealed class TraceLog : IDisposable
     public int Count
     {
         get { lock (_gate) return _events.Count; }
+    }
+
+    public bool TryGetLatest(out TraceEvent latest)
+    {
+        lock (_gate)
+        {
+            if (_events.Count == 0)
+            {
+                latest = default;
+                return false;
+            }
+
+            latest = _events[^1];
+            return true;
+        }
     }
 
     private bool IsEnabled(TraceKind kind) => VerboseMode ||
@@ -97,10 +113,10 @@ public sealed class TraceLog : IDisposable
             {
                 Debug.WriteLine($"[p{ev.ProcessId}:t{ev.ThreadId}] {kind,-9} {message}");
             }
-
         }
+
+        EventWritten?.Invoke(ev);
     }
-    
 
     public void Info([InterpolatedStringHandlerArgument("")] ref MessageHandler message, int pid = 0, int tid = 0)
         => Emit(TraceKind.Info, ref message, pid, tid);
@@ -201,4 +217,9 @@ public sealed class TraceLog : IDisposable
         sb.Append('"');
         return sb.ToString();
     }
+
+    public static string TraceEventToReadable(TraceEvent events)
+        => events.ProcessId == 0 
+         ? $"{events.Timestamp:HH:mm:ss.fff} [Runtime] {events.Kind,-9} {events.Message}"
+         : $"{events.Timestamp:HH:mm:ss.fff} [p{events.ProcessId}:t{events.ThreadId}] {events.Kind,-9} {events.Message}";
 }

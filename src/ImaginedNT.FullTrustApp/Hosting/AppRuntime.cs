@@ -106,6 +106,7 @@ internal static class AppRuntime
         SetMessage("配置已保存");
     }
 
+    public static Task StartAsync() => StartAsync(null, null);
     public static async Task StartAsync(string? imagePath = null, string? arguments = null)
     {
         if (!CanConfigure) return;
@@ -122,6 +123,7 @@ internal static class AppRuntime
             imagePath = (imagePath ?? RootProcessPath).Trim();
             arguments ??= RootProcessArguments;
             SaveConfig();
+            SetMessage(""); //cleanup message from SaveConfig()
             var options = Settings.CreateOptions(SandboxRoot, Drives);
             // Per-call argument tracing is useful when diagnosing a specific failure but the
             // Windows image boot performs millions of calls; keep it off by default so the
@@ -230,7 +232,9 @@ internal static class AppRuntime
                     Log.Flush();
                 }
                 catch { }
+#if DEBUG
                 Environment.Exit(1);
+#endif
             }
         }
     }
@@ -281,15 +285,19 @@ internal static class AppRuntime
 
     public static void Navigate(string page) => NavigationRequested?.Invoke(page);
 
-    public static async Task StopAsync()
+    public static Task StopAsync()
     {
-        if (_stop is not null) { await _stop; return; }
-        if (Session is null) return;
-        var session = Session;
+        if (_stop is not null) return _stop;
+        if (Session is not { } session) return Task.CompletedTask;
         IsStopping = true;
+        return _stop = StopCoreAsync(session);
+    }
+
+    private static async Task StopCoreAsync(HostSession session)
+    {
+        await Task.Yield();
         Changed?.Invoke();
-        _stop = session.DisposeAsync().AsTask();
-        try { await _stop; }
+        try { await session.DisposeAsync(); }
         catch (Exception ex) { ReportError("停止来宾", ex); }
         finally
         {

@@ -289,7 +289,10 @@ internal sealed partial class VirtualWindowsSystem
         }
         manager.Activate(window.Handle);
         if (initialize && manager.GetWindowRect(window.Handle, out _, out var client))
+        {
+            manager.NotifyWindowResized(window.Handle);
             manager.PostMessage(window.Handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(client.Width, client.Height));
+        }
         manager.Drawing?.Invalidate(window.Handle, erase: true);
         manager.PostMessage(window.Handle, Win32.WM_PAINT, 0, 0);
     }

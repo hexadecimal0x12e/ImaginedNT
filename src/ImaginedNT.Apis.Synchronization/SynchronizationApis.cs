@@ -765,15 +765,29 @@ public static class SynchronizationApis
             }
             return 0;
         }
-        var start = DateTime.UtcNow;
-        for (var i = 0; i < count; i++)
+        var result = WaitForAnyObject(ctx, handles, timeout);
+        if (result < (uint)count || result == NtStatus.WaitTimeout) return result;
+        ctx.SetLastError(Win32FromStatus(result));
+        return (uint)WaitResult.Failed;
+    }
+
+    private static uint WaitForAnyObject(ApiCallContext ctx, ulong[] handles, uint timeout)
+    {
+        var started = Environment.TickCount64;
+        while (true)
         {
-            var remaining = timeout == uint.MaxValue ? uint.MaxValue : (uint)Math.Max(0, timeout - (DateTime.UtcNow - start).TotalMilliseconds);
-            var status = WaitForObject(ctx, handles[i], remaining);
-            if (status == NtStatus.Wait0) return (ulong)i;
-            if (status != NtStatus.WaitTimeout) return (uint)WaitResult.Failed;
+            if (ctx.Thread.TerminationRequested) throw new GuestThreadExitException(ctx.Thread.TerminationExitCode);
+            for (var i = 0; i < handles.Length; i++)
+            {
+                var status = WaitForObjectCore(ctx, handles[i], 0);
+                if (status == NtStatus.Wait0) return NtStatus.Wait0 + (uint)i;
+                if (status != NtStatus.WaitTimeout) return status;
+            }
+
+            var remaining = timeout == uint.MaxValue ? 5 : (long)timeout - (Environment.TickCount64 - started);
+            if (remaining <= 0) return NtStatus.WaitTimeout;
+            Thread.Sleep((int)Math.Min(remaining, 5));
         }
-        return (uint)WaitResult.Timeout;
     }
 
     [VirtualApi("ntdll.dll", "NtWaitForSingleObject", ApiCategory.Synchronization, "ntdll!ZwWaitForSingleObject")]
@@ -820,13 +834,7 @@ public static class SynchronizationApis
             }
             return NtStatus.Wait0;
         }
-        for (var i = 0; i < count; i++)
-        {
-            var status = WaitForObject(ctx, handles[i], timeout);
-            if (status == NtStatus.Wait0) return NtStatus.Wait0 + (uint)i;
-            if (status != NtStatus.WaitTimeout) return status;
-        }
-        return NtStatus.WaitTimeout;
+        return count == 0 ? NtStatus.InvalidParameter : WaitForAnyObject(ctx, handles, timeout);
     }
 
     // ---- threadpool alerts ------------------------------------------------------------------
@@ -1007,6 +1015,46 @@ public static class SynchronizationApis
         if (ctx.Name.EndsWith("Ex", StringComparison.Ordinal) && ctx.Arg(1) != 0 && ctx.Arg(1) != 0xFFFFFFFFFFFFFFFF &&
             GetObject(ctx, ctx.Arg(1)) is EventObject completion) completion.Set();
         return BoolResult(ctx, status == NtStatus.Success, Win32FromStatus(status));
+    }
+
+    [VirtualApi("kernel32.dll", "QueueUserWorkItem", ApiCategory.Thread, "kernelbase!QueueUserWorkItem")]
+    private static ulong QueueUserWorkItem(ApiCallContext ctx)
+    {
+        var status = QueueGuestWorkItem(ctx);
+        return BoolResult(ctx, status == NtStatus.Success, Win32FromStatus(status));
+    }
+
+    [VirtualApi("ntdll.dll", "RtlQueueWorkItem", ApiCategory.Thread)]
+    private static ulong RtlQueueWorkItem(ApiCallContext ctx) => QueueGuestWorkItem(ctx);
+
+    private static uint QueueGuestWorkItem(ApiCallContext ctx)
+    {
+        const uint executeLongFunction = 0x10;
+        if (ctx.Arg(0) == 0) return NtStatus.InvalidParameter;
+        if ((ctx.Arg32(2) & ~executeLongFunction) != 0) return NtStatus.NotSupported;
+
+        ImaginedThread? worker = null;
+        var started = false;
+        try
+        {
+            worker = ctx.Process.CreateThreadAt(ctx.Arg(0), ctx.Arg(1), name: "queued-work", suspended: true);
+            ctx.Runtime.WindowStations.SetThreadDesktop(worker, ctx.Thread.Desktop);
+            started = worker.Start();
+            return started ? NtStatus.Success : NtStatus.InsufficientResources;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            return NtStatus.ProcessIsTerminating;
+        }
+        catch (Exception ex)
+        {
+            ctx.Runtime.Trace.Error($"QueueUserWorkItem failed: {ex}", ctx.Process.Id, ctx.Thread.Id);
+            return NtStatus.InsufficientResources;
+        }
+        finally
+        {
+            if (!started) worker?.Terminate(-1);
+        }
     }
 
     // --- threads --------------------------------------------------------------------

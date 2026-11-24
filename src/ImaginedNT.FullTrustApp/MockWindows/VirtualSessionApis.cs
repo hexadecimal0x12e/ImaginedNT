@@ -394,12 +394,21 @@ internal static class VirtualSessionApis
     [VirtualApi("ntdll.dll", "NtShutdownSystem", ApiCategory.Process)]
     private static ulong NtShutdownSystem(ApiCallContext c)
     {
+        var operation = c.Arg32(0) switch
+        {
+            0 => "Shutdown but not power off",
+            1 => "Reset",
+            2 => "Shutdown and power off",
+            3 => "Shutdown and reboot to WinRE (Windows 11)",
+            _ => $"Unknown operation {c.Arg32(0)}"
+        };
         DumpGuestStack(c, "NtShutdownSystem caller");
         if (int.TryParse(Environment.GetEnvironmentVariable("IMAGINEDNT_HOLD_SHUTDOWN_SECONDS"), out var hold) && hold > 0)
         {
             c.Runtime.Trace.Info($"holding shutdown for {hold}s to allow debugger attach", c.Process.Id, c.Thread.Id);
             Thread.Sleep(TimeSpan.FromSeconds(hold));
         }
+        c.Runtime.SendGlobalMessage($"{c.Process.ImagePath} is calling for '{operation}'. You may close runtime safely now.");
         return NtStatus.NotImplemented;
     }
 

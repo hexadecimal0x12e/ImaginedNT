@@ -58,10 +58,11 @@
                       VerticalScrollBarVisibility="Disabled" IsTabStop="False">
             <StackPanel x:Name="MinimizedWindows" Orientation="Horizontal" Spacing="4" />
         </ScrollViewer>
-        <StackPanel x:Name="EmptyHint" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6" IsHitTestVisible="False">
+        <StackPanel x:Name="EmptyHint" x:FieldModifier="public" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6" IsHitTestVisible="False">
             <TextBlock Text="没有任何来宾窗口参与合成" FontSize="20" Foreground="#59636F"
                        HorizontalAlignment="Center" />
         </StackPanel>
+        <Grid x:Name="MessageBoxOverlay" Visibility="Collapsed" Background="#99000000" />
     </Grid>
 </UserControl>
 

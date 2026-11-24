@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using ImaginedNT.Core.Runtime;
 
@@ -11,6 +12,41 @@ namespace ImaginedNT.FullTrustApp.Gui;
 /// </summary>
 internal static class Win32uApis
 {
+    private static readonly ConditionalWeakTable<ImaginedRuntime, Dictionary<uint, Dictionary<string, uint>>> RegisteredMessages = new();
+
+    [VirtualApi("user32.dll", "RegisterWindowMessageW", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "RegisterWindowMessageA", ApiCategory.Gui)]
+    [VirtualApi("win32u.dll", "NtUserRegisterWindowMessage", ApiCategory.Gui)]
+    private static ulong RegisterWindowMessage(ApiCallContext c)
+    {
+        var name = c.Arg(0) == 0 ? null : c.Name switch
+        {
+            "RegisterWindowMessageA" => c.ReadAnsiString(c.Arg(0)),
+            "RegisterWindowMessageW" => c.ReadUnicodeString(c.Arg(0)),
+            _ => c.Memory.ReadUnicodeString(c.Read<ushort>(c.Arg(0)), c.Read<ulong>(c.Arg(0) + 8))
+        };
+        if (string.IsNullOrEmpty(name) || name.Length > 255)
+        {
+            c.SetLastError(87);
+            return 0;
+        }
+
+        var sessions = RegisteredMessages.GetOrCreateValue(c.Runtime);
+        lock (sessions)
+        {
+            if (!sessions.TryGetValue(c.Process.SessionId, out var messages))
+                sessions.Add(c.Process.SessionId, messages = new(StringComparer.OrdinalIgnoreCase));
+            if (messages.TryGetValue(name, out var id)) return id;
+            if (messages.Count == 0x4000)
+            {
+                c.SetLastError(8);
+                return 0;
+            }
+            messages.Add(name, id = 0xC000 + (uint)messages.Count);
+            return id;
+        }
+    }
+
     [VirtualApi("win32u.dll", "NtUserEnableMouseInputForCursorSuppression", ApiCategory.Gui)]
     private static ulong EnableMouseInputForCursorSuppression(ApiCallContext c)
     {

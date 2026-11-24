@@ -299,8 +299,8 @@ public static class WindowStationApis
     [VirtualApi("user32.dll", "CloseDesktop", ApiCategory.Gui, "win32u!NtUserCloseDesktop")]
     private static ulong CloseDesktop(ApiCallContext ctx)
     {
-        if (Get<DesktopObject>(ctx, ctx.Arg(0)) is not { } desktop) return 0;
-        if (desktop == ctx.Process.StartupDesktop || ctx.Process.Threads.Any(t =>
+        if (Get<DesktopObject>(ctx, ctx.Arg(0)) is null) return 0;
+        if (ctx.Process.Threads.Any(t =>
                 t.DesktopHandle == ctx.Arg(0) && t.State is ThreadState.Created or ThreadState.Running))
             return Fail(ctx, 170);
         return BoolResult(ctx, ctx.Handles.Close(ctx.Arg(0)) == NtStatus.Success);

@@ -273,6 +273,69 @@ internal static class GdiApis
     [VirtualApi("gdi32.dll", "SelectObject", ApiCategory.Gui, "gdi32full!SelectObject")]
     [VirtualApi("gdi32.dll", "DeleteDC", ApiCategory.Gui, "gdi32full!DeleteDC")]
     [VirtualApi("gdi32.dll", "CreateCompatibleDC", ApiCategory.Gui, "gdi32full!CreateCompatibleDC")]
+    [VirtualApi("gdi32.dll", "GetDeviceCaps", ApiCategory.Gui, "gdi32full!GetDeviceCaps")]
+    [VirtualApi("gdi32.dll", "CreateBitmap", ApiCategory.Gui, "gdi32full!CreateBitmap")]
+    [VirtualApi("gdi32.dll", "CreateDIBPatternBrushPt", ApiCategory.Gui, "gdi32full!CreateDIBPatternBrushPt")]
+    [VirtualApi("gdi32.dll", "CreateHalftonePalette", ApiCategory.Gui, "gdi32full!CreateHalftonePalette")]
+    [VirtualApi("gdi32.dll", "CreatePatternBrush", ApiCategory.Gui, "gdi32full!CreatePatternBrush")]
+    [VirtualApi("gdi32.dll", "ExtCreateRegion", ApiCategory.Gui, "gdi32full!ExtCreateRegion")]
+    [VirtualApi("gdi32.dll", "GetRegionData", ApiCategory.Gui, "gdi32full!GetRegionData")]
+    [VirtualApi("gdi32.dll", "GetBkColor", ApiCategory.Gui, "gdi32full!GetBkColor")]
+    [VirtualApi("gdi32.dll", "GetBkMode", ApiCategory.Gui, "gdi32full!GetBkMode")]
+    [VirtualApi("gdi32.dll", "GetBrushOrgEx", ApiCategory.Gui, "gdi32full!GetBrushOrgEx")]
+    [VirtualApi("gdi32.dll", "GetCurrentObject", ApiCategory.Gui, "gdi32full!GetCurrentObject")]
+    [VirtualApi("gdi32.dll", "GetDCBrushColor", ApiCategory.Gui, "gdi32full!GetDCBrushColor")]
+    [VirtualApi("gdi32.dll", "GetDIBits", ApiCategory.Gui, "gdi32full!GetDIBits")]
+    [VirtualApi("gdi32.dll", "GetLayout", ApiCategory.Gui, "gdi32full!GetLayout")]
+    [VirtualApi("gdi32.dll", "GetObjectA", ApiCategory.Gui, "gdi32full!GetObjectA")]
+    [VirtualApi("gdi32.dll", "GetObjectType", ApiCategory.Gui, "gdi32full!GetObjectType")]
+    [VirtualApi("gdi32.dll", "GetObjectW", ApiCategory.Gui, "gdi32full!GetObjectW")]
+    [VirtualApi("gdi32.dll", "GetPixel", ApiCategory.Gui, "gdi32full!GetPixel")]
+    [VirtualApi("gdi32.dll", "GetSystemPaletteEntries", ApiCategory.Gui, "gdi32full!GetSystemPaletteEntries")]
+    [VirtualApi("gdi32.dll", "GetTextAlign", ApiCategory.Gui, "gdi32full!GetTextAlign")]
+    [VirtualApi("gdi32.dll", "GetTextColor", ApiCategory.Gui, "gdi32full!GetTextColor")]
+    [VirtualApi("gdi32.dll", "GetTextExtentExPointW", ApiCategory.Gui, "gdi32full!GetTextExtentExPointW")]
+    [VirtualApi("gdi32.dll", "GetViewportExtEx", ApiCategory.Gui, "gdi32full!GetViewportExtEx")]
+    [VirtualApi("gdi32.dll", "GetViewportOrgEx", ApiCategory.Gui, "gdi32full!GetViewportOrgEx")]
+    [VirtualApi("gdi32.dll", "GetWindowExtEx", ApiCategory.Gui, "gdi32full!GetWindowExtEx")]
+    [VirtualApi("gdi32.dll", "GetWorldTransform", ApiCategory.Gui, "gdi32full!GetWorldTransform")]
+    [VirtualApi("gdi32.dll", "LPtoDP", ApiCategory.Gui, "gdi32full!LPtoDP")]
+    [VirtualApi("gdi32.dll", "ModifyWorldTransform", ApiCategory.Gui, "gdi32full!ModifyWorldTransform")]
+    [VirtualApi("gdi32.dll", "OffsetWindowOrgEx", ApiCategory.Gui, "gdi32full!OffsetWindowOrgEx")]
+    [VirtualApi("gdi32.dll", "RealizePalette", ApiCategory.Gui, "gdi32full!RealizePalette")]
+    [VirtualApi("gdi32.dll", "RectVisible", ApiCategory.Gui, "gdi32full!RectVisible")]
+    [VirtualApi("gdi32.dll", "SelectPalette", ApiCategory.Gui, "gdi32full!SelectPalette")]
+    [VirtualApi("gdi32.dll", "SetBrushOrgEx", ApiCategory.Gui, "gdi32full!SetBrushOrgEx")]
+    [VirtualApi("gdi32.dll", "SetGraphicsMode", ApiCategory.Gui, "gdi32full!SetGraphicsMode")]
+    [VirtualApi("gdi32.dll", "SetLayout", ApiCategory.Gui, "gdi32full!SetLayout")]
+    [VirtualApi("gdi32.dll", "SetPixel", ApiCategory.Gui, "gdi32full!SetPixel")]
+    [VirtualApi("gdi32.dll", "SetStretchBltMode", ApiCategory.Gui, "gdi32full!SetStretchBltMode")]
+    [VirtualApi("gdi32.dll", "SetTextAlign", ApiCategory.Gui, "gdi32full!SetTextAlign")]
+    [VirtualApi("gdi32.dll", "SetViewportOrgEx", ApiCategory.Gui, "gdi32full!SetViewportOrgEx")]
+    [VirtualApi("gdi32.dll", "SetWindowOrgEx", ApiCategory.Gui, "gdi32full!SetWindowOrgEx")]
+    [VirtualApi("gdi32.dll", "SetWorldTransform", ApiCategory.Gui, "gdi32full!SetWorldTransform")]
+    [VirtualApi("gdi32.dll", "StretchBlt", ApiCategory.Gui, "gdi32full!StretchBlt")]
+    [VirtualApi("gdi32.dll", "StretchDIBits", ApiCategory.Gui, "gdi32full!StretchDIBits")]
+    [VirtualApi("gdi32.dll", "GdiAlphaBlend", ApiCategory.Gui, "gdi32full!GdiAlphaBlend")]
+    [VirtualApi("gdi32.dll", "GdiGradientFill", ApiCategory.Gui, "gdi32full!GdiGradientFill")]
+    [VirtualApi("gdi32.dll", "GdiTransparentBlt", ApiCategory.Gui, "gdi32full!GdiTransparentBlt")]
+    [VirtualApi("gdi32.dll", "CreateDIBSection", ApiCategory.Gui, "gdi32full!CreateDIBSection")]
+    [VirtualApi("gdi32.dll", "GetTextExtentPointW", ApiCategory.Gui, "gdi32full!GetTextExtentPointW")]
+    [VirtualApi("gdi32.dll", "CreateRectRgn", ApiCategory.Gui, "gdi32full!CreateRectRgn")]
+    [VirtualApi("gdi32.dll", "CreateRectRgnIndirect", ApiCategory.Gui, "gdi32full!CreateRectRgnIndirect")]
+    [VirtualApi("gdi32.dll", "CreatePolygonRgn", ApiCategory.Gui, "gdi32full!CreatePolygonRgn")]
+    [VirtualApi("gdi32.dll", "CombineRgn", ApiCategory.Gui, "gdi32full!CombineRgn")]
+    [VirtualApi("gdi32.dll", "OffsetRgn", ApiCategory.Gui, "gdi32full!OffsetRgn")]
+    [VirtualApi("gdi32.dll", "SetRectRgn", ApiCategory.Gui, "gdi32full!SetRectRgn")]
+    [VirtualApi("gdi32.dll", "GetRgnBox", ApiCategory.Gui, "gdi32full!GetRgnBox")]
+    [VirtualApi("gdi32.dll", "SelectClipRgn", ApiCategory.Gui, "gdi32full!SelectClipRgn")]
+    [VirtualApi("gdi32.dll", "ExtSelectClipRgn", ApiCategory.Gui, "gdi32full!ExtSelectClipRgn")]
+    [VirtualApi("gdi32.dll", "GetClipRgn", ApiCategory.Gui, "gdi32full!GetClipRgn")]
+    [VirtualApi("gdi32.dll", "GetClipBox", ApiCategory.Gui, "gdi32full!GetClipBox")]
+    [VirtualApi("gdi32.dll", "GetRandomRgn", ApiCategory.Gui, "gdi32full!GetRandomRgn")]
+    [VirtualApi("gdi32.dll", "IntersectClipRect", ApiCategory.Gui, "gdi32full!IntersectClipRect")]
+    [VirtualApi("gdi32.dll", "SaveDC", ApiCategory.Gui, "gdi32full!SaveDC")]
+    [VirtualApi("gdi32.dll", "RestoreDC", ApiCategory.Gui, "gdi32full!RestoreDC")]
     [VirtualApi("gdi32.dll", "SetBkColor", ApiCategory.Gui, "gdi32full!SetBkColor")]
     [VirtualApi("gdi32.dll", "PatBlt", ApiCategory.Gui, "gdi32full!PatBlt")]
     [VirtualApi("gdi32.dll", "CreateSolidBrush", ApiCategory.Gui, "gdi32full!CreateSolidBrush")]
@@ -307,10 +370,11 @@ internal static class GdiApis
             ctx.SetLastError(127);
             return 0;
         }
-        var call = (delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong>)target;
+        var call = (delegate* unmanaged<ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong>)target;
         var result = call(ctx.Arg(0), ctx.Arg(1), ctx.Arg(2), ctx.Arg(3), ctx.Arg(4),
-            ctx.Arg(5), ctx.Arg(6), ctx.Arg(7), ctx.Arg(8));
-        if (ctx.Name is "BitBlt" or "PolyTextOutW" or "ExtTextOutW")
+            ctx.Arg(5), ctx.Arg(6), ctx.Arg(7), ctx.Arg(8), ctx.Arg(9), ctx.Arg(10), ctx.Arg(11), ctx.Arg(12));
+        if (ctx.Name is "BitBlt" or "StretchBlt" or "GdiAlphaBlend" or "GdiGradientFill" or
+            "GdiTransparentBlt" or "PolyTextOutW" or "ExtTextOutW")
         {
             if ((uint)result != 0) Drawing(ctx).PresentDc(ctx.Arg(0));
             else
@@ -322,6 +386,8 @@ internal static class GdiApis
                         ctx.Runtime.Trace.Warn($"{ctx.Name} failed: dc=0x{ctx.Arg(0):X}, error={error}", ctx.Process.Id, ctx.Thread.Id);
             }
         }
+        if (ctx.Name == "StretchDIBits" && unchecked((int)result) is not (0 or -1))
+            Drawing(ctx).PresentDc(ctx.Arg(0));
         return result;
     }
 
@@ -358,6 +424,7 @@ internal static class GdiApis
 
     [VirtualApi("user32.dll", "FillRect", ApiCategory.Gui)]
     [VirtualApi("user32.dll", "InvertRect", ApiCategory.Gui)]
+    [VirtualApi("user32.dll", "DrawFocusRect", ApiCategory.Gui)]
     private static ulong FillRect(ApiCallContext ctx)
     {
         if (!ctx.Memory.IsReadable(ctx.Arg(1), 16))
@@ -368,7 +435,9 @@ internal static class GdiApis
         var rect = ctx.Read<NativeRect>(ctx.Arg(1));
         if (ctx.Name == "FillRect")
             return (ulong)GdiNative.FillRect(ctx.HandleArg(0), ref rect, ctx.HandleArg(2));
-        if (!GdiNative.InvertRect(ctx.HandleArg(0), ref rect)) return 0;
+        var dc = ctx.HandleArg(0);
+        var drawn = ctx.Name == "DrawFocusRect" ? GdiNative.DrawFocusRect(dc, ref rect) : GdiNative.InvertRect(dc, ref rect);
+        if (!drawn) return 0;
         Drawing(ctx).PresentDc(ctx.Arg(0));
         return 1;
     }

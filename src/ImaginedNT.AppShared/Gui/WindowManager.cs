@@ -13,6 +13,8 @@ public sealed class WindowManager : IDisposable
 {
     public IWindowDrawing? Drawing { get; set; }
     public event Action<int>? WindowClosed;
+    public event Action<MessageBoxRequest>? MessageBoxRequested;
+    private readonly HashSet<MessageBoxRequest> _pendingMessageBoxes = [];
     private static readonly string[] BuiltInClasses = ["STATIC", "BUTTON", "EDIT", "COMBOBOX", "LISTBOX", "SCROLLBAR"];
 
     private static readonly uint[] LightColorsArgb =
@@ -98,6 +100,7 @@ public sealed class WindowManager : IDisposable
     private readonly bool[] _keysDown = new bool[256];
     private readonly bool[] _keysToggled = new bool[256];
     private ulong _nextHandle = 0x0000_0000_0001_0000;
+    private ulong _nextTimerId = 0x4000;
     private ushort _nextAtom = 0xC000;
     private int _version;
     private int _screenWidth = 1280;
@@ -106,6 +109,7 @@ public sealed class WindowManager : IDisposable
     private ulong _focusHwnd;
     private ulong _foregroundHwnd;
     private ulong _hoverHwnd;
+    private ulong _captureHwnd;
     private int _mouseX;
     private int _mouseY;
     private ulong _mouseDownHwnd;
@@ -173,6 +177,7 @@ public sealed class WindowManager : IDisposable
         _inputDesktop = input;
         _foregroundHwnd = 0;
         _hoverHwnd = 0;
+        _captureHwnd = 0;
         _mouseDownHwnd = 0;
         _pressedButton = -1;
         Array.Clear(_keysToggled);
@@ -239,7 +244,10 @@ public sealed class WindowManager : IDisposable
                 MoveWindow(handle, 0, 0, width, height);
                 var client = ClientLocked(_windows[handle]);
                 if (!_windows[handle].Minimized)
+                {
+                    NotifyWindowResized(handle);
                     PostMessageLocked(handle, Win32.WM_SIZE, Win32.SIZE_MAXIMIZED, Win32.MakeSize(client.Width, client.Height));
+                }
             }
             BumpVersionLocked();
         }
@@ -361,7 +369,7 @@ public sealed class WindowManager : IDisposable
     // --- windows ----------------------------------------------------------------
 
     internal GuestWindow? CreateWindow(int processId, int threadId, WindowClassInfo windowClass, string title,
-        uint style, uint exStyle, int x, int y, int width, int height, ulong parent, ulong menu, ulong instance)
+        uint style, uint exStyle, int x, int y, int width, int height, ulong parent, ulong menu, ulong instance, uint band = 1)
     {
         lock (_gate)
         {
@@ -398,6 +406,7 @@ public sealed class WindowManager : IDisposable
                 WndProc = windowClass.WndProc,
                 Parent = parentWindow?.Handle ?? 0,
                 Owner = isChild ? 0 : parent,
+                Band = band == 0 ? 1u : band,
                 Menu = menu,
                 Instance = instance,
                 Title = title,
@@ -486,6 +495,7 @@ public sealed class WindowManager : IDisposable
         if (_focusHwnd == window.Handle) _focusHwnd = 0;
         if (_foregroundHwnd == window.Handle) _foregroundHwnd = 0;
         if (_hoverHwnd == window.Handle) _hoverHwnd = 0;
+        if (_captureHwnd == window.Handle) _captureHwnd = 0;
         if (_mouseDownHwnd == window.Handle) _mouseDownHwnd = 0;
         ReindexLocked();
     }
@@ -674,6 +684,8 @@ public sealed class WindowManager : IDisposable
             MoveWindow(handle, x, y, width, height);
             if (previous == OuterLocked(window)) return true;
             var client = ClientLocked(window);
+            if (previous.Width != window.Width || previous.Height != window.Height)
+                NotifyWindowResized(handle);
             if (previous.X != x || previous.Y != y)
                 PostMessageLocked(handle, Win32.WM_MOVE, 0, Win32.MakePoint(client.X, client.Y));
             PostMessageLocked(handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(client.Width, client.Height));
@@ -727,6 +739,7 @@ public sealed class WindowManager : IDisposable
             if (wasMinimized != window.Minimized || wasMaximized != window.Maximized || previous != OuterLocked(window))
             {
                 var client = ClientLocked(window);
+                NotifyWindowResized(handle);
                 if (previous.X != window.X || previous.Y != window.Y)
                     PostMessageLocked(handle, Win32.WM_MOVE, 0, Win32.MakePoint(client.X, client.Y));
                 PostMessageLocked(handle, Win32.WM_SIZE,
@@ -741,6 +754,12 @@ public sealed class WindowManager : IDisposable
             PostMessage(handle, Win32.WM_PAINT, 0, 0);
         }
         return true;
+    }
+
+    public void NotifyWindowResized(ulong handle)
+    {
+        // DispatchMessage supplies the guest WINDOWPOS for compositor-originated notifications.
+        lock (_gate) PostMessageLocked(handle, Win32.WM_WINDOWPOSCHANGED, 0, 0);
     }
 
     /// <summary>Tell the guest that the compositor moved one of its windows.</summary>
@@ -864,6 +883,31 @@ public sealed class WindowManager : IDisposable
             (threadId is null || w.ThreadId == threadId)).Select(w => w.Handle).ToArray();
     }
 
+    internal ulong GetRelatedWindow(ulong handle, uint command, DesktopObject desktop)
+    {
+        lock (_gate)
+        {
+            if (!_windows.TryGetValue(handle, out var window) || window.Desktop != desktop) return 0;
+            if (command == Win32.GW_OWNER) return _windows.ContainsKey(window.Owner) ? window.Owner : 0;
+            if (command == Win32.GW_CHILD) return window.Children.LastOrDefault()?.Handle ?? 0;
+
+            var siblings = window.IsChild && _windows.TryGetValue(window.Parent, out var parent)
+                ? parent.Children : _topLevels;
+            var index = siblings.IndexOf(window);
+            var step = command is Win32.GW_HWNDFIRST or Win32.GW_HWNDNEXT ? -1 : 1;
+            var start = command switch
+            {
+                Win32.GW_HWNDFIRST => siblings.Count - 1,
+                Win32.GW_HWNDLAST => 0,
+                Win32.GW_HWNDNEXT or Win32.GW_HWNDPREV when index >= 0 => index + step,
+                _ => -1
+            };
+            for (var i = start; (uint)i < (uint)siblings.Count; i += step)
+                if (siblings[i].Desktop == desktop) return siblings[i].Handle;
+            return 0;
+        }
+    }
+
     private void SetFocusLocked(ulong handle)
     {
         if (handle != 0 && (!_windows.TryGetValue(handle, out var window) || window.Desktop != _displayDesktop)) return;
@@ -932,14 +976,17 @@ public sealed class WindowManager : IDisposable
             SyncDesktopLocked();
             var result = new List<WindowSnapshot>(_windows.Count);
             for (var i = 0; i < _topLevels.Count; i++)
-            {
-                var top = _topLevels[i];
-                AddSnapshotLocked(result, top, i);
-                for (var j = 0; j < top.Children.Count; j++)
-                    AddSnapshotLocked(result, top.Children[j], j);
-            }
+                AddSnapshotTreeLocked(result, _topLevels[i], i);
             return result;
         }
+    }
+
+    private void AddSnapshotTreeLocked(List<WindowSnapshot> result, GuestWindow window, int zOrder, bool parentVisible = true)
+    {
+        AddSnapshotLocked(result, window, zOrder, parentVisible);
+        var visible = result[^1].Visible;
+        for (var i = 0; i < window.Children.Count; i++)
+            AddSnapshotTreeLocked(result, window.Children[i], i, visible);
     }
 
     public int GetWindowProcessId(ulong handle)
@@ -949,9 +996,9 @@ public sealed class WindowManager : IDisposable
 
     public void NotifyWindowClosed(int processId) => WindowClosed?.Invoke(processId);
 
-    private void AddSnapshotLocked(List<WindowSnapshot> result, GuestWindow window, int zOrder)
+    private void AddSnapshotLocked(List<WindowSnapshot> result, GuestWindow window, int zOrder, bool parentVisible = true)
     {
-        var visible = window.Visible && !window.Minimized && window.Desktop == _displayDesktop;
+        var visible = parentVisible && window.Visible && !window.Minimized && window.Desktop == _displayDesktop;
         if (window.IsChild && window.Parent != 0 && _windows.TryGetValue(window.Parent, out var parent))
             visible &= parent.Visible && !parent.Minimized;
         var outer = OuterLocked(window);
@@ -1013,6 +1060,20 @@ public sealed class WindowManager : IDisposable
         return list.Count == 0 ? null : list[0];
     }
 
+    internal bool GetWindowPosition(ulong handle, out GuiRect position)
+    {
+        lock (_gate)
+        {
+            if (_windows.TryGetValue(handle, out var window))
+            {
+                position = WindowGeometry.Outer(window);
+                return true;
+            }
+            position = default;
+            return false;
+        }
+    }
+
     public bool GetWindowRect(ulong handle, out GuiRect rect, out GuiRect clientRect)
     {
         lock (_gate)
@@ -1059,6 +1120,22 @@ public sealed class WindowManager : IDisposable
         }
     }
 
+    internal bool PostSentMessage(ulong handle, uint message, ulong wParam, long lParam, TaskCompletionSource<ulong> result)
+    {
+        lock (_gate)
+        {
+            if (!_windows.TryGetValue(handle, out var window) || window.Destroyed) return false;
+            return EnsureQueueLocked(window.ThreadId).PostSent(new(BuildMessageLocked(handle, message, wParam, lParam), result));
+        }
+    }
+
+    internal void DispatchSentMessages(int threadId, Action<SentWindowMessage> dispatch)
+    {
+        ThreadMessageQueue? queue;
+        lock (_gate) _queues.TryGetValue(threadId, out queue);
+        queue?.DispatchSent(dispatch);
+    }
+
     public int BroadcastMessage(uint message, ulong wParam, long lParam)
     {
         lock (_gate)
@@ -1089,11 +1166,14 @@ public sealed class WindowManager : IDisposable
     }
 
     public bool GetMessage(int threadId, ulong hwndFilter, uint filterMin, uint filterMax, Func<bool> cancelled,
-        out WindowMessage message)
+        out WindowMessage message) => GetMessage(threadId, hwndFilter, filterMin, filterMax, cancelled, out message, null);
+
+    internal bool GetMessage(int threadId, ulong hwndFilter, uint filterMin, uint filterMax, Func<bool> cancelled,
+        out WindowMessage message, Action<SentWindowMessage>? dispatchSent)
     {
         ThreadMessageQueue queue;
         lock (_gate) queue = EnsureQueueLocked(threadId);
-        return queue.WaitForMessage(MessageMatches(hwndFilter, filterMin, filterMax), cancelled, out message);
+        return queue.WaitForMessage(MessageMatches(hwndFilter, filterMin, filterMax), cancelled, out message, dispatchSent);
     }
 
     public bool PeekMessage(int threadId, ulong hwndFilter, uint filterMin, uint filterMax, bool remove,
@@ -1116,20 +1196,46 @@ public sealed class WindowManager : IDisposable
             return true;
         };
 
+    public MessageBoxRequest? RequestMessageBox(int processId, int threadId, ulong owner, string text, string caption,
+        uint style, DesktopObject desktop)
+    {
+        var handlers = MessageBoxRequested;
+        if (handlers is null) return null;
+
+        var request = new MessageBoxRequest(processId, threadId, owner, text, caption, style, desktop);
+        lock (_gate) _pendingMessageBoxes.Add(request);
+        _ = request.Completion.ContinueWith(_ =>
+        {
+            lock (_gate) _pendingMessageBoxes.Remove(request);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+        try { handlers(request); }
+        catch
+        {
+            request.TryCancel();
+            throw;
+        }
+        return request;
+    }
+
     public void CloseThread(int threadId)
     {
+        MessageBoxRequest[] messageBoxes;
         lock (_gate)
         {
             foreach (var window in _windows.Values.Where(w => w.ThreadId == threadId).ToArray()) RemoveWindowLocked(window);
             if (_queues.Remove(threadId, out var queue)) queue.Close();
+            messageBoxes = _pendingMessageBoxes.Where(request => request.ThreadId == threadId).ToArray();
             BumpVersionLocked();
         }
+        foreach (var request in messageBoxes) request.TryCancel();
     }
 
     private void CleanupThread(ImaginedThread thread) => CloseThread(thread.Id);
 
     public void CleanupProcess(int processId)
     {
+        MessageBoxRequest[] messageBoxes;
         lock (_gate)
         {
             var removedThreads = new HashSet<int>();
@@ -1143,8 +1249,10 @@ public sealed class WindowManager : IDisposable
             _classes.Remove(processId);
             foreach (var atom in _atoms.Keys.Where(k => k.ProcessId == processId).ToArray())
                 _atoms.Remove(atom);
+            messageBoxes = _pendingMessageBoxes.Where(request => request.ProcessId == processId).ToArray();
             BumpVersionLocked();
         }
+        foreach (var request in messageBoxes) request.TryCancel();
     }
 
     private void CleanupProcess(ImaginedProcess process)
@@ -1155,6 +1263,7 @@ public sealed class WindowManager : IDisposable
 
     public void CloseAll()
     {
+        MessageBoxRequest[] messageBoxes;
         lock (_gate)
         {
             foreach (var queue in _queues.Values) queue.Close();
@@ -1172,8 +1281,10 @@ public sealed class WindowManager : IDisposable
             _foregroundHwnd = 0;
             _hoverHwnd = 0;
             _mouseDownHwnd = 0;
+            messageBoxes = _pendingMessageBoxes.ToArray();
             BumpVersionLocked();
         }
+        foreach (var request in messageBoxes) request.TryCancel();
     }
 
     // --- input -----------------------------------------------------------------
@@ -1194,6 +1305,14 @@ public sealed class WindowManager : IDisposable
         {
             _mouseX = x;
             _mouseY = y;
+            SyncDesktopLocked();
+            if (_captureHwnd != 0 && _windows.TryGetValue(_captureHwnd, out var captured))
+            {
+                var client = ClientLocked(captured);
+                PostMessageLocked(captured.Handle, Win32.WM_MOUSEMOVE, (ulong)MouseKeyStateLocked(),
+                    Win32.MakePoint(x - client.X, y - client.Y));
+                return;
+            }
             hit = HitTestLocked(x, y);
             var target = TargetFor(hit);
             if (target != _hoverHwnd)
@@ -1260,10 +1379,11 @@ public sealed class WindowManager : IDisposable
             SyncDesktopLocked();
             _mouseX = x;
             _mouseY = y;
-            var hit = HitTestLocked(x, y);
-            var handle = hit.IsValid && hit.Handle == _mouseDownHwnd ? hit.Handle : _mouseDownHwnd;
+            var handle = _captureHwnd != 0 ? _captureHwnd : _mouseDownHwnd;
+            _pressedButton = -1;
+            _mouseDownHwnd = 0;
             if (handle == 0 || !_windows.TryGetValue(handle, out var window)) return;
-            if (_mouseDownRegion is WindowHitRegion.Caption or WindowHitRegion.Border)
+            if (_captureHwnd == 0 && (_mouseDownRegion is WindowHitRegion.Caption or WindowHitRegion.Border))
             {
                 PostMessageLocked(handle, Win32.WM_NCLBUTTONUP,
                     (ulong)(_mouseDownRegion == WindowHitRegion.Caption ? Win32.HTCAPTION : Win32.HTBORDER),
@@ -1275,8 +1395,38 @@ public sealed class WindowManager : IDisposable
                 PostMessageLocked(handle, ButtonMessage(button, down: false), (ulong)MouseKeyStateLocked(),
                     Win32.MakePoint(x - client.X, y - client.Y));
             }
-            _mouseDownHwnd = 0;
-            _pressedButton = -1;
+        }
+    }
+
+    internal ulong GetCapture(ImaginedThread thread)
+    {
+        lock (_gate)
+        {
+            SyncDesktopLocked();
+            return _windows.TryGetValue(_captureHwnd, out var window) && window.Thread == thread ? _captureHwnd : 0;
+        }
+    }
+
+    internal bool SetCapture(ImaginedThread thread, ulong handle, out ulong previous)
+    {
+        lock (_gate)
+        {
+            SyncDesktopLocked();
+            previous = _captureHwnd;
+            if (handle == 0)
+            {
+                if (previous == 0) return true;
+                if (!_windows.TryGetValue(previous, out var captured) || captured.Thread != thread) return false;
+            }
+            else if (_inputDesktop is null || _displayDesktop != _inputDesktop ||
+                !_windows.TryGetValue(handle, out var window) || window.Thread != thread ||
+                window.Desktop != _inputDesktop) return false;
+
+            if (handle == previous) return true;
+            _captureHwnd = handle;
+            if (previous != 0)
+                PostMessageLocked(previous, Win32.WM_CAPTURECHANGED, 0, unchecked((long)handle));
+            return true;
         }
     }
 
@@ -1479,25 +1629,40 @@ public sealed class WindowManager : IDisposable
             if (top.Destroyed || !top.Visible || top.Minimized || top.Desktop != _displayDesktop) continue;
             var outer = OuterLocked(top);
             if (!outer.Contains(screenX, screenY)) continue;
-            for (var j = top.Children.Count - 1; j >= 0; j--)
-            {
-                var child = top.Children[j];
-                if (child.Destroyed || !child.Visible) continue;
-                var childRect = OuterLocked(child);
-                if (!childRect.Contains(screenX, screenY)) continue;
-                return new WindowHit(child.Handle, top.Handle, WindowHitRegion.Client,
-                    screenX - childRect.X, screenY - childRect.Y, childRect, childRect, true);
-            }
             var client = ClientLocked(top);
             if (client.Contains(screenX, screenY))
+            {
+                var childHit = HitTestChildrenLocked(top, top.Handle, screenX, screenY);
+                if (childHit.IsValid) return childHit;
                 return new WindowHit(top.Handle, top.Handle, WindowHitRegion.Client,
                     screenX - client.X, screenY - client.Y, outer, client, false);
+            }
             if (top.HasCaption && screenX >= client.X && screenX < client.Right &&
                 screenY >= outer.Y + WindowGeometry.BorderWidth && screenY < client.Y)
                 return new WindowHit(top.Handle, top.Handle, WindowHitRegion.Caption,
                     screenX, screenY, outer, client, false);
             return new WindowHit(top.Handle, top.Handle, WindowHitRegion.Border,
                 screenX, screenY, outer, client, false);
+        }
+        return WindowHit.None;
+    }
+
+    private WindowHit HitTestChildrenLocked(GuestWindow parent, ulong top, int screenX, int screenY)
+    {
+        for (var i = parent.Children.Count - 1; i >= 0; i--)
+        {
+            var child = parent.Children[i];
+            if (child.Destroyed || !child.Visible || child.Minimized || child.Desktop != _displayDesktop) continue;
+            var outer = OuterLocked(child);
+            if (!outer.Contains(screenX, screenY)) continue;
+            var client = WindowGeometry.Client(child, outer, _respectWindowBorderStyle);
+            if (client.Contains(screenX, screenY))
+            {
+                var hit = HitTestChildrenLocked(child, top, screenX, screenY);
+                if (hit.IsValid) return hit;
+            }
+            return new WindowHit(child.Handle, top, WindowHitRegion.Client,
+                screenX - client.X, screenY - client.Y, outer, client, true);
         }
         return WindowHit.None;
     }
@@ -1524,21 +1689,26 @@ public sealed class WindowManager : IDisposable
 
     // --- timers ----------------------------------------------------------------
 
-    public ulong SetTimer(ulong handle, ulong timerId, uint elapseMilliseconds)
+    public ulong SetTimer(ulong handle, ulong timerId, uint elapseMilliseconds, ulong callback = 0)
     {
-        if (elapseMilliseconds == 0)
-        {
-            KillTimer(handle, timerId);
-            return 0;
-        }
         lock (_gate)
         {
             if (!_windows.TryGetValue(handle, out var window) || window.Destroyed) return 0;
-            if (timerId == 0) timerId = 0x4000 + (ulong)_timers.Count + 1;
+            if (timerId == 0)
+                do { timerId = ++_nextTimerId; } while (_timers.ContainsKey((handle, timerId)));
             KillTimerLocked(handle, timerId);
-            var entry = new TimerEntry(timerId, handle,
-                new Timer(_ => PostTimer(handle, timerId), null, elapseMilliseconds, elapseMilliseconds));
+            var interval = (int)Math.Clamp(elapseMilliseconds, 10u, 0x7FFFFFFFu);
+            TimerEntry? entry = null;
+            var timer = new Timer(_ =>
+            {
+                lock (_gate)
+                    if (_timers.TryGetValue((handle, timerId), out var current) &&
+                        ReferenceEquals(current, entry))
+                        PostMessageLocked(handle, Win32.WM_TIMER, timerId, unchecked((long)callback));
+            }, null, Timeout.Infinite, Timeout.Infinite);
+            entry = new TimerEntry(timerId, handle, timer);
             _timers[(handle, timerId)] = entry;
+            timer.Change(interval, interval);
             return timerId;
         }
     }
@@ -1559,11 +1729,6 @@ public sealed class WindowManager : IDisposable
     {
         foreach (var key in _timers.Keys.Where(k => k.Hwnd == handle).ToArray())
             if (_timers.Remove(key, out var timer)) timer.Dispose();
-    }
-
-    private void PostTimer(ulong handle, ulong timerId)
-    {
-        lock (_gate) PostMessageLocked(handle, Win32.WM_TIMER, timerId, 0);
     }
 
     // --- colors ----------------------------------------------------------------

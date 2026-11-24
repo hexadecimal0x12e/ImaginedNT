@@ -13,5 +13,6 @@
             <TextBlock Text="启动窗口示例后，用鼠标移动/点击，用键盘输入" FontSize="13" Foreground="#3D4652"
                        HorizontalAlignment="Center" />
         </StackPanel>
+        <Grid x:Name="MessageBoxOverlay" Visibility="Collapsed" Background="#99000000" />
     </Grid>
 </UserControl>

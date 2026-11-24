@@ -27,6 +27,19 @@ public sealed class ImaginedProcess : IDisposable
     internal nint ExitWaitHandle => _exitSignal.WaitHandle.SafeWaitHandle.DangerousGetHandle();
     private readonly object _disposeGate = new();
     private readonly object _moduleGate = new();
+    private readonly System.Threading.AsyncLocal<uint> _librarySearchFlags = new();
+
+    public IDisposable PushLibrarySearch(uint flags)
+    {
+        var previous = _librarySearchFlags.Value;
+        _librarySearchFlags.Value = flags;
+        return new LibrarySearchScope(this, previous);
+    }
+
+    private sealed class LibrarySearchScope(ImaginedProcess process, uint previous) : IDisposable
+    {
+        public void Dispose() => process._librarySearchFlags.Value = previous;
+    }
     private readonly object _heapGate = new();
     private readonly object _tlsGate = new();
     private readonly HashSet<int> _tlsSlots = new();
@@ -439,19 +452,25 @@ public sealed class ImaginedProcess : IDisposable
         name = Runtime.ResolveLibraryName(name, importingPath);
         if (Runtime.IsDllRedirectPath(name))
             return HostFileSystem.FileExists(name) ? name : throw new FileNotFoundException($"redirected DLL not found: '{name}'", name);
+        if (Runtime.Installation?.IsCommonControlsV6Path(name) == true)
+            return FileSystem.MapImagePath(name);
         if (Runtime.FindImportedLibrary(name) is { } imported) return imported;
         var candidates = new List<string>();
+        if (!Path.IsPathRooted(name) && (_librarySearchFlags.Value & 0x100) != 0 && importingPath is not null)
+            candidates.Add(Path.Combine(Path.GetDirectoryName(importingPath)!, name));
         try
         {
             if (FileSystem.TryMapPath(name, CurrentDirectory, FileOperation.Execute, out _) == NtStatus.Success &&
                 FileSystem.TryMapPath(name, CurrentDirectory, FileOperation.Read, out var host) == NtStatus.Success)
-                candidates.Add(host);
+                if ((_librarySearchFlags.Value & 0x1000) == 0 || Path.IsPathRooted(name)) candidates.Add(host);
         }
         catch (NtFileException) { }
         if (!Path.IsPathRooted(name))
         {
-            if (importingPath is not null) candidates.Add(Path.Combine(Path.GetDirectoryName(importingPath)!, name));
-            candidates.Add(Path.Combine(Path.GetDirectoryName(ImagePath)!, name));
+            if ((_librarySearchFlags.Value & 0x1000) == 0 && importingPath is not null)
+                candidates.Add(Path.Combine(Path.GetDirectoryName(importingPath)!, name));
+            if ((_librarySearchFlags.Value & 0x1000) == 0 || (_librarySearchFlags.Value & 0x1200) != 0)
+                candidates.Add(Path.Combine(Path.GetDirectoryName(ImagePath)!, name));
         }
         if (Runtime.Installation is { } installation)
         {

@@ -465,7 +465,8 @@ public static class SystemApis
         return 0;
     }
 
-    [VirtualApi("kernel32.dll", "TerminateProcess", ApiCategory.Process)]
+    [VirtualApi("kernel32.dll", "TerminateProcess", ApiCategory.Process,
+        "kernelbase!TerminateProcess", "api-ms-win-core-processthreads-l1-1-0.dll!TerminateProcess")]
     private static ulong TerminateProcess(ApiCallContext ctx)
     {
         var handle = ctx.Arg(0);
@@ -1201,7 +1202,7 @@ public static class SystemApis
         var flags = ctx.Arg32(2);
         const uint searchSystem32 = 0x0800;
         const uint searchSystem32NoForwarder = 0x4000;
-        if ((flags & ~(0x186Au | searchSystem32NoForwarder)) != 0)
+        if ((flags & ~(0x1F6Au | searchSystem32NoForwarder)) != 0)
         {
             ctx.Runtime.Trace.Warn($"{ctx.Name}: unsupported flags=0x{flags:X8}, module={name}", ctx.Process.Id, ctx.Thread.Id);
             ctx.SetLastError(Win32Error.NotSupported);
@@ -1219,6 +1220,15 @@ public static class SystemApis
             if (path is not null) return (ulong)LoadResourceModule(path);
             ctx.SetLastError(126);
             return 0;
+        }
+        if ((flags & 0x1100) != 0)
+        {
+            if ((flags & 0x100) != 0 && !Path.IsPathFullyQualified(name))
+            {
+                ctx.SetLastError(Win32Error.InvalidParameter);
+                return 0;
+            }
+            using (ctx.Process.PushLibrarySearch(flags)) return LoadLibrary(ctx, name);
         }
         return LoadLibrary(ctx, name);
     }
@@ -1274,6 +1284,49 @@ public static class SystemApis
         var module = GetModuleHandle(ctx, System.Text.Encoding.Unicode.GetString(ctx.ReadBytes(buffer, length)));
         ctx.Write(ctx.Arg(3), module);
         return module == 0 ? 0xC0000135u : NtStatus.Success;
+    }
+
+    [VirtualApi("ntdll.dll", "LdrQueryProcessModuleInformation", ApiCategory.Library)]
+    private static ulong LdrQueryProcessModuleInformation(ApiCallContext ctx)
+    {
+        const int headerSize = 8;
+        const int entrySize = 296;
+        const int pathOffset = 40;
+        var modules = ctx.Process.LoadedModules;
+        if (ctx.Process.Image is { } image)
+            modules = modules.Where(m => m.BaseAddress != image.BaseAddress).Prepend(image).ToArray();
+
+        var size = checked(headerSize + modules.Count * entrySize);
+        var outputLength = ctx.Arg(2);
+        if (outputLength != 0)
+        {
+            if (!ctx.Memory.IsWritable(outputLength, 4)) return NtStatus.AccessViolation;
+            ctx.Write(outputLength, (uint)size);
+        }
+        if (ctx.Arg32(1) < (uint)size) return NtStatus.InfoLengthMismatch;
+        if (!ctx.Memory.IsWritable(ctx.Arg(0), (ulong)size)) return NtStatus.AccessViolation;
+
+        var data = new byte[size];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(data, modules.Count);
+        var encoding = System.Text.CodePagesEncodingProvider.Instance.GetEncoding(0) ?? System.Text.Encoding.ASCII;
+        for (int i = 0; i < modules.Count; i++)
+        {
+            var module = modules[i];
+            var entry = data.AsSpan(headerSize + i * entrySize, entrySize);
+            var path = ModuleGuestPath(ctx, module.Image.Path ?? module.Image.FileName);
+            var pathBytes = encoding.GetBytes(path);
+            if (pathBytes.Length >= entrySize - pathOffset)
+                pathBytes = encoding.GetBytes(module.Image.FileName);
+            var bytes = pathBytes.AsSpan(0, Math.Min(pathBytes.Length, entrySize - pathOffset - 1));
+            bytes.CopyTo(entry[pathOffset..]);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(entry[16..], module.BaseAddress);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(entry[24..], (uint)module.SizeOfImage);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(entry[32..], (ushort)i);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(entry[36..], ushort.MaxValue);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(entry[38..], (ushort)(bytes.LastIndexOf((byte)'\\') + 1));
+        }
+        ctx.WriteBytes(ctx.Arg(0), data);
+        return NtStatus.Success;
     }
 
     private static ulong LoadLibrary(ApiCallContext ctx, string? name)

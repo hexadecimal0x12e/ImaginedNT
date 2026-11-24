@@ -1,14 +1,7 @@
-using ImaginedNT.AppShared.Settings;
-using ImaginedNT.Core.Runtime;
 using ImaginedNT.FullTrustApp.Hosting;
-using ImaginedNT.FullTrustApp.MockWindows;
 using ImaginedNT.FullTrustApp.Pages;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Serilog;
-using System.Diagnostics;
-using YamlDotNet.Serialization;
-using static System.Runtime.InteropServices.JavaScript.JSType;
 
 namespace ImaginedNT.FullTrustApp;
 
@@ -18,9 +11,7 @@ public sealed partial class MainPage : Page
     private readonly Dictionary<string, Page> _pages;
     private bool _loaded;
     private int _ticks;
-    private VirtualWindowsSession? _desktopWindow;
-    private HostSession? _desktopSession;
-
+    private string? _pendingPage;
 
     public MainPage()
     {
@@ -37,7 +28,6 @@ public sealed partial class MainPage : Page
             ["sandbox"] = new SandboxPage(),
             ["settings"] = new RuntimeSettingsPage()
         };
-        AppRuntime.BugChecked += OnBugChecked;
         AppRuntime.Changed += UpdateHeader;
         AppRuntime.NavigationRequested += Navigate;
         _timer.Tick += OnTick;
@@ -45,51 +35,32 @@ public sealed partial class MainPage : Page
         UpdateHeader();
     }
 
-    private async void OnLoaded(object sender, RoutedEventArgs args)
+    private void OnLoaded(object sender, RoutedEventArgs args)
     {
         if (_loaded) return;
         _loaded = true;
         _timer.Start();
-        bool autostart = !File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-auto-boot"));
-        try
+        if (_pendingPage is { } page)
         {
-            var data = Microsoft.Windows.Storage.ApplicationData.GetDefault().LocalPath;
-            Directory.CreateDirectory(data);
-            var option = new RuntimeSettings(Path.Combine(data, "runtime-settings.json"), new Core.Diagnostics.TraceLog(), () => new RuntimeOptions
-            {
-                TerminationMode = ProcessTerminationMode.ThreadExit,
-                TraceFile = Path.Combine(data, "runtime.jsonl"),
-                CopyrightText = "Powered by ImaginedNT NT Simulator"
-            });
-            option.Load();
-            autostart = option.Options.ExecuteImage;
-        }
-        catch { }
-        if (autostart && !Debugger.IsAttached)
-        {
-            await AppRuntime.StartAsync(null, null);
-        }
-        if (Debugger.IsAttached)
-        {
-            AppRuntime.SetMessage("调试器与 ImaginedNT 不兼容，请在不附加调试器的情况下运行。");
+            _pendingPage = null;
+            Navigate(page);
         }
     }
 
     private void Navigate(string page)
     {
-        if (page == "desktop") { ShowDesktop(); return; }
-        Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>().First(i => (string)i.Tag == page);
+        if (page == "desktop") { ((App)Application.Current).ShowDesktop(); return; }
+        if (!_loaded)
+        {
+            _pendingPage = page;
+            return;
+        }
+        Navigation.SelectedItem = page == "settings" ? Navigation.SettingsItem :
+            NavigationItems().First(i => (string)i.Tag == page);
     }
 
-    private void ShowDesktop()
-    {
-        if (_desktopWindow is null)
-        {
-            _desktopWindow = new VirtualWindowsSession();
-            _desktopWindow.Closed += (_, _) => _desktopWindow = null;
-        }
-        _desktopWindow.Activate();
-    }
+    private IEnumerable<NavigationViewItem> NavigationItems() =>
+        Navigation.MenuItems.Concat(Navigation.FooterMenuItems).OfType<NavigationViewItem>();
 
     private void OnNavigationChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
@@ -103,9 +74,10 @@ public sealed partial class MainPage : Page
         if (args.SelectedItem is not NavigationViewItem item || _pages is null) return;
         if ((string)item.Tag == "desktop")
         {
-            ShowDesktop();
-            Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>().First(i =>
-                _pages.TryGetValue((string)i.Tag, out var page) && ReferenceEquals(page, PageHost.Content));
+            ((App)Application.Current).ShowDesktop();
+            Navigation.SelectedItem = ReferenceEquals(PageHost.Content, _pages["settings"]) ? Navigation.SettingsItem :
+                NavigationItems().First(i =>
+                    _pages.TryGetValue((string)i.Tag, out var page) && ReferenceEquals(page, PageHost.Content));
             return;
         }
         PageHost.Content = _pages[(string)item.Tag];
@@ -148,39 +120,16 @@ public sealed partial class MainPage : Page
         catch (Exception ex) { AppRuntime.ReportError("读取运行时状态", ex); }
     }
 
-    private void OnBugChecked(string message) => DispatcherQueue.TryEnqueue(() =>
-    {
-        if (!File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-bsod-auto-exit")))
-        {
-            AppRuntime.Log.Error($"runtime bugcheck; closing host with exitCode=1: {message}");
-            AppRuntime.Log.Flush();
-            Environment.Exit(1);
-        }
-    });
-
     private void UpdateHeader()
     {
         StatusText.Text = AppRuntime.Status;
         PageError.Text = AppRuntime.Error;
-        if (AppRuntime.Session is null) _desktopSession = null;
-        if (!AppRuntime.IsStopping && !AppRuntime.IsClosed && AppRuntime.Session is { } session && !ReferenceEquals(_desktopSession, session))
-        {
-            _desktopSession = session;
-            ShowDesktop();
-        }
     }
 
-    public async Task ShutdownAsync()
+    internal void Detach()
     {
         _timer.Stop();
-        try { await AppRuntime.ShutdownAsync(); }
-        finally
-        {
-            _desktopWindow?.Close();
-            _desktopWindow = null;
-            AppRuntime.BugChecked -= OnBugChecked;
-            AppRuntime.Changed -= UpdateHeader;
-            AppRuntime.NavigationRequested -= Navigate;
-        }
+        AppRuntime.Changed -= UpdateHeader;
+        AppRuntime.NavigationRequested -= Navigate;
     }
 }

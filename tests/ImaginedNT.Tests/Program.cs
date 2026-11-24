@@ -24,6 +24,7 @@ internal static class Program
         ComTests.Register(tests);
         NativeApiDeclarationTests.Register(tests);
         MethodTraceTests.Register(tests);
+        TraceLogTests.Register(tests);
         LoaderTests.Register(tests);
         ProcessCreationTests.Register(tests);
         EndToEndTests.Register(tests);

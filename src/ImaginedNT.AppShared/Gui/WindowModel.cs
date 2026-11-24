@@ -54,6 +54,8 @@ public readonly record struct WindowMessage(
     public bool IsMouseMove => Message is Win32.WM_MOUSEMOVE or Win32.WM_NCMOUSEMOVE;
 }
 
+internal sealed record SentWindowMessage(WindowMessage Message, TaskCompletionSource<ulong> Result);
+
 /// <summary>Immutable state consumed by the XAML DWM compositor.</summary>
 public sealed record WindowSnapshot(
     ulong Handle,
@@ -109,6 +111,7 @@ internal sealed class GuestWindow
     public ulong WndProc { get; set; }
     public ulong Parent { get; set; }
     public ulong Owner { get; set; }
+    public uint Band { get; init; } = 1;
     public ulong Menu { get; set; }
     public ulong Instance { get; set; }
     public ulong UserData { get; set; }
@@ -165,6 +168,7 @@ internal sealed class ThreadMessageQueue(int threadId)
     private const int MaximumMessages = 8192;
     private readonly object _gate = new();
     private readonly List<WindowMessage> _messages = new();
+    private readonly Queue<SentWindowMessage> _sent = new();
     private volatile bool _closed;
 
     public int ThreadId { get; } = threadId;
@@ -172,7 +176,29 @@ internal sealed class ThreadMessageQueue(int threadId)
 
     public int Count
     {
-        get { lock (_gate) return _messages.Count; }
+        get { lock (_gate) return _messages.Count + _sent.Count; }
+    }
+
+    public bool PostSent(SentWindowMessage message)
+    {
+        lock (_gate)
+        {
+            if (_closed || _sent.Count >= MaximumMessages) return false;
+            _sent.Enqueue(message);
+            Monitor.PulseAll(_gate);
+            return true;
+        }
+    }
+
+    public void DispatchSent(Action<SentWindowMessage> dispatch)
+    {
+        while (true)
+        {
+            SentWindowMessage? message;
+            lock (_gate)
+                if (!_sent.TryDequeue(out message)) return;
+            dispatch(message);
+        }
     }
 
     public void Post(WindowMessage message)
@@ -183,6 +209,9 @@ internal sealed class ThreadMessageQueue(int threadId)
             // Windows coalesces mouse movement. Doing the same keeps a fast pointer from
             // flooding a guest that is busy handling another message.
             if (message.IsMouseMove && TryReplaceMouseMove(message)) return;
+            if (message.Message == Win32.WM_TIMER &&
+                _messages.Exists(m => m.Message == Win32.WM_TIMER && m.Hwnd == message.Hwnd &&
+                    m.WParam == message.WParam && m.LParam == message.LParam)) return;
             if (_messages.Count >= MaximumMessages)
             {
                 var index = _messages.FindIndex(m => m.IsMouseMove || m.Message == Win32.WM_PAINT);
@@ -224,12 +253,15 @@ internal sealed class ThreadMessageQueue(int threadId)
         }
     }
 
-    public bool WaitForMessage(Func<WindowMessage, bool> filter, Func<bool> cancelled, out WindowMessage message)
+    public bool WaitForMessage(Func<WindowMessage, bool> filter, Func<bool> cancelled, out WindowMessage message,
+        Action<SentWindowMessage>? dispatchSent)
     {
-        lock (_gate)
+        while (true)
         {
-            while (true)
+            if (dispatchSent is not null) DispatchSent(dispatchSent);
+            lock (_gate)
             {
+                if (dispatchSent is not null && _sent.Count > 0) continue;
                 for (var i = 0; i < _messages.Count; i++)
                 {
                     var candidate = _messages[i];
@@ -256,6 +288,7 @@ internal sealed class ThreadMessageQueue(int threadId)
         {
             _closed = true;
             _messages.Clear();
+            while (_sent.TryDequeue(out var message)) message.Result.TrySetCanceled();
             Monitor.PulseAll(_gate);
         }
     }

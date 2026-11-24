@@ -1,13 +1,15 @@
 # ImaginedNT
 
 > [!WARNING]
-> Still under development ~~vibing~~. Very unstable and host crashes everyday.
+> Still under development ~~vibing~~. Very unstable and host may crashes everyday.
 > Even with further developemnt, still DO NOT use in real production scenarios.  The API surface is incomplete, the implementation is not hardened, and the runtime is not yet stable.
 > Also we can't grantee that the guest application will run correctly even guset can pass through the managed NT layer.  
 
 A User-State NT Kernel **simulator**, which simulates (or route calls, see below) almost everything in User-State of Windows NT and some in Kernal-State. 
 
-It can run real Windows NT PE images (including Microsoft Windows, Wine and ReactOS) in a managed sandbox with GUI support. 
+It can run boot a real Windows OS Installation from a complete setup. 
+Current supports on `Vibranium` Semester (build 10.0.19041 - 10.0.19045, Windows 10 2004-22H2 and LTSC 2021).
+Runtime is tested on a setup of Windows 10 LTSC 2021.
 
 ## What it is
 

@@ -85,7 +85,7 @@ internal sealed class RuntimeSettingsView : UserControl
             "虚拟 Windows 会话" => 0, "运行与身份" => 1, "DLL 与本机 API" => 2, "资源与访问" => 3, "诊断与日志" => 4, _ => 5
         }))
         {
-            if (p.Name is nameof(RuntimeOptions.PackageIdentity) //see below for package identity fields
+            if (p.Name is nameof(RuntimeOptions.PackageIdentity) // not applicable in runtime level
                 or nameof(RuntimeOptions.Drives) // in another page
                 or nameof(RuntimeOptions.WindowsInstallationRoot) // in volume config page
                 or nameof(RuntimeOptions.ExecutionTimeout) // not applicable to the sandboxed full os
@@ -108,6 +108,55 @@ internal sealed class RuntimeSettingsView : UserControl
         AddHeading(_options, "驱动器卷信息");
         _options.Children.Add(_volumes);
         BuildDrives(options);
+        AddHeading(_options, "关于 ImaginedNT");
+
+        try
+        {
+            var asb = Assembly.GetEntryAssembly();
+            var version = typeof(ImaginedRuntime).Assembly.GetName().Version;
+            var edition = asb?.GetName().Name == "ImaginedNT.FullTrustApp" ? "FullTrust" : "UWP";
+            var config = asb?.GetCustomAttribute<AssemblyConfigurationAttribute>()?.Configuration;
+            var commit = (asb?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.1.2+unknown commit").Split('+').Last();
+            _options.Children.Add(new SettingsExpander
+            {
+                Header = $"ImaginedNT {edition} Edition",
+                Description = $"{config} build, {commit}",
+                HeaderIcon = new ImageIcon { Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/logo.png")) },
+                Content = new TextBlock { Text = version?.ToString() ?? "unknown" },
+                Items =
+                {
+                    new SettingsCard
+                    {
+                        Header =
+                        """
+                        ImaginedNT 是一个用户态 NT 内核模拟器，和真实的 NT 内核无关。
+                        版权所有 hexadecimal0x12e 2026
+                        https://github.com/hexadecimal0x12e/ImaginedNT
+                        """
+                    }
+                }
+            });
+        }
+        catch
+        {
+            _options.Children.Add(new SettingsExpander
+            {
+                Header = "ImaginedNT",
+                Items =
+                {
+                    new SettingsCard
+                    {
+                        Header =
+                        """
+                        ImaginedNT 是一个用户态 NT 内核模拟器，和真实的 NT 内核无关。
+                        版权所有 hexadecimal0x12e 2026
+                        https://github.com/hexadecimal0x12e/ImaginedNT
+                        """
+                    }
+                }
+            });
+        }
+
     }
 
     public void RefreshSandbox()
@@ -129,7 +178,7 @@ internal sealed class RuntimeSettingsView : UserControl
             AddHeading(_volumes, $"{d.Key}:\\ → {d.Value}");
             var volume = options.Drives.GetValueOrDefault(d.Key) ?? new VirtualDriveOptions(d.Value);
             var fields = new List<(PropertyInfo, Func<object?>)>();
-            foreach (var p in typeof(VirtualDriveOptions).GetProperties().Where(p => p.Name != "HostDirectory" || (d.Key == 'C' && p.Name != "MapTablePath")))
+            foreach (var p in typeof(VirtualDriveOptions).GetProperties().Where(p => p.Name != "HostDirectory"))
             {
                 var label = p.Name switch
                 {

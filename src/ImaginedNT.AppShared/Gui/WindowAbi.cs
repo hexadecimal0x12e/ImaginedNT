@@ -65,6 +65,7 @@ internal static class Win32
     public const uint WM_MOUSEACTIVATE = 0x0021;
     public const uint WM_CHILDACTIVATE = 0x0022;
     public const uint WM_GETMINMAXINFO = 0x0024;
+    public const uint WM_WINDOWPOSCHANGED = 0x0047;
     public const uint WM_NCCREATE = 0x0081;
     public const uint WM_NCDESTROY = 0x0082;
     public const uint WM_NCCALCSIZE = 0x0083;
@@ -274,6 +275,14 @@ internal static class Win32
 
 /// <summary>MSG, 48 bytes on x64 (POINT starts at offset 36).</summary>
 [StructLayout(LayoutKind.Sequential)]
+internal struct NativeGuiThreadInfo
+{
+    public uint Size, Flags;
+    public ulong Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+    public NativeRect CaretRect;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct NativeMessage
 {
     public ulong Hwnd;
@@ -285,6 +294,18 @@ internal struct NativeMessage
     public int PointX;
     public int PointY;
     public uint Padding2;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeWindowPos
+{
+    public ulong Hwnd;
+    public ulong InsertAfter;
+    public int X;
+    public int Y;
+    public int Width;
+    public int Height;
+    public uint Flags;
 }
 
 /// <summary>CREATESTRUCTW, 80 bytes on x64.</summary>

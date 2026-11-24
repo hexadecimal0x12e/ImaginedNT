@@ -185,7 +185,9 @@ public static class LocalSynchronizationApis
     [VirtualApi("kernel32.dll", "InitOnceExecuteOnce", ApiCategory.Synchronization)]
     private static unsafe ulong InitOnceExecuteOnce(ApiCallContext ctx)
     {
-        if (ctx.Arg(0) == 0 || ctx.Arg(1) == 0)
+        var output = ctx.Arg(3);
+        if (ctx.Arg(0) == 0 || ctx.Arg(1) == 0 ||
+            (output != 0 && (!ctx.Memory.IsReadable(output, 8) || !ctx.Memory.IsWritable(output, 8))))
             return BoolResult(ctx, false, Win32Error.InvalidParameter);
         if (!WindowsSynchronization.InitOnceBeginInitialize(ctx.HandleArg(0), 0, out var pending, out var context))
             return BoolResult(ctx, false, Marshal.GetLastPInvokeError());
@@ -195,11 +197,11 @@ public static class LocalSynchronizationApis
             var completed = false;
             try
             {
-                context = 0;
                 var result = ctx.Thread.IsManagedHosted
-                    ? ctx.Thread.InvokeGuest(ctx.Arg(1), [ctx.Arg(0), ctx.Arg(2), (ulong)&context])
-                    : unchecked((ulong)(uint)((delegate* unmanaged<ulong, ulong, ulong*, int>)(nint)ctx.Arg(1))(ctx.Arg(0), ctx.Arg(2), &context));
+                    ? ctx.Thread.InvokeGuest(ctx.Arg(1), [ctx.Arg(0), ctx.Arg(2), output])
+                    : unchecked((uint)((delegate* unmanaged<ulong, ulong, ulong, int>)(nint)ctx.Arg(1))(ctx.Arg(0), ctx.Arg(2), output));
                 if ((uint)result == 0) return 0;
+                context = output == 0 ? 0 : ctx.Read<ulong>(output);
                 if (!WindowsSynchronization.InitOnceComplete(ctx.HandleArg(0), 0, context))
                     return BoolResult(ctx, false, Marshal.GetLastPInvokeError());
                 completed = true;
@@ -215,7 +217,7 @@ public static class LocalSynchronizationApis
             }
         }
 
-        if (ctx.Arg(3) != 0) ctx.Memory.Write(ctx.Arg(3), context);
+        else if (output != 0) ctx.Write(output, context);
         return 1;
     }
 
