@@ -1,183 +1,134 @@
-using ImaginedNT.App.Gui;
+using ImaginedNT.FullTrustApp.Hosting;
+using ImaginedNT.App.MockWindows;
 using ImaginedNT.AppShared.Settings;
 using ImaginedNT.AppShared.Views;
 using ImaginedNT.Core.Io;
 using System.Text;
 using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Runtime;
-using Windows.ApplicationModel;
 using Windows.Storage;
 using Windows.System;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Input;
-using System.Diagnostics;
+using ImaginedNT.App.Pages;
 
 namespace ImaginedNT.App;
 
 public sealed partial class MainPage : Page
 {
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
-    private readonly List<string> _history = [];
-    private string _sandboxRoot = Path.Combine(ApplicationData.Current.LocalFolder.Path, "sandbox");
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly string _sandboxRoot;
     private readonly Dictionary<char, string> _drives = new();
     private readonly TraceLog _log = new(filePath: Path.Combine(ApplicationData.Current.LocalFolder.Path, "app.jsonl"));
     private readonly RuntimeSettings _runtimeSettings;
     private readonly RuntimeSettingsView _runtimeSettingsView;
-    private ShellSession? _session;
-    private GuiSession? _guiSession;
+    private readonly Dictionary<string, Page> _managerPages;
+    private ProcessesPage ProcessView => (ProcessesPage)_managerPages["processes"];
+    private FilesPage FileView => (FilesPage)_managerPages["files"];
+    private RegistryPage RegistryView => (RegistryPage)_managerPages["registry"];
+    private SandboxPage SandboxView => (SandboxPage)_managerPages["sandbox"];
+    private LogsPage LogsView => (LogsPage)_managerPages["logs"];
+    private ListView ProcessList => ProcessView.ProcessListControl;
+    private TextBox ProcessDetails => ProcessView.ProcessDetailsControl;
+    private TextBox FilePathInput => FileView.PathInputControl;
+    private TextBlock SandboxPathText => FileView.SandboxPathTextControl;
+    private ListView FileList => FileView.FileListControl;
+    private TextBox FilePreview => FileView.FilePreviewControl;
+    private ComboBox RegistryRoot => RegistryView.RootControl;
+    private TextBox RegistryPathInput => RegistryView.PathInputControl;
+    private ListView RegistryKeys => RegistryView.KeysControl;
+    private ListView RegistryValues => RegistryView.ValuesControl;
+    private TextBlock RegistryValueHeader => RegistryView.ValueHeaderControl;
+    private ContentControl SandboxControls => SandboxView.ControlsControl;
+    private TextBox SandboxRootInput => SandboxView.RootInputControl;
+    private ListView DriveList => SandboxView.DriveListControl;
+    private ComboBox DriveLetterInput => SandboxView.DriveLetterInputControl;
+    private ListView LogsPage => LogsView.LogListControl;
     private ImaginedProcess[] _processes = [];
     private FileEntry[] _files = [];
     private string _filePath = "C:\\";
     private string _registryPath = "HKEY_CURRENT_USER";
-    private string _page = "terminal";
-    private string _state = "正在启动 shell…";
-    private string _historyDraft = "";
-    private int _historyIndex;
-    private int _ticks;
+    private string _page = "processes";
     private bool _loaded;
     private bool _refreshing;
-    private bool _stopping;
     private bool _closed;
 
     public MainPage()
     {
-        _storageAccess = new(_log);
-        HostFileSystem.GrantedAccess = _storageAccess;
+        _diskAccess = new(Path.Combine(ApplicationData.Current.LocalFolder.Path, "virtual-disks"));
+        _sandboxRoot = _diskAccess.DriveRoot('C');
+        HostFileSystem.GrantedAccess = _diskAccess;
         InitializeComponent();
+        NavigationCacheMode = Windows.UI.Xaml.Navigation.NavigationCacheMode.Required;
         _runtimeSettings = new RuntimeSettings(Path.Combine(ApplicationData.Current.LocalFolder.Path, "runtime-settings.json"), _log);
         _runtimeSettings.Load();
         _runtimeSettingsView = new RuntimeSettingsView(_runtimeSettings, _log,
             () => _drives.Append(new KeyValuePair<char, string>('C', _sandboxRoot)).ToDictionary(d => d.Key, d => d.Value),
             () => Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>().First(i => (string)i.Tag == "sandbox"));
-        RuntimeSettingsPage.Content = _runtimeSettingsView;
+        _managerPages = new()
+        {
+            ["processes"] = new ProcessesPage(),
+            ["files"] = new FilesPage(),
+            ["registry"] = new RegistryPage(),
+            ["sandbox"] = new SandboxPage(),
+            ["logs"] = new LogsPage(),
+            ["stations"] = new WindowStationsPage(),
+            ["objects"] = new ObjectsPage(),
+            ["events"] = new EtwEventsPage()
+        };
+        SandboxView.ChooseRootButtonControl.Click += OnChooseSandboxRootClicked;
+        SandboxView.AddDriveButtonControl.Click += OnAddDriveClicked;
+        SandboxView.RemoveDriveButtonControl.Click += OnRemoveDriveClicked;
+        FileView.UpButtonControl.Click += OnFileUpClicked;
+        FileView.GoButtonControl.Click += OnFileGoClicked;
+        FilePathInput.KeyDown += OnFilePathKeyDown;
+        FileList.DoubleTapped += OnFileOpened;
+        FileList.SelectionChanged += OnFileSelected;
+        RegistryView.UpButtonControl.Click += OnRegistryUpClicked;
+        RegistryView.GoButtonControl.Click += OnRegistryGoClicked;
+        RegistryRoot.SelectionChanged += OnRegistryRootChanged;
+        RegistryPathInput.KeyDown += OnRegistryPathKeyDown;
+        RegistryKeys.DoubleTapped += OnRegistryKeyOpened;
+        ProcessList.SelectionChanged += OnProcessSelected;
+        AppRuntime.NavigationRequested += Navigate;
         _timer.Tick += OnTick;
         Navigation.SelectedItem = Navigation.MenuItems[0];
         UpdateSandboxSettings();
-        try
-        {
-            File.Copy(Path.Combine(Package.Current.InstalledLocation.Path, "shell.exe"), Path.Combine(_sandboxRoot, "shell.exec"));
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine(ex.ToString());
-            //ReportError("复制 shell.exe", ex);
-        }
-        try
-        {
-            EnsureWindowSample();
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine(ex.ToString());
-            // The window sample is optional until the desktop page is opened.
-        }
     }
 
-    private void EnsureWindowSample()
+    internal async Task<RuntimeOptions> CreateDesktopOptionsAsync()
     {
-        // The package stores the native sample under the broker-safe .exec suffix (see the
-        // csproj Link); the older .exe spelling is accepted for unpackaged runs.
-        var source = Path.Combine(Package.Current.InstalledLocation.Path, "window.exec");
-        if (!HostFileSystem.FileExists(source))
-            source = Path.Combine(Package.Current.InstalledLocation.Path, "window.exe");
-        if (!HostFileSystem.FileExists(source))
-            throw new FileNotFoundException("未找到窗口示例 window.exe，请先构建 samples。", source);
-        if (!HostFileSystem.DirectoryExists(_sandboxRoot)) HostFileSystem.CreateDirectory(_sandboxRoot);
-        var target = Path.Combine(_sandboxRoot, "window.exec");
-        if (!HostFileSystem.FileExists(target) ||
-            HostFileSystem.GetInfo(source).LastWriteTimeUtc > HostFileSystem.GetInfo(target).LastWriteTimeUtc)
-            HostFileSystem.Copy(source, target, overwrite: true);
+        if (_choosingImage) throw new InvalidOperationException("请先完成磁盘镜像配置。");
+        await RestoreImagesAsync();
+        if (_closed) throw new OperationCanceledException();
+        var image = _diskAccess.GetImage('C') ?? throw new InvalidOperationException("请为 C: 选择磁盘镜像。");
+        var options = _runtimeSettings.CreateOptions(_sandboxRoot, _drives);
+        if (image.HasWindows)
+        {
+            options.WindowsInstallationRoot = _sandboxRoot;
+            var key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes(image.Identity.ToUpperInvariant())))[..16];
+            options.RegistryOverlayRoot ??= Path.Combine(AppRuntime.DiagnosticDirectory, "Windows", key, "registry");
+        }
+        return options;
     }
+
+    internal void OpenRuntimeSettings() => Navigation.SelectedItem = Navigation.SettingsItem;
 
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
-        if (_loaded) return;
+        if (_closed) return;
         _loaded = true;
         _timer.Start();
-        try { LoadSandboxSettings(); }
-        catch (Exception ex)
-        {
-            _state = "请检查沙盒设置后启动 shell";
-            ReportError("读取沙盒设置", ex);
-            StartButton.IsEnabled = true;
-            SandboxControls.IsEnabled = true;
-            UpdateStatus();
-            return;
-        }
-        await StartShellAsync();
+        UpdateStatus();
+        await RefreshPageAsync();
     }
 
-    private async Task StartShellAsync()
+    private void OnUnloaded(object sender, RoutedEventArgs args)
     {
-        if (_closed || _stopping || _choosingFolder || _session?.IsRunning == true) return;
-        StartButton.IsEnabled = false;
-        SandboxControls.IsEnabled = false;
-        SetInputEnabled(false);
-        try
-        {
-            if (_session is not null) await _session.DisposeAsync();
-            _session = null;
-            await RestoreSandboxAccessAsync();
-            if (_closed || _stopping) return;
-            _session = new ShellSession(_runtimeSettings.CreateOptions(_sandboxRoot, _drives), _log);
-            _filePath = "C:\\";
-            FilePathInput.Text = _filePath;
-            _files = [];
-            FileList.ItemsSource = null;
-            FilePreview.Text = "";
-            _state = "shell 运行中";
-            PageError.Text = "";
-            StopButton.IsEnabled = true;
-            var task = _session.RunAsync();
-            SetInputEnabled(true);
-            CommandInput.Focus(FocusState.Programmatic);
-            UpdateStatus();
-            var exit = await task;
-            DrainOutput();
-            AppendTerminal($"\n[shell 已退出，退出码 {exit.ExitCode}]\n");
-            _state = $"shell 已退出（{exit.ExitCode}）";
-        }
-        catch (Exception ex)
-        {
-            _state = "shell 启动或运行失败";
-            ReportError("shell", ex);
-            AppendTerminal($"\n[{ex.Message}]\n");
-        }
-        finally
-        {
-            if (!_closed)
-            {
-                SetInputEnabled(false);
-                StopButton.IsEnabled = false;
-                StartButton.IsEnabled = !_stopping;
-                SandboxControls.IsEnabled = !_stopping;
-                UpdateStatus();
-                await RefreshPageAsync();
-            }
-        }
-    }
-
-    public async Task StopShellAsync()
-    {
-        if (_stopping) return;
-        _stopping = true;
-        StartButton.IsEnabled = false;
-        StopButton.IsEnabled = false;
-        SandboxControls.IsEnabled = false;
-        SetInputEnabled(false);
-        try
-        {
-            if (_session is not null) await _session.StopAsync();
-        }
-        catch (Exception ex) { ReportError("停止 shell", ex); }
-        finally
-        {
-            _stopping = false;
-            StartButton.IsEnabled = !_closed;
-            SandboxControls.IsEnabled = !_closed;
-            _log.Flush();
-        }
+        _loaded = false;
+        _timer.Stop();
     }
 
     public async Task ShutdownAsync()
@@ -185,192 +136,70 @@ public sealed partial class MainPage : Page
         if (_closed) return;
         _closed = true;
         _timer.Stop();
+        AppRuntime.NavigationRequested -= Navigate;
         try
         {
-            await StopDesktopAsync();
-            if (_session is not null) await _session.DisposeAsync();
+            await AppRuntime.ShutdownAsync();
+            if (_restoreImages is not null) await _restoreImages;
         }
         catch (Exception ex) { _log.Error($"session cleanup failed: {ex}"); }
-        finally { _log.Dispose(); }
-    }
-
-    private void SetInputEnabled(bool enabled)
-    {
-        CommandInput.IsEnabled = enabled;
-        SendButton.IsEnabled = enabled;
-    }
-
-    private async void OnStartClicked(object sender, RoutedEventArgs args) => await StartShellAsync();
-    private async void OnStopClicked(object sender, RoutedEventArgs args) => await StopShellAsync();
-    private void OnClearClicked(object sender, RoutedEventArgs args) => TerminalText.Text = "";
-    private void OnSendClicked(object sender, RoutedEventArgs args) => SendCommand();
-
-    private void SyncDesktop()
-    {
-        try
-        {
-            Compositor.Sync();
-        }
-        catch (Exception ex)
-        {
-            ReportError("刷新窗口桌面", ex);
-        }
-    }
-
-    private async void OnDesktopStartClicked(object sender, RoutedEventArgs args) => await StartDesktopAsync();
-    private async void OnDesktopStopClicked(object sender, RoutedEventArgs args) => await StopDesktopAsync();
-
-    private async Task StartDesktopAsync()
-    {
-        if (_closed || _guiSession is not null) return;
-        DesktopStartButton.IsEnabled = false;
-        DesktopStopButton.IsEnabled = false;
-        DesktopStatus.Text = "正在启动窗口运行时…";
-        try
-        {
-            EnsureWindowSample();
-            var session = new GuiSession(_runtimeSettings.CreateOptions(_sandboxRoot, _drives), _log);
-            _guiSession = session;
-            // RunAsync creates the runtime/manager synchronously before it starts the guest task,
-            // so attach after this call; attaching before it would pass a null manager.
-            var task = session.RunAsync();
-            var windows = session.Windows ?? throw new InvalidOperationException("窗口管理器未创建。");
-            Compositor.Attach(windows);
-            DesktopStopButton.IsEnabled = true;
-            DesktopStatus.Text = "窗口运行时运行中 · 拖动标题栏移动窗口，点击按钮或输入键盘";
-            _log.Info("window desktop started");
-            var exit = await task;
-            DesktopStatus.Text = $"窗口进程已退出（{exit.ExitCode}）";
-        }
-        catch (Exception ex)
-        {
-            DesktopStatus.Text = "窗口启动失败";
-            ReportError("启动窗口示例", ex);
-        }
         finally
         {
-            Compositor.Attach(null);
-            if (_guiSession is not null)
+            try { _diskAccess.Dispose(); }
+            catch (Exception ex) { _log.Error($"virtual disk cleanup failed: {ex}"); }
+            finally
             {
-                try { await _guiSession.DisposeAsync(); }
-                catch (Exception ex) { _log.Error($"window session cleanup failed: {ex}"); }
-                _guiSession = null;
+                HostFileSystem.GrantedAccess = null;
+                _log.Dispose();
             }
-            DesktopStartButton.IsEnabled = !_closed;
-            DesktopStopButton.IsEnabled = false;
-        }
-    }
-
-    public async Task StopDesktopAsync()
-    {
-        var session = _guiSession;
-        if (session is null)
-        {
-            Compositor.Attach(null);
-            return;
-        }
-        DesktopStopButton.IsEnabled = false;
-        DesktopStatus.Text = "正在关闭窗口运行时…";
-        try { await session.DisposeAsync(); }
-        catch (Exception ex) { ReportError("关闭窗口示例", ex); }
-        finally { Compositor.Attach(null); }
-    }
-
-    private void SendCommand()
-    {
-        if (_session?.IsRunning != true || _stopping) return;
-        var command = CommandInput.Text;
-        if (Encoding.UTF8.GetByteCount(command) > 511)
-        {
-            PageError.Text = "命令不能超过 511 个 UTF-8 字节。";
-            return;
-        }
-        DrainOutput();
-        AppendTerminal(command + "\n");
-        _session.Send(command);
-        if (command.Length > 0 && (_history.Count == 0 || _history[^1] != command))
-        {
-            _history.Add(command);
-            if (_history.Count > 100) _history.RemoveAt(0);
-        }
-        _historyIndex = _history.Count;
-        _historyDraft = "";
-        CommandInput.Text = "";
-        CommandInput.Focus(FocusState.Programmatic);
-    }
-
-    private void OnCommandKeyDown(object sender, KeyRoutedEventArgs args)
-    {
-        if (args.Key == VirtualKey.Enter)
-        {
-            args.Handled = true;
-            SendCommand();
-        }
-        else if (args.Key is VirtualKey.Up or VirtualKey.Down)
-        {
-            args.Handled = true;
-            if (_historyIndex == _history.Count) _historyDraft = CommandInput.Text;
-            _historyIndex = Math.Clamp(_historyIndex + (args.Key == VirtualKey.Up ? -1 : 1), 0, _history.Count);
-            CommandInput.Text = _historyIndex == _history.Count ? _historyDraft : _history[_historyIndex];
-            CommandInput.SelectionStart = CommandInput.Text.Length;
-        }
-    }
-
-    private void DrainOutput()
-    {
-        var text = _session?.ReadOutput();
-        if (!string.IsNullOrEmpty(text)) AppendTerminal(text);
-    }
-
-    private void AppendTerminal(string text)
-    {
-        var follow = TerminalScroll.ScrollableHeight - TerminalScroll.VerticalOffset < 32;
-        text = TerminalText.Text + text;
-        // The sample shell emits these sequences for cls; keep partial sequences across writes.
-        var clear = text.LastIndexOf("\u001b[2J\u001b[H", StringComparison.Ordinal);
-        if (clear >= 0) text = text[(clear + 7)..];
-        if (text.Length > 100_000) text = text[^100_000..];
-        TerminalText.Text = text;
-        if (follow && _page == "terminal")
-        {
-            TerminalScroll.UpdateLayout();
-            TerminalScroll.ChangeView(null, TerminalScroll.ScrollableHeight, null, true);
         }
     }
 
     private async void OnTick(object? sender, object args)
     {
-        DrainOutput();
-        if (_page == "desktop") SyncDesktop();
-        if (++_ticks < 10) return;
-        _ticks = 0;
+        AppRuntime.DrainOutput();
         UpdateStatus();
         await RefreshPageAsync();
     }
 
     private void UpdateStatus()
     {
-        var runtime = _session?.Runtime;
+        var runtime = AppRuntime.Session?.Runtime;
         var processes = runtime?.Processes ?? [];
-        RuntimeStatus.Text = $"{_state}　·　进程 {processes.Count(p => p.ExitCode is null)}/{processes.Count}　·　托管 API {runtime?.Apis.Count ?? 0}";
+        var state = AppRuntime.IsStopping ? "正在停止会话" : AppRuntime.IsInitializing ? "正在初始化会话"
+            : AppRuntime.IsRunning ? "会话运行中" : "会话未启动";
+        SandboxControls.IsEnabled = !_choosingImage && AppRuntime.CanConfigure;
+        RuntimeStatus.Text = $"{state}　·　进程 {processes.Count(p => p.ExitCode is null)}/{processes.Count}　·　托管 API {runtime?.Apis.Count ?? 0}";
     }
 
     private async void OnNavigationChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
+        if (args.IsSettingsSelected) { SelectPage("settings"); return; }
         if (args.SelectedItem is not NavigationViewItem item) return;
-        _page = (string)item.Tag;
-        TerminalPage.Visibility = _page == "terminal" ? Visibility.Visible : Visibility.Collapsed;
-        ProcessesPage.Visibility = _page == "processes" ? Visibility.Visible : Visibility.Collapsed;
-        FilesPage.Visibility = _page == "files" ? Visibility.Visible : Visibility.Collapsed;
-        RegistryPage.Visibility = _page == "registry" ? Visibility.Visible : Visibility.Collapsed;
-        DesktopPage.Visibility = _page == "desktop" ? Visibility.Visible : Visibility.Collapsed;
-        LogsPage.Visibility = _page == "logs" ? Visibility.Visible : Visibility.Collapsed;
-        SandboxPage.Visibility = _page == "sandbox" ? Visibility.Visible : Visibility.Collapsed;
-        RuntimeSettingsPage.Visibility = _page == "settings" ? Visibility.Visible : Visibility.Collapsed;
+        if ((string)item.Tag == "desktop")
+        {
+            Navigation.SelectedItem = Navigation.MenuItems.OfType<NavigationViewItem>().First(i => (string)i.Tag == _page);
+            Frame.Navigate(typeof(VirtualWindowsSession));
+            return;
+        }
+        SelectPage((string)item.Tag);
+        if (_loaded) await RefreshPageAsync();
+    }
+
+    private void Navigate(string page)
+    {
+        if (page == "desktop") { Frame.Navigate(typeof(VirtualWindowsSession)); return; }
+        var item = Navigation.MenuItems.Concat(Navigation.MenuItems).OfType<NavigationViewItem>()
+            .FirstOrDefault(i => (string)i.Tag == page);
+        if (item is not null) Navigation.SelectedItem = item;
+    }
+
+    private void SelectPage(string page)
+    {
+        _page = page;
+        PageHost.Content = _page == "settings" ? _runtimeSettingsView : _managerPages.GetValueOrDefault(_page);
         if (_page == "settings") _runtimeSettingsView.RefreshSandbox();
         PageError.Text = "";
-        if (_page == "desktop") SyncDesktop();
-        if (_loaded) await RefreshPageAsync();
     }
 
     private async Task RefreshPageAsync()
@@ -385,6 +214,9 @@ public sealed partial class MainPage : Page
                 case "files": await RefreshFilesAsync(); break;
                 case "registry": await RefreshRegistryAsync(); break;
                 case "logs": RefreshLogs(); break;
+                case "stations": (PageHost.Content as WindowStationsPage)?.Refresh(); break;
+                case "objects": (PageHost.Content as ObjectsPage)?.Refresh(); break;
+                case "events": (PageHost.Content as EtwEventsPage)?.Refresh(); break;
             }
         }
         catch (Exception ex) { ReportError("读取运行时状态", ex); }
@@ -395,7 +227,7 @@ public sealed partial class MainPage : Page
     {
         var selected = ProcessList.SelectedIndex >= 0 && ProcessList.SelectedIndex < _processes.Length
             ? _processes[ProcessList.SelectedIndex].Id : -1;
-        _processes = _session?.Runtime?.Processes.ToArray() ?? [];
+        _processes = AppRuntime.Session?.Runtime.Processes.ToArray() ?? [];
         SetRows(ProcessList, _processes.Select(p =>
             $"{p.Id}　{Path.GetFileName(p.ImagePath)}　·　{ProcessState(p)}\n父进程 {p.ParentId?.ToString() ?? "宿主"}　线程 {p.Threads.Count}　句柄 {p.Handles.Count}"));
         ProcessList.SelectedIndex = _processes.Length == 0 ? -1
@@ -439,9 +271,16 @@ public sealed partial class MainPage : Page
 
     private async Task RefreshFilesAsync()
     {
-        var session = _session;
-        var fs = session?.Runtime?.PrimaryProcess?.FileSystem;
-        if (fs is null) return;
+        var session = AppRuntime.Session;
+        var fs = session?.System.GetShell(session.Windows.DisplayDesktop)?.FileSystem
+            ?? session?.Runtime.Processes.FirstOrDefault(p => p.ExitCode is null)?.FileSystem;
+        if (fs is null)
+        {
+            _files = [];
+            FileList.ItemsSource = null;
+            FilePreview.Text = "";
+            return;
+        }
         var path = _filePath;
         var result = await Task.Run(() =>
         {
@@ -452,10 +291,10 @@ public sealed partial class MainPage : Page
                 .OrderByDescending(f => f.IsDirectory).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase).ToArray();
             return (Files: files, Path: fs.GetFullPath(path));
         });
-        if (_closed || session != _session || path != _filePath) return;
+        if (_closed || session != AppRuntime.Session || path != _filePath) return;
         _files = result.Files;
         _filePath = result.Path;
-        SandboxPathText.Text = string.Join("　·　", fs.Drives.Select(d => $"{d.RootPath} → {d.HostDirectory}"));
+        SandboxPathText.Text = string.Join("　·　", fs.Drives.Select(d => $"{d.RootPath} → {_diskAccess.GetImage(d.RootPath[0])?.Name ?? d.HostDirectory}"));
         if (FilePathInput.FocusState != FocusState.Keyboard) FilePathInput.Text = _filePath;
         SetRows(FileList, _files.Select(f => $"{(f.IsDirectory ? "[目录]" : "[文件]")} {f.Name}\n{(f.IsDirectory ? "" : f.Length.ToString("N0") + " B　")}{f.Modified:yyyy-MM-dd HH:mm:ss}"));
         PageError.Text = "";
@@ -523,13 +362,16 @@ public sealed partial class MainPage : Page
 
     private async Task RefreshRegistryAsync()
     {
-        var runtime = _session?.Runtime;
-        if (runtime is null) return;
+        var runtime = AppRuntime.Session?.Runtime;
+        if (runtime?.Options.SandboxRoot is not { } root)
+        {
+            RegistryKeys.ItemsSource = null;
+            RegistryValues.ItemsSource = null;
+            return;
+        }
         var path = _registryPath;
-        var root = runtime.PrimaryProcess?.FileSystem.Root;
-        if (root is null) return;
         var key = await Task.Run(() => ImaginedRegistry.GetSnapshot(runtime, root, path));
-        if (_closed || runtime != _session?.Runtime || path != _registryPath) return;
+        if (_closed || runtime != AppRuntime.Session?.Runtime || path != _registryPath) return;
         if (key is null) throw new DirectoryNotFoundException($"注册表项不存在：{path}");
         SetRows(RegistryKeys, key.SubKeys);
         SetRows(RegistryValues, key.Values.Select(v =>
@@ -605,7 +447,7 @@ public sealed partial class MainPage : Page
 
     private void RefreshLogs()
     {
-        SetRows(LogsPage, (_session?.Runtime?.Trace.Snapshot() ?? []).Concat(_log.Snapshot())
+        SetRows(LogsPage, (AppRuntime.Session?.Runtime.Trace.Snapshot() ?? []).Concat(AppRuntime.Log.Snapshot()).Concat(_log.Snapshot())
             .OrderBy(e => e.Timestamp).TakeLast(300)
             .Select(e => $"{e.Timestamp:HH:mm:ss.fff} [{e.Kind}] p{e.ProcessId}:t{e.ThreadId} {e.Message}"));
     }

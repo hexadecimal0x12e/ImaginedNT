@@ -15,13 +15,13 @@
             </TitleBar.IconSource>
             <TitleBar.Content>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
-                    <Button x:Name="MoreOptionFlyoutButton" ToolTipService.ToolTip="窗口站配置">
+                    <Button x:Name="MoreOptionFlyoutButton" ToolTipService.ToolTip="高级选项">
                         <Button.Content>
                             <FontIcon Glyph="&#xE712;" />
                         </Button.Content>
                         <Button.Flyout>
                             <Flyout>
-                                <StackPanel Orientation="Vertical"  Spacing="8">
+                                <StackPanel Orientation="Vertical" Spacing="8">
                                     <TextBlock x:Name="SessionStatus" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="4,0" />
                                     <TextBlock x:Name="DesktopTitle" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"  Margin="4,0" />
                                     <ComboBox x:Name="SessionSelector" MinWidth="180" PlaceholderText="正在初始化会话…" SelectionChanged="OnSessionSelected" />
@@ -64,11 +64,27 @@
                                             </Flyout>
                                         </Button.Flyout>
                                     </Button>
+                                    <Button Content="电源选项">
+                                        <Button.Flyout>
+                                            <MenuFlyout>
+                                                <MenuFlyoutItem Text="启动会话" x:Name="StartSessionItem" Language="zh-CN" FontFamily="Microsoft YaHei UI" Click="StartSession" >
+                                                    <MenuFlyoutItem.Icon>
+                                                        <FontIcon Glyph="&#xE768;"/>
+                                                    </MenuFlyoutItem.Icon>
+                                                </MenuFlyoutItem>
+                                                <MenuFlyoutItem Text="停止会话"  x:Name="ShutdownSessionItem" Language="zh-CN" FontFamily="Microsoft YaHei UI" Click="ShutdownSession" >
+                                                    <MenuFlyoutItem.Icon>
+                                                        <FontIcon Glyph="&#xE7E8;"/>
+                                                    </MenuFlyoutItem.Icon>
+                                                </MenuFlyoutItem>
+                                            </MenuFlyout>
+                                        </Button.Flyout>
+                                    </Button>
                                 </StackPanel>
                             </Flyout>
                         </Button.Flyout>
                     </Button>
-                    <Button Click="OnRuntimeOptions" ToolTipService.ToolTip="打开运行时管理和设置页">
+                    <Button x:Name="RuntimeOptionsButton" IsEnabled="False" Click="OnRuntimeOptions" ToolTipService.ToolTip="打开运行时管理和设置页">
                         <Button.Content>
                             <FontIcon Glyph="&#xE713;" />
                         </Button.Content>
@@ -93,55 +109,24 @@
             <controls:DwmCompositor x:Name="Compositor" Visibility="Collapsed" />
             <Border x:Name="BootAnimationPanel" Visibility="Visible" Background="#FF000000" >
                 <Grid>
-                        <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="28*" />
-                                <RowDefinition Height="20*" />
-                                <RowDefinition Height="20*" />
-                                <RowDefinition Height="20*" />
-                                <RowDefinition Height="12*" />
-                            </Grid.RowDefinitions>
-                            <Image Grid.Row="1" Source="/Assets/logo.png" Width="76" Height="76"
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="28*" />
+                            <RowDefinition Height="20*" />
+                            <RowDefinition Height="20*" />
+                            <RowDefinition Height="20*" />
+                            <RowDefinition Height="12*" />
+                        </Grid.RowDefinitions>
+                        <Image Grid.Row="1" Source="/Assets/logo.png" Width="76" Height="76"
                                HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" />
-                            <ProgressRing x:Name="BootProgressRing" Grid.Row="3" Width="24" Height="24" Foreground="White"
+                        <ProgressRing x:Name="BootProgressRing" Grid.Row="3" Width="24" Height="24" Foreground="White"
                                       HorizontalAlignment="Center" VerticalAlignment="Center" IsActive="False" />
-                            <TextBlock x:Name="BootMessageTextBlock" Grid.Row="4" Text="" FontSize="14" Foreground="#FFF2F2F2"
+                        <TextBlock x:Name="BootMessageTextBlock" Grid.Row="4" Text="运行时初始化中" FontSize="14" Foreground="#FFF2F2F2"
                                    HorizontalAlignment="Center" VerticalAlignment="Top" HorizontalTextAlignment="Center"
                                    TextWrapping="Wrap" MaxWidth="420" />
-                        </Grid>
+                    </Grid>
                 </Grid>
             </Border>
         </Grid>
     </Grid>
-    <!--
-<Button>
-    <Button.Content>
-        <FontIcon Glyph="&#xE7E8;" />
-    </Button.Content>
-    <Button.Flyout>
-        <MenuFlyout>
-            <MenuFlyoutItem Text="启动会话" x:Name="StartSessionItem" Language="zh-CN" FontFamily="Microsoft YaHei UI" Click="StartSession" >
-                <MenuFlyoutItem.Icon>
-                    <FontIcon Glyph="&#xE768;"/>
-                </MenuFlyoutItem.Icon>
-            </MenuFlyoutItem>
-            <MenuFlyoutItem Text="停止会话"  x:Name="ShutdownSessionItem" Language="zh-CN" FontFamily="Microsoft YaHei UI" Click="ShutdownSession" >
-                <MenuFlyoutItem.Icon>
-                    <FontIcon Glyph="&#xE7E8;"/>
-                </MenuFlyoutItem.Icon>
-            </MenuFlyoutItem>
-            <MenuFlyoutItem Text="重启会话"  x:Name="RestartSessionItem" Language="zh-CN" FontFamily="Microsoft YaHei UI" Click="RestartSession" >
-                <MenuFlyoutItem.Icon>
-                    <FontIcon Glyph="&#xE72C;"/>
-                </MenuFlyoutItem.Icon>
-            </MenuFlyoutItem>
-            <MenuFlyoutItem Text="结束运行时"  x:Name="ShutdownAndExitSessionItem" Language="zh-CN" FontFamily="Microsoft YaHei UI" Click="ShutdownAndExitSession" >
-                <MenuFlyoutItem.Icon>
-                    <FontIcon Glyph="&#xE71A;"/>
-                </MenuFlyoutItem.Icon>
-            </MenuFlyoutItem>
-        </MenuFlyout>
-    </Button.Flyout>
-</Button>
-    -->
 </Window>

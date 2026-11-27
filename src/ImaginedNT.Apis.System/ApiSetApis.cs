@@ -75,13 +75,14 @@ internal static class ApiSetApis
             if (bufferPointer != IntPtr.Zero) Marshal.FreeHGlobal(bufferPointer);
         }
 
-        // The simulated Windows is the thing the guest must see.  The session *user token* API set is
-        // the one logoncontroller needs and it never ships as a real module, so do not let a host
-        // schema gap hide it; every other name keeps the host's answer.
+        // Managed API sets remain available even when absent from the host schema.
         var present = hostStatus >= 0 && hostPresent != 0;
-        if (!present && name.StartsWith("ext-ms-win-session-usertoken-", StringComparison.OrdinalIgnoreCase))
+        if (!present && (name.StartsWith("ext-ms-win-session-usertoken-", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("ext-ms-win-core-stateseparationext-l1-1-0", StringComparison.OrdinalIgnoreCase)))
             present = true;
-        if (presentAddress != 0) c.Write(presentAddress, present ? 1UL : 0UL);
+        if (name.Equals("ext-ms-win-core-winrt-remote-l1-1-0", StringComparison.OrdinalIgnoreCase))
+            present = false;
+        if (presentAddress != 0) c.Write(presentAddress, present ? (byte)1 : (byte)0);
 
         c.Runtime.Trace.Info($"ApiSetQueryApiSetPresence: api-set='{name}' -> hostStatus=0x{hostStatus:X8}, " +
             $"hostPresent={hostPresent}, answered={present}", c.Process.Id, c.Thread.Id);

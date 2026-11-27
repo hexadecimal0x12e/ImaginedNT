@@ -5,13 +5,16 @@ using System.Text.Json;
 using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Runtime;
-#if FULL_TRUST_APP
 using CommunityToolkit.WinUI.Controls;
+#if FULL_TRUST_APP
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
 #else
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
+using Windows.UI.Xaml.Media.Imaging;
+using ImageIcon = Microsoft.UI.Xaml.Controls.ImageIcon;
 #endif
 
 namespace ImaginedNT.AppShared.Views;
@@ -45,7 +48,7 @@ internal sealed class RuntimeSettingsView : UserControl
 #else
         Content = new ScrollViewer { Content = _panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
 #endif
-        _panel.Children.Add(new TextBlock { Text = "保存后在下次启动 shell 或窗口程序时生效。", TextWrapping = TextWrapping.Wrap });
+        _panel.Children.Add(new TextBlock { Text = "保存后在下次启动会话时生效。", TextWrapping = TextWrapping.Wrap });
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var save = new Button { Content = "保存设置" };
         save.Click += (_, _) => Save();
@@ -121,7 +124,7 @@ internal sealed class RuntimeSettingsView : UserControl
             {
                 Header = $"ImaginedNT {edition} Edition",
                 Description = $"{config} build, {commit}",
-                HeaderIcon = new ImageIcon { Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/logo.png")) },
+                HeaderIcon = new ImageIcon { Source = new BitmapImage(new Uri("ms-appx:///Assets/logo.png")) },
                 Content = new TextBlock { Text = version?.ToString() ?? "unknown" },
                 Items =
                 {

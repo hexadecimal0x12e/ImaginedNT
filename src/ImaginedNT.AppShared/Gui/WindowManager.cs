@@ -583,7 +583,7 @@ public sealed class WindowManager : IDisposable
             if (!_windows.TryGetValue(handle, out var window)) return false;
             window.Style = style;
             window.Visible = (style & Win32.WS_VISIBLE) != 0;
-            window.Enabled = (style & Win32.WS_DISABLED) == 0;
+            window.Enabled = window.Enabled && (style & Win32.WS_DISABLED) == 0;
             BumpVersionLocked();
             return true;
         }

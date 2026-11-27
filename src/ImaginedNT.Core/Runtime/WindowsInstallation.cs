@@ -44,9 +44,10 @@ internal sealed class WindowsInstallation
     private string? FindCommonControlsV6()
     {
         var store = Path.Combine(Root, "Windows", "WinSxS");
-        if (!Directory.Exists(store)) return null;
+        if (!HostFileSystem.DirectoryExists(store)) return null;
 
-        return Directory.EnumerateDirectories(store, "amd64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_*")
+        return HostFileSystem.GetFileSystemEntries(store, "amd64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_*")
+            .Where(HostFileSystem.DirectoryExists)
             .Select(directory => (Path: Path.Combine(directory, "comctl32.dll"),
                 Version: Version.TryParse(Path.GetFileName(directory).Split('_')[3], out var version) ? version : null))
             .Where(candidate => candidate.Version is not null && HostFileSystem.FileExists(candidate.Path))

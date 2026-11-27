@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Nt;
+using ImaginedNT.Core.Pe;
 using static ImaginedNT.Apis.ApiHelpers;
 
 namespace ImaginedNT.Core.Runtime;
@@ -18,6 +19,8 @@ public static class VersionApis
         if (handle != 0 && !c.Memory.IsWritable(handle, 4)) return BoolResult(c, false, 998);
         c.WriteUInt32IfNotNull(handle, 0);
         if (ResolvePath(c, c.Arg(extended ? 1 : 0)) is not { } path) return 0;
+        if (HostFileSystem.GrantedAccess?.CanAccess(path) == true)
+            return (ulong)(ReadGuestVersion(c, path)?.Length ?? 0);
         var result = extended ? HostGetSizeEx(c.Arg32(0), path, 0) : HostGetSize(path, 0);
         if (result == 0) c.SetLastError(Marshal.GetLastWin32Error());
         return result;
@@ -35,6 +38,12 @@ public static class VersionApis
         var buffer = c.Arg(index + 3);
         if (buffer == 0 || !c.Memory.IsWritable(buffer, length)) return BoolResult(c, false, 998);
         if (ResolvePath(c, c.Arg(index)) is not { } path) return 0;
+        if (HostFileSystem.GrantedAccess?.CanAccess(path) == true)
+        {
+            if (ReadGuestVersion(c, path) is not { } data) return 0;
+            c.WriteBytes(buffer, data.AsSpan(0, (int)Math.Min(length, (uint)data.Length)));
+            return 1;
+        }
         var result = extended
             ? HostGetInfoEx(c.Arg32(0), path, c.Arg32(index + 1), length, (nint)buffer)
             : HostGetInfo(path, c.Arg32(index + 1), length, (nint)buffer);
@@ -65,6 +74,22 @@ public static class VersionApis
             c.Write(c.Arg(3), size);
             return 1;
         }
+    }
+
+    private static byte[]? ReadGuestVersion(ApiCallContext c, string path)
+    {
+        const int resourceDataNotFound = 1812;
+        try
+        {
+            var data = PeVersionResource.Read(PeImage.Load(path));
+            if (data is null) c.SetLastError(resourceDataNotFound);
+            return data;
+        }
+        catch (FileNotFoundException) { c.SetLastError(Win32Error.FileNotFound); }
+        catch (DirectoryNotFoundException) { c.SetLastError(Win32Error.PathNotFound); }
+        catch (UnauthorizedAccessException) { c.SetLastError(Win32Error.AccessDenied); }
+        catch (BadImageFormatException) { c.SetLastError(Win32Error.BadExeFormat); }
+        return null;
     }
 
     private static string? ResolvePath(ApiCallContext c, ulong address)

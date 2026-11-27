@@ -86,8 +86,8 @@ public static class SystemApis
             var root = c.Runtime.Options.WindowsInstallationRoot ?? c.Runtime.Options.SandboxRoot;
             var dllPath = root is null ? null : Path.Combine(root, "Windows", "System32", "netlogon.dll");
             c.Runtime.Trace.Info($"direct Netlogon host: root='{root ?? "<null>"}', path='{dllPath ?? "<null>"}', " +
-                $"exists={(dllPath is not null && File.Exists(dllPath))}", c.Process.Id, c.Thread.Id);
-            if (dllPath is not null && File.Exists(dllPath))
+                $"exists={(dllPath is not null && HostFileSystem.FileExists(dllPath))}", c.Process.Id, c.Thread.Id);
+            if (dllPath is not null && HostFileSystem.FileExists(dllPath))
             {
                 try
                 {
@@ -1036,9 +1036,6 @@ public static class SystemApis
         return address;
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, nint> ResourceModules =
-        new(StringComparer.OrdinalIgnoreCase);
-
     /// <summary>
     /// Guest-mapped modules are not visible to the host loader, so a native FormatMessageW called
     /// by guest code with FORMAT_MESSAGE_FROM_HMODULE (or lpSource == 0, meaning "the calling
@@ -1061,17 +1058,23 @@ public static class SystemApis
             var path = source == 0
                 ? FindCallerModulePath(ctx)
                 : ctx.Process.FindModule(source)?.Image.Path;
-            nint module = 0;
-            if (path is not null && !ResourceModules.TryGetValue(path, out module))
-                module = LoadResourceModule(path);
-            if (path is not null && module != 0)
+            if (path is not null)
             {
+                var module = LoadResourceModule(ctx, path);
+                if (module == 0) return 0;
                 var result = NativeFormatMessageW(flags, module, messageId, languageId, (nint)(long)buffer, size, (nint)(long)arguments);
-                if (result != 0 || MarshalGetLastError() != 1511 /* MUI message not found: retry without MUI */)
-                    return result;
+                if (result == 0) ctx.SetLastError(MarshalGetLastError());
+                return result;
+            }
+            if (source == 0)
+            {
+                ctx.SetLastError(Win32Error.InvalidHandle);
+                return 0;
             }
         }
-        return NativeFormatMessageW(flags, (nint)(long)source, messageId, languageId, (nint)(long)buffer, size, (nint)(long)arguments);
+        var formatted = NativeFormatMessageW(flags, (nint)(long)source, messageId, languageId, (nint)(long)buffer, size, (nint)(long)arguments);
+        if (formatted == 0) ctx.SetLastError(MarshalGetLastError());
+        return formatted;
     }
 
     private static string? FindCallerModulePath(ApiCallContext ctx)
@@ -1081,11 +1084,10 @@ public static class SystemApis
         return ctx.Process.Image?.Image.Path;
     }
 
-    private static nint LoadResourceModule(string path)
+    private static nint LoadResourceModule(ApiCallContext ctx, string path)
     {
-        if (ResourceModules.TryGetValue(path, out var cached)) return cached;
-        var handle = NativeLoadLibraryExW(path, 0, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
-        if (handle != 0) ResourceModules.TryAdd(path, handle);
+        var handle = ctx.Runtime.ResourceModules.Load(path, out var error);
+        if (handle == 0) ctx.SetLastError(error);
         return handle;
     }
 
@@ -1093,9 +1095,11 @@ public static class SystemApis
         "kernel32!LoadStringW", "api-ms-win-core-libraryloader-l1-2-0!LoadStringW")]
     private static ulong LoadStringW(ApiCallContext ctx)
     {
-        var mapped = ctx.Arg(0) == 0 ? ctx.Process.Image : ctx.Process.FindModule(ctx.Arg(0));
-        var module = mapped?.Image.Path is { } path ? LoadResourceModule(path) : (nint)(long)ctx.Arg(0);
-        return (uint)NativeLoadStringW(module, ctx.Arg32(1), (nint)(long)ctx.Arg(2), ctx.ArgInt32(3));
+        var module = ResourceModuleFor(ctx, ctx.Arg(0));
+        if (module == 0) return 0;
+        var result = NativeLoadStringW(module, ctx.Arg32(1), (nint)(long)ctx.Arg(2), ctx.ArgInt32(3));
+        if (result == 0) ctx.SetLastError(MarshalGetLastError());
+        return (uint)result;
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "LoadStringW", SetLastError = true)]
@@ -1110,27 +1114,53 @@ public static class SystemApis
     private static nint ResourceModuleFor(ApiCallContext ctx, ulong handle)
     {
         var mapped = handle == 0 ? ctx.Process.Image : ctx.Process.FindModule(handle);
-        return mapped?.Image.Path is { } path ? LoadResourceModule(path) : (nint)(long)handle;
+        if (mapped?.Image.Path is { } path) return LoadResourceModule(ctx, path);
+        if (handle == 0) ctx.SetLastError(Win32Error.InvalidHandle);
+        return (nint)(long)handle;
     }
 
     [VirtualApi("kernel32.dll", "FindResourceExW", ApiCategory.Library)]
-    private static ulong FindResourceExW(ApiCallContext ctx) => (ulong)(long)NativeFindResourceExW(
-        ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1), (nint)(long)ctx.Arg(2), (ushort)ctx.Arg32(3));
+    private static ulong FindResourceExW(ApiCallContext ctx)
+    {
+        var module = ResourceModuleFor(ctx, ctx.Arg(0));
+        if (module == 0) return 0;
+        var result = NativeFindResourceExW(module, (nint)(long)ctx.Arg(1), (nint)(long)ctx.Arg(2), (ushort)ctx.Arg32(3));
+        if (result == 0) ctx.SetLastError(MarshalGetLastError());
+        return (ulong)(long)result;
+    }
 
     [VirtualApi("kernel32.dll", "FindResourceW", ApiCategory.Library)]
-    private static ulong FindResourceW(ApiCallContext ctx) => (ulong)(long)NativeFindResourceW(
-        ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1), (nint)(long)ctx.Arg(2));
+    private static ulong FindResourceW(ApiCallContext ctx)
+    {
+        var module = ResourceModuleFor(ctx, ctx.Arg(0));
+        if (module == 0) return 0;
+        var result = NativeFindResourceW(module, (nint)(long)ctx.Arg(1), (nint)(long)ctx.Arg(2));
+        if (result == 0) ctx.SetLastError(MarshalGetLastError());
+        return (ulong)(long)result;
+    }
 
     [VirtualApi("kernel32.dll", "LoadResource", ApiCategory.Library)]
-    private static ulong LoadResource(ApiCallContext ctx) =>
-        (ulong)(long)NativeLoadResource(ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1));
+    private static ulong LoadResource(ApiCallContext ctx)
+    {
+        var module = ResourceModuleFor(ctx, ctx.Arg(0));
+        if (module == 0) return 0;
+        var result = NativeLoadResource(module, (nint)(long)ctx.Arg(1));
+        if (result == 0) ctx.SetLastError(MarshalGetLastError());
+        return (ulong)(long)result;
+    }
 
     [VirtualApi("kernel32.dll", "LockResource", ApiCategory.Library)]
     private static ulong LockResource(ApiCallContext ctx) => (ulong)(long)NativeLockResource((nint)(long)ctx.Arg(0));
 
     [VirtualApi("kernel32.dll", "SizeofResource", ApiCategory.Library)]
-    private static ulong SizeofResource(ApiCallContext ctx) =>
-        NativeSizeofResource(ResourceModuleFor(ctx, ctx.Arg(0)), (nint)(long)ctx.Arg(1));
+    private static ulong SizeofResource(ApiCallContext ctx)
+    {
+        var module = ResourceModuleFor(ctx, ctx.Arg(0));
+        if (module == 0) return 0;
+        var result = NativeSizeofResource(module, (nint)(long)ctx.Arg(1));
+        if (result == 0) ctx.SetLastError(MarshalGetLastError());
+        return result;
+    }
 
     [VirtualApi("kernel32.dll", "FreeResource", ApiCategory.Library)]
     private static ulong FreeResource(ApiCallContext ctx) => 0;
@@ -1159,10 +1189,6 @@ public static class SystemApis
         CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
     private static extern uint NativeFormatMessageW(uint flags, nint source, uint messageId, uint languageId,
         nint buffer, uint size, nint arguments);
-
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "LoadLibraryExW",
-        CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
-    private static extern nint NativeLoadLibraryExW(string path, nint file, uint flags);
 
     [VirtualApi("kernel32.dll", "GetModuleFileNameW", ApiCategory.Library)]
     private static ulong GetModuleFileNameW(ApiCallContext ctx)
@@ -1217,7 +1243,7 @@ public static class SystemApis
         if ((flags & 0x62) != 0)
         {
             var path = ResolveManagedLibraryPath(ctx, name);
-            if (path is not null) return (ulong)LoadResourceModule(path);
+            if (path is not null) return (ulong)LoadResourceModule(ctx, path);
             ctx.SetLastError(126);
             return 0;
         }

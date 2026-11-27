@@ -9,7 +9,7 @@ namespace ImaginedNT.Core.Runtime;
 /// <summary>
 /// Guest SAMLIB calls backed by the runtime's local account database.
 /// </summary>
-public static class SamLibApis
+public static partial class SamLibApis
 {
     private const uint StatusNoSuchUser = 0xC0000064;
     private const uint StatusInvalidInfoClass = 0xC0000003;
@@ -18,13 +18,14 @@ public static class SamLibApis
     {
         Server,
         Domain,
-        User
+        User,
+        Alias
     }
 
     private sealed class State
     {
         public long NextHandle = 0x5A4D0000;
-        public Dictionary<ulong, (Kind Kind, int ProcessId, string User)> Handles { get; } = new();
+        public Dictionary<ulong, (Kind Kind, int ProcessId, string User, uint Access)> Handles { get; } = new();
         public HashSet<(int ProcessId, ulong Address)> Allocations { get; } = new();
     }
 
@@ -32,13 +33,13 @@ public static class SamLibApis
 
     private static State StateFor(ApiCallContext c) => States.GetValue(c.Runtime, _ => new State());
 
-    private static ulong NewHandle(ApiCallContext c, Kind kind, string user = "")
+    private static ulong NewHandle(ApiCallContext c, Kind kind, string user = "", uint access = uint.MaxValue)
     {
         var state = StateFor(c);
         lock (state)
         {
             var handle = unchecked((ulong)state.NextHandle++);
-            state.Handles[handle] = (kind, c.Process.Id, user);
+            state.Handles[handle] = (kind, c.Process.Id, user, access);
             return handle;
         }
     }

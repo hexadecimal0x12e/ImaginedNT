@@ -14,10 +14,13 @@
 		<EnableMsixTooling>true</EnableMsixTooling>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<DefineConstants>$(DefineConstants);FULL_TRUST_APP</DefineConstants>
+		<DefineConstants>$(DefineConstants);FULL_TRUST_APP;DISABLE_XAML_GENERATED_MAIN</DefineConstants>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<CETCompat>false</CETCompat>
 		<Publisher>hexadecimal0x12e</Publisher>
+		<!--These option will allow us manually initialize the Windows App SDK, allow run either in packaged or unpackaged mode.-->
+		<WindowsAppSdkBootstrapInitialize>false</WindowsAppSdkBootstrapInitialize>
+		<WindowsAppSdkDeploymentManagerInitialize>false</WindowsAppSdkDeploymentManagerInitialize>
 	</PropertyGroup>
 	<ItemGroup>
 		<None Remove="MockWindows\VirtualWindowsSession.xaml" />
@@ -63,7 +66,7 @@
 	<ItemGroup>
 		<PackageReference Include="CommunityToolkit.WinUI.Controls.SettingsControls" Version="8.2.251219" />
 		<PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="*" />
-		<PackageReference Include="Microsoft.WindowsAppSDK" Version="*" />
+		<PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
 		<PackageReference Include="Microsoft.Windows.SDK.BuildTools.WinApp" Version="*" />
 	</ItemGroup>
 

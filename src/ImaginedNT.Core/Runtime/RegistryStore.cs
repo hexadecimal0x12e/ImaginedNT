@@ -101,11 +101,7 @@ internal sealed class RegistryStore
         var terminalServer = Find(Root(0x80000002), @"SYSTEM\CurrentControlSet\Control\Terminal Server");
         if (terminalServer is null) return;
         if (!terminalServer.Values.ContainsKey("TSAdvertise"))
-            terminalServer.Values["TSAdvertise"] = new RegistryValueData
-            {
-                Type = 4,
-                Data = BitConverter.GetBytes(0u)
-            };
+            SetValue(terminalServer, "TSAdvertise", 4, BitConverter.GetBytes(0u));
     }
 
 
@@ -216,7 +212,7 @@ internal sealed class RegistryStore
     {
         if (!_mounts.TryGetValue(key, out var mount)) return 87;
         if (key.Hive.OpenKeys != 0) return 170; // ERROR_BUSY
-        if (key.SubKeys.Values.Any(c => ContainsMount(c, key.Hive))) return 170;
+        if (key.LoadedSubKeys.Any(c => ContainsMount(c, key.Hive))) return 170;
         mount.Parent.SubKeys.Remove(mount.Name);
         _mounts.Remove(key);
         _hives.Remove(key.Hive.FilePath);
@@ -376,11 +372,11 @@ internal sealed class RegistryStore
     private static void MarkDeleted(RegistryKeyData key)
     {
         key.Deleted = true;
-        foreach (var child in key.SubKeys.Values) MarkDeleted(child);
+        foreach (var child in key.LoadedSubKeys) MarkDeleted(child);
     }
 
     private static bool ContainsMount(RegistryKeyData key, RegistryHiveFile hive) =>
-        key.Hive != hive || key.SubKeys.Values.Any(c => ContainsMount(c, hive));
+        key.Hive != hive || key.LoadedSubKeys.Any(c => ContainsMount(c, hive));
 
     private void Change(RegistryKeyData key, Action apply, Action undo, uint filter = 4, bool persist = true)
     {
@@ -388,7 +384,7 @@ internal sealed class RegistryStore
         var time = key.LastWriteTime;
         apply();
         key.LastWriteTime = DateTime.UtcNow.ToFileTimeUtc();
-        try { if (persist && !key.Volatile) key.Hive.Save(); }
+        try { if (persist && !key.Volatile) key.Hive.Save(key); }
         catch
         {
             undo();
@@ -413,8 +409,26 @@ internal sealed class RegistryKeyData(RegistryHiveFile hive)
     internal ushort Flags { get; set; }
     public string ClassName { get; set; } = "";
     public long LastWriteTime { get; set; } = DateTime.UtcNow.ToFileTimeUtc();
-    public Dictionary<string, RegistryKeyData> SubKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    public Dictionary<string, RegistryValueData> Values { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    internal int SecurityCellOffset { get; set; } = -1;
+    internal byte[]? OriginalSecurityDescriptor { get; set; }
+    internal int CellOffset { get; set; } = -1;
+    internal string Name { get; set; } = "";
+    internal int ParentOffset { get; set; } = -1;
+    internal Func<Dictionary<string, RegistryKeyData>>? LoadSubKeys { get; set; }
+    internal Func<Dictionary<string, RegistryValueData>>? LoadValues { get; set; }
+    private Dictionary<string, RegistryKeyData>? _subKeys;
+    private Dictionary<string, RegistryValueData>? _values;
+    internal IEnumerable<RegistryKeyData> LoadedSubKeys => _subKeys?.Values ?? Enumerable.Empty<RegistryKeyData>();
+    public Dictionary<string, RegistryKeyData> SubKeys
+    {
+        get => _subKeys ??= LoadSubKeys?.Invoke() ?? new(StringComparer.OrdinalIgnoreCase);
+        set => _subKeys = value;
+    }
+    public Dictionary<string, RegistryValueData> Values
+    {
+        get => _values ??= LoadValues?.Invoke() ?? new(StringComparer.OrdinalIgnoreCase);
+        set => _values = value;
+    }
     public bool Deleted { get; set; }
 }
 
@@ -422,5 +436,11 @@ internal sealed class RegistryValueData
 {
     public RegistryValueData() { }
     public uint Type { get; set; }
-    public byte[] Data { get; set; } = [];
+    internal Func<byte[]>? LoadData { get; init; }
+    private byte[]? _data;
+    public byte[] Data
+    {
+        get => _data ??= LoadData?.Invoke() ?? [];
+        set => _data = value;
+    }
 }

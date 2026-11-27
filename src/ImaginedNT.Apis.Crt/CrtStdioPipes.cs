@@ -35,6 +35,7 @@ internal sealed partial class CrtStdioState
         if (status != NtStatus.Success) return Error(ctx, name, FileErrno(status));
         status = ctx.Process.FileSystem.TryMapPath(shell, ctx.Process.CurrentDirectory, FileOperation.Read, out var image);
         if (status != NtStatus.Success) return Error(ctx, name, FileErrno(status));
+        if (!HostFileSystem.FileExists(image)) return Error(ctx, name, 2);
         var fds = stackalloc int[2];
         var flags = mode.Contains('b') ? 0x8000 : 0x4000;
         if ((int)Native.Call("_pipe", [(ulong)fds, 4096, (ulong)flags]) != 0) return 0;
@@ -58,7 +59,6 @@ internal sealed partial class CrtStdioState
             var pipeHandle = ctx.Handles.Create(file);
             try
             {
-                if (!File.Exists(image)) image = Path.Combine(Environment.SystemDirectory, "cmd.exe");
                 child = ctx.Runtime.CreateProcess(new ProcessCreateOptions
                 {
                     ImagePath = image,

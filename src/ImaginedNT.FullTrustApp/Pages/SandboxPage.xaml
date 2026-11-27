@@ -10,7 +10,8 @@
             <Grid>
                 <StackPanel Spacing="4" HorizontalAlignment="Stretch">
                     <TextBlock Text="停止来宾后修改配置，重新启动时生效。" TextWrapping="Wrap" Margin="0,0,0,12" />
-                    <controls:SettingsExpander Header="沙盒根（C:）" IsExpanded="True">
+                    <controls:SettingsExpander Header="沙盒根
+                                               （C:）" IsExpanded="True">
                         <controls:SettingsExpander.HeaderIcon>
                             <SymbolIcon Symbol="Folder" />
                         </controls:SettingsExpander.HeaderIcon>

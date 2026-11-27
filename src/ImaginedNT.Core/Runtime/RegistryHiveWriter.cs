@@ -1,31 +1,54 @@
 using System.Text;
+using ImaginedNT.Core.Io;
 
 namespace ImaginedNT.Core.Runtime;
 
-// Registry exposes parsing and skeleton export, but no general key/value writer.
+// Existing cells stay at their offsets; changed records are committed through a temporary file.
 internal sealed class RegistryHiveWriter
 {
-    private readonly MemoryStream _stream = new();
+    private readonly Stream _stream;
+    internal Dictionary<RegistryKeyData, (int Offset, int Parent, string Name)> WrittenKeys { get; } = new();
     private readonly BinaryWriter _writer;
+    internal Dictionary<RegistryKeyData, int> WrittenSecurity { get; } = new();
     private readonly Dictionary<string, (int Offset, int References)> _security = new();
     private long _binEnd = 4096;
+    private int _minorVersion = 5;
     // SYSTEM owns new keys; the default DACL grants Everyone KEY_ALL_ACCESS.
     private static readonly byte[] DefaultSecurity = Convert.FromHexString(
         "010004801400000020000000000000002C000000" +
         "010100000000000512000000010100000000000512000000" +
         "02001C0001000000000014003F000F00010100000000000100000000");
 
-    internal RegistryHiveWriter()
+    internal RegistryHiveWriter(Stream stream)
     {
+        _stream = stream;
         _writer = new(_stream, Encoding.Unicode, leaveOpen: true);
         _stream.SetLength(4096);
     }
 
-    internal byte[] Write(RegistryHiveFile hive, uint sequence)
+    internal void Write(RegistryHiveFile hive, uint sequence, IEnumerable<RegistryKeyData> changes)
     {
         try
         {
-            var root = WriteKey(hive.Root, hive.RootName, -1, 0);
+            if (hive.SourcePath is { } source)
+            {
+                using var input = HostFileSystem.OpenRead(source);
+                input.Position = 24;
+                Span<byte> version = stackalloc byte[4];
+                input.ReadExactly(version);
+                _minorVersion = BitConverter.ToInt32(version);
+                input.Position = 0;
+                _stream.Position = 0;
+                input.CopyTo(_stream);
+                if ((_stream.Length & 4095) != 0) throw new InvalidDataException("Invalid hive length");
+                _binEnd = _stream.Length;
+            }
+            var root = hive.Root.CellOffset;
+            if (root < 0) root = WriteKey(hive.Root, hive.RootName, -1, 0);
+            else
+                foreach (var key in changes)
+                    if (key.CellOffset >= 0 && !WrittenKeys.ContainsKey(key))
+                        WriteKey(key, key.Name, key.ParentOffset, 0);
             FinishBin();
             var security = _security.Values.ToArray();
             for (var i = 0; i < security.Length; i++)
@@ -35,6 +58,22 @@ internal sealed class RegistryHiveWriter
                 _writer.Write(security[(i + security.Length - 1) % security.Length].Offset);
                 _writer.Write(security[i].References);
             }
+            if (security.Length > 0 && hive.Root.SecurityCellOffset >= 0)
+            {
+                var anchor = hive.Root.SecurityCellOffset;
+                At(anchor, 8);
+                Span<byte> nextBytes = stackalloc byte[4];
+                _stream.ReadExactly(nextBytes);
+                var next = BitConverter.ToInt32(nextBytes);
+                At(anchor, 8);
+                _writer.Write(security[0].Offset);
+                At(security[0].Offset, 12);
+                _writer.Write(anchor);
+                At(security[^1].Offset, 8);
+                _writer.Write(next);
+                At(next, 12);
+                _writer.Write(security[^1].Offset);
+            }
 
             _stream.Position = 0;
             _writer.Write("regf"u8);
@@ -42,7 +81,7 @@ internal sealed class RegistryHiveWriter
             _writer.Write(sequence);
             _writer.Write(DateTime.UtcNow.ToFileTimeUtc());
             _writer.Write(1); // major version
-            _writer.Write(5); // minor version, including big-data records
+            _writer.Write(_minorVersion);
             _writer.Write(0); // primary hive
             _writer.Write(1); // direct memory load format
             _writer.Write(root);
@@ -50,16 +89,18 @@ internal sealed class RegistryHiveWriter
             _writer.Write(1); // clustering factor
             var name = Path.GetFileName(hive.FilePath);
             _writer.Write(Encoding.Unicode.GetBytes(name[..Math.Min(31, name.Length)]));
-            var bytes = _stream.ToArray();
+            _writer.Flush();
+            var bytes = new byte[4096];
+            _stream.Position = 0;
+            _stream.ReadExactly(bytes);
             var checksum = 0;
             for (var i = 0; i < 0x1FC; i += 4) checksum ^= BitConverter.ToInt32(bytes, i);
-            BitConverter.GetBytes(checksum switch { 0 => 1, -1 => -2, _ => checksum }).CopyTo(bytes, 0x1FC);
-            return bytes;
+            _stream.Position = 0x1FC;
+            _writer.Write(checksum switch { 0 => 1, -1 => -2, _ => checksum });
         }
         finally
         {
             _writer.Dispose();
-            _stream.Dispose();
         }
     }
 
@@ -126,10 +167,13 @@ internal sealed class RegistryHiveWriter
     private int WriteKey(RegistryKeyData key, string name, int parent, int depth)
     {
         if (depth > 512) throw new InvalidDataException("Registry key nesting exceeds the supported depth");
-        var nameBytes = Encoding.Unicode.GetBytes(name);
+        var nameBytes = (key.CellOffset >= 0 && (key.Flags & 0x20) != 0 ? Encoding.GetEncoding(1252) : Encoding.Unicode).GetBytes(name);
         var classBytes = Encoding.Unicode.GetBytes(key.ClassName);
-        var cell = Allocate(76 + nameBytes.Length);
-        var security = WriteSecurity(key.SecurityDescriptor);
+        var cell = key.CellOffset >= 0 ? key.CellOffset : Allocate(76 + nameBytes.Length);
+        WrittenKeys[key] = (cell, parent, name);
+        var security = key.SecurityCellOffset >= 0 && ReferenceEquals(key.SecurityDescriptor, key.OriginalSecurityDescriptor)
+            ? key.SecurityCellOffset : WriteSecurity(key.SecurityDescriptor);
+        WrittenSecurity[key] = security;
         var classCell = classBytes.Length == 0 ? -1 : WriteCell(classBytes);
         var values = key.Values.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
             .Select(p => WriteValue(p.Key, p.Value)).ToArray();
@@ -137,12 +181,12 @@ internal sealed class RegistryHiveWriter
         // Mounted hives are written to their own files and never copied into the parent hive.
         var children = key.SubKeys.Where(p => p.Value.Hive == key.Hive && !p.Value.Volatile)
             .OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).ToArray();
-        var subkeys = children.Select(p => (Offset: WriteKey(p.Value, p.Key, cell, depth + 1), Name: p.Key)).ToArray();
+        var subkeys = children.Select(p => (Offset: p.Value.CellOffset >= 0 ? p.Value.CellOffset : WriteKey(p.Value, p.Key, cell, depth + 1), Name: p.Key)).ToArray();
         var subkeyList = WriteSubkeys(subkeys);
 
         At(cell);
         _writer.Write("nk"u8);
-        _writer.Write((ushort)((key.Flags & 0xFFD0) | (parent == -1 ? 0xC : 0)));
+        _writer.Write((ushort)((key.Flags & 0xFFF0) | (parent == -1 ? 0xC : 0)));
         _writer.Write(key.LastWriteTime);
         _writer.Write(0);
         _writer.Write(parent);
@@ -169,7 +213,7 @@ internal sealed class RegistryHiveWriter
     {
         var nameBytes = Encoding.Unicode.GetBytes(name);
         var dataCell = 0;
-        if (value.Data.Length > 16344)
+        if (value.Data.Length > 16344 && _minorVersion > 3)
         {
             var chunks = new List<int>();
             for (var i = 0; i < value.Data.Length; i += 16344)

@@ -76,7 +76,6 @@ public sealed class RuntimeSettings(string path, TraceLog log, Func<RuntimeOptio
     {
         var options = Clone();
         options.SandboxRoot = sandbox;
-        // Paths always come from the sandbox page so UWP folder grants stay attached.
         options.Drives = drives.Append(new KeyValuePair<char, string>('C', sandbox)).ToDictionary(d => d.Key,
             d => options.Drives.TryGetValue(d.Key, out var volume)
                 ? volume with { HostDirectory = d.Value } : new VirtualDriveOptions(d.Value));

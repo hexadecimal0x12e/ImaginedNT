@@ -25,6 +25,32 @@ public static unsafe partial class AlpcApis
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ImaginedRuntime, PendingClients> ConnectingPorts = new();
+    private static readonly Lazy<string> HostPortDirectory = new(GetHostPortDirectory);
+
+    private static string GetHostPortDirectory()
+    {
+        if (!HostOpenProcessToken(-1, 8, out var token))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            if (!HostGetTokenInformation(token, 29, out var isAppContainer, 4, out _))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if (isAppContainer == 0) return @"\RPC Control";
+
+            // 使用令牌对应的完整 NT 路径；容器的 ALPC 端口位于 RPC Control 子目录。
+            var status = HostGetAppContainerNamedObjectPath(token, 0, 0, out var path);
+            if (status != NtStatus.Success)
+                throw new InvalidOperationException($"Cannot resolve host AppContainer directory: status=0x{status:X8}");
+            try
+            {
+                if (path.Buffer == 0 || path.Length == 0)
+                    throw new InvalidOperationException("Host AppContainer directory name is empty");
+                return Marshal.PtrToStringUni(path.Buffer, path.Length / 2)!.TrimEnd('\\') + @"\RPC Control";
+            }
+            finally { HostFreeUnicodeString(ref path); }
+        }
+        finally { HostCloseHandle(token); }
+    }
 
     /// <summary>
     /// How long a connect to the logon UI endpoint waits for the logon controller to publish it.
@@ -283,7 +309,7 @@ public static unsafe partial class AlpcApis
         ResourceSecurity? security;
         try { security = ReadSecurity(c, a.SecurityDescriptor); }
         catch (ArgumentException) { return NtStatus.InvalidParameter; }
-        var nativeName = name is null ? null : @"\RPC Control\ImaginedNT-" + c.Runtime.AlpcNamespace + "-" +
+        var nativeName = name is null ? null : HostPortDirectory.Value + @"\ImaginedNT-" + c.Runtime.AlpcNamespace + "-" +
             Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(name.ToUpperInvariant())));
         lock (c.Process.LifecycleGate)
         lock (c.Runtime.StateGate)
@@ -304,7 +330,7 @@ public static unsafe partial class AlpcApis
                 var status = HostCreatePort(out var handle, name is null ? 0 : (nint)(&attributes), (nint)c.Arg(2));
                 if (status != NtStatus.Success)
                 {
-                    c.Runtime.Trace.Warn($"ALPC port creation failed: name={name}, status=0x{status:X8}", c.Process.Id, c.Thread.Id);
+                    c.Runtime.Trace.Warn($"ALPC port creation failed: name={name}, nativeName={nativeName}, status=0x{status:X8}", c.Process.Id, c.Thread.Id);
                     return status;
                 }
                 using var port = new NativeAlpcPort(c.Process, handle, name, nativeName) { Security = security, IsServer = true };
@@ -506,6 +532,19 @@ public static unsafe partial class AlpcApis
 
     [DllImport("ntdll.dll", EntryPoint = "NtAlpcCreatePort", ExactSpelling = true)]
     private static extern uint HostCreatePort(out nint port, nint attributes, nint portAttributes);
+    [DllImport("advapi32.dll", EntryPoint = "OpenProcessToken", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HostOpenProcessToken(nint process, uint access, out nint token);
+    [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HostGetTokenInformation(nint token, uint infoClass, out uint information, uint length, out uint returnLength);
+    [DllImport("ntdll.dll", EntryPoint = "RtlGetAppContainerNamedObjectPath", ExactSpelling = true)]
+    private static extern uint HostGetAppContainerNamedObjectPath(nint token, nint sid, byte relativePath, out UnicodeString path);
+    [DllImport("ntdll.dll", EntryPoint = "RtlFreeUnicodeString", ExactSpelling = true)]
+    private static extern void HostFreeUnicodeString(ref UnicodeString path);
+    [DllImport("kernel32.dll", EntryPoint = "CloseHandle", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HostCloseHandle(nint handle);
     [DllImport("ntdll.dll", EntryPoint = "NtAlpcConnectPort", ExactSpelling = true)]
     private static extern uint HostConnectPort(out nint port, nint name, nint attributes, nint portAttributes, uint flags,
         nint serverSid, nint message, nint length, nint outAttributes, nint inAttributes, nint timeout);

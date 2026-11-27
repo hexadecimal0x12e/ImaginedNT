@@ -4,15 +4,15 @@ namespace ImaginedNT.Core.Io;
 
 public sealed class MappedFileObject : FileObject
 {
-    private readonly FileStream? _read, _write;
+    private readonly Stream? _read, _write;
     private readonly bool _discard;
     private readonly Action _delete;
     private long _position;
-    public MappedFileObject(string path, FileStream? read, FileStream? write, bool discard, Action delete)
-    { FullPath = Name = path; _read = read; _write = write; _discard = discard; _delete = delete; }
+    public MappedFileObject(string path, Stream? read, Stream? write, bool discard, Action delete, string? hostPath)
+    { FullPath = Name = path; _read = read; _write = write; _discard = discard; _delete = delete; HostPath = hostPath; }
     public override string? Path => FullPath;
     public override long Position { get => _position; set => _position = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value)); }
-    public string? HostPath => _read?.Name ?? _write?.Name;
+    public string? HostPath { get; }
     public override long Length => _read?.Length ?? _write?.Length ?? 0;
     public override bool CanRead => _read is not null;
     public override bool CanWrite => _write is not null || _discard;
@@ -40,7 +40,7 @@ public sealed class MappedFileObject : FileObject
     {
         if (_discard || (_read is not null && _write is not null && !ReferenceEquals(_read, _write))) return 0;
         Flush();
-        return (_read ?? _write)?.SafeFileHandle.DangerousGetHandle() ?? 0;
+        return (_read ?? _write) is FileStream file ? file.SafeFileHandle.DangerousGetHandle() : 0;
     }
     protected override void OnDispose()
     {

@@ -106,7 +106,10 @@ public sealed unsafe class IatThunkAllocator : IDisposable
         NativeMethods.FlushInstructionCache(NativeMethods.GetCurrentProcess(),
             (IntPtr)(long)_restoreStubAddress, (UIntPtr)restore.Length);
 
-        var handler = X64StubEmitter.EmitGuestExceptionHandler(_launcherAddress + (ulong)landingOffset, (ulong)_guestImageRanges);
+        var unwind = NativeMethods.GetProcAddress(NativeMethods.GetModuleHandleW("ntdll.dll"), "RtlUnwindEx");
+        if (unwind == IntPtr.Zero) throw new EntryPointNotFoundException("ntdll!RtlUnwindEx");
+        var handler = X64StubEmitter.EmitGuestExceptionHandler(_launcherAddress + (ulong)landingOffset,
+            (ulong)_guestImageRanges, (ulong)unwind);
         if (unwindInfo.Length > ExceptionHandlerUnwindOffset - LauncherUnwindOffset || handler.Length > ApiStubsOffset - ExceptionHandlerOffset)
             throw new InvalidOperationException("guest exception handler overlaps the thunk arena");
         Marshal.Copy(unwindInfo, 0, (nint)(_pageAddress + LauncherUnwindOffset), unwindInfo.Length);

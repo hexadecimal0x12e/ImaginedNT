@@ -35,6 +35,7 @@ public static class RpcEndpointBrokerApis
         /// <summary>Guest strings composed here, so <c>RpcStringFreeW</c> only frees its own.</summary>
         internal readonly HashSet<ulong> Composed = new();
         internal readonly Dictionary<Guid, NativeAlpcPort> NotificationPorts = new();
+        internal readonly Dictionary<uint, bool> WluipListening = new();
     }
 
     private static readonly ConditionalWeakTable<ImaginedRuntime, Broker> Brokers = new();
@@ -300,17 +301,35 @@ public static class RpcEndpointBrokerApis
         return RpcSOk;
     }
 
-    /// <summary>
-    /// Listening probe used by winlogon before every WLUIP call.  The broker publishes LogonUI's
-    /// port under its deterministic name and rpcrt4 binds straight to it, so a bound call is
-    /// already evidence the server listens: report success and keep the call visible, because the
-    /// guest's real rpcrt4 would run this check invisibly (its IAT slot is bound natively).
-    /// </summary>
     [VirtualApi("imagined.rpc.dll", "RpcMgmtIsServerListening", ApiCategory.System)]
     private static ulong IsServerListening(ApiCallContext c)
     {
+        if (c.Arg(0) != 0 && c.Process.SessionId > 0 &&
+            Path.GetFileName(c.Process.ImagePath).Equals("winlogon.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            var endpoint = @"\RPC Control\" + RpcEndpointPolicy.WluipEndpoint(unchecked((int)c.Process.SessionId));
+            bool listening;
+            lock (c.Runtime.StateGate)
+                listening = c.Runtime.AlpcPorts.Any(p => p.IsServer && !p.IsDisconnected &&
+                    p.Owner.SessionId == c.Process.SessionId && p.Owner.ExitCode is null && !p.Owner.IsTerminating &&
+                    p.FullPath?.Equals(endpoint, StringComparison.OrdinalIgnoreCase) == true &&
+                    Path.GetFileName(p.Owner.ImagePath).Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase));
+            // WLUIP is auto-listening; the broker must check its published port, not just a binding.
+            var broker = Get(c.Runtime);
+            lock (broker)
+            {
+                if (!broker.WluipListening.TryGetValue(c.Process.SessionId, out var previous) || previous != listening)
+                    c.Runtime.Trace.Info($"WLUIP listening changed: endpoint={endpoint}, listening={listening}", c.Process.Id, c.Thread.Id);
+                broker.WluipListening[c.Process.SessionId] = listening;
+            }
+            return listening ? RpcSOk : 1715u; // RPC_S_NOT_LISTENING
+        }
+        var entry = RpcExport(c, "RpcMgmtIsServerListening");
+        if (entry == 0) return 1722; // RPC_S_SERVER_UNAVAILABLE
+        // A binding alone does not prove that LogonUI's server is ready.
+        var status = c.Thread.InvokeGuest(entry, [c.Arg(0)]);
         c.Runtime.Trace.Info($"RpcMgmtIsServerListening: binding=0x{c.Arg(0):X}, caller={c.Process.DescribeAddress(c.ReturnAddress)}, " +
-            $"pid={c.Process.Id}, tid={c.Thread.Id} -> 0 (listening)", c.Process.Id, c.Thread.Id);
-        return RpcSOk;
+            $"status=0x{status:X8}", c.Process.Id, c.Thread.Id);
+        return status;
     }
 }

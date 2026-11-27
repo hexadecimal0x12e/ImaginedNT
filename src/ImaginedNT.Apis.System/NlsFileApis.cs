@@ -1,3 +1,4 @@
+using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Memory;
 using ImaginedNT.Core.Nt;
 
@@ -25,8 +26,8 @@ public static partial class CodePageApis
         size = 0;
         if (c.Runtime.Installation is null) return NtStatus.NotSupported;
         var path = Path.Combine(c.Runtime.Installation.SystemDirectory, name);
-        if (!File.Exists(path)) return NtStatus.ObjectNameNotFound;
-        var data = File.ReadAllBytes(path);
+        if (!HostFileSystem.FileExists(path)) return NtStatus.ObjectNameNotFound;
+        var data = HostFileSystem.ReadAllBytes(path);
         if (data.Length == 0 || data.Length > 0x1000000) return NtStatus.InvalidParameter;
         var status = c.Memory.TryAllocate(0, (ulong)data.Length, MemoryProtection.ReadWrite,
             AllocationType.Reserve | AllocationType.Commit, out address, out _, $"NLS {name}");

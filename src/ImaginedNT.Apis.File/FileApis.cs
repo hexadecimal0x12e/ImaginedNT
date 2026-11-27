@@ -1249,10 +1249,9 @@ public static partial class FileApis
                 if (newSize < 0) return FailIoStatus(ctx, ioStatus, NtStatus.InvalidParameter);
                 if (file is MappedFileObject mapped) { mapped.SetLength(newSize); WriteNtStatus(ctx, ioStatus, NtStatus.Success); return NtStatus.Success; }
                 var disk = (DiskFileObject)file;
+                if (!disk.CanWrite) return FailIoStatus(ctx, ioStatus, NtStatus.AccessDenied);
+                disk.SetLength(newSize);
                 disk.Position = newSize;
-                var stream = HostFileSystem.Open(disk.HostPath, FileMode.Open, System.IO.FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-                stream.SetLength(newSize);
-                stream.Dispose();
                 WriteNtStatus(ctx, ioStatus, NtStatus.Success);
                 return NtStatus.Success;
             }

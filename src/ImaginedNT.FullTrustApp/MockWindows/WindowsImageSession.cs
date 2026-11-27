@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -191,7 +190,8 @@ internal sealed partial class VirtualWindowsSystem
         {
             if (IsStopping || !UsesWindowsImages) return;
             var s = _sessions.FirstOrDefault(s => s.Id == sessionId);
-            if (s is null || s.Console is not { ForLogonUi: true, ScreenVersion: > 0 } console ||
+            if (s is null || s.LogonUI is not { ExitCode: null, IsTerminating: false } ||
+                s.Console is not { ForLogonUi: true } console ||
                 s.SessionHost?.MainThread is not { IsFinished: false } client) return;
             if (s.LogonConhostTask is { IsCompleted: false })
             {
@@ -216,6 +216,7 @@ internal sealed partial class VirtualWindowsSystem
         ImaginedProcess? process = null;
         try
         {
+            _runtime.Trace.Info($"logon conhost starting: session={s.Id}, screenVersion={source.ScreenVersion}", client.Process.Id);
             process = await StartConhostAsync(client.Process, "WinSta0\\Winlogon", console, p =>
             {
                 process = p;
@@ -589,6 +590,7 @@ internal sealed partial class VirtualWindowsSystem
             for (var attempt = 0; attempt < 6 && winlogon.ExitCode is null && FindWindowsLogonUi(s) is null; attempt++)
             {
                 token.ThrowIfCancellationRequested();
+                if (!s.AutoLogonAttempted && await TryAutoLogonAsync(s, token)) return;
                 var logonUi = await StartWindowsImageAsync("LogonUI.exe", winlogon, s.Id, "WinSta0\\Winlogon", token,
                     $"/flags:0x0 /state0:0x0 /state1:0x0 /testclientprocessid:{winlogon.Id}", critical: false);
                 lock (_gate) s.LogonUI = logonUi;
@@ -606,6 +608,53 @@ internal sealed partial class VirtualWindowsSystem
 
     private ImaginedProcess? FindWindowsLogonUi(VirtualInteractiveSession s) =>
         _runtime.Processes.FirstOrDefault(p => p.SessionId == s.Id && p.ExitCode is null && IsImage(p, "LogonUI.exe"));
+
+    private async Task<bool> TryAutoLogonAsync(VirtualInteractiveSession s, CancellationToken token)
+    {
+        s.AutoLogonAttempted = true;
+        if (!VirtualSessionApis.TryGetWindowsAutoLogon(_runtime, s.Id, out var user, out var password, out var domain)) return false;
+        AccessToken userToken;
+        try { userToken = _runtime.Security.Logon(domain.Length == 0 || domain == "." ? user : $"{domain}\\{user}", password); }
+        catch (UnauthorizedAccessException)
+        {
+            _runtime.Trace.Warn($"Windows automatic logon rejected: session={s.Id}, user={user}");
+            return false;
+        }
+        userToken.SessionId = s.Id;
+        s.UserToken = userToken;
+        SetDesktopSecurity(s);
+        try
+        {
+            await EnqueueAsync(s.Commands, async (c, ct) =>
+            {
+                SwitchDesktop(c, s.Desktop);
+                await StopProcessAsync(s.LogonUI);
+                s.LogonUI = null;
+                await StartShellAsync(s, c, ct);
+                _runtime.SetActiveConsoleSession(s.Id);
+            });
+            SetState(s, VirtualSessionState.Active);
+            _runtime.Trace.Info($"Windows automatic logon completed: session={s.Id}, user={userToken.User.Name}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _runtime.Trace.Error($"Windows automatic logon failed: session={s.Id}: {ex}");
+            await Task.WhenAll(_runtime.Processes.Where(p => p.SessionId == s.Id && p.Token.AuthenticationId == userToken.AuthenticationId)
+                .Select(StopProcessAsync));
+            s.UserToken = null;
+            SetDesktopSecurity(s);
+            if (s.Winlogon is { ExitCode: null } winlogon)
+            {
+                _runtime.WindowStations.SwitchDesktop(s.SecureDesktop);
+                var logon = await StartWindowsImageAsync("LogonUI.exe", winlogon, s.Id, "WinSta0\\Winlogon", token,
+                    $"/flags:0x0 /state0:0x0 /state1:0x0 /testclientprocessid:{winlogon.Id}", critical: false);
+                lock (_gate) s.LogonUI = logon;
+            }
+            if (token.IsCancellationRequested) throw;
+            return false;
+        }
+    }
 
     internal Task SignOutWindowsSessionAsync(uint id)
     {
@@ -651,7 +700,7 @@ internal sealed partial class VirtualWindowsSystem
                 return new
                 {
                     Image = name,
-                    Version = FileVersionInfo.GetVersionInfo(image.Path).FileVersion,
+                    Version = PeVersionResource.ReadFileVersion(image)?.ToString(),
                     Imports = image.Imports.Select(i => new
                     {
                         Module = i.ModuleName, Export = i.DisplayName, i.IsDelayLoad,

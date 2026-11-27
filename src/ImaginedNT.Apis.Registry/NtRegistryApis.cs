@@ -216,7 +216,7 @@ public static partial class ImaginedRegistry
     {
         private bool _completed;
         private static bool Contains(RegistryKeyData root, RegistryKeyData target) => ReferenceEquals(root, target) ||
-            root.SubKeys.Values.Any(child => Contains(child, target));
+            root.LoadedSubKeys.Any(child => Contains(child, target));
 
         internal void Changed(RegistryKeyData changed, uint mask)
         {
@@ -278,9 +278,10 @@ public static partial class ImaginedRegistry
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool HostResetRegistryEvent(nint ev);
 
+    [VirtualApi("ntdll.dll", "NtCreateKey", ApiCategory.Registry, "ntdll!ZwCreateKey")]
     [VirtualApi("ntdll.dll", "NtOpenKey", ApiCategory.Registry, "ntdll!ZwOpenKey")]
     [VirtualApi("ntdll.dll", "NtOpenKeyEx", ApiCategory.Registry, "ntdll!ZwOpenKeyEx")]
-    private static ulong NtOpenKey(ApiCallContext c)
+    private static ulong NtOpenOrCreateKey(ApiCallContext c)
     {
         if (!c.Memory.IsWritable(c.Arg(0), 8)) return NtStatus.AccessViolation;
         c.Write(c.Arg(0), 0UL);
@@ -328,6 +329,8 @@ public static partial class ImaginedRegistry
             parent = new(store, store.Root(root, c.Thread.EffectiveToken.User.Sid), RegistryStore.RootNames[root], tracked: false);
         }
         if (!ValidPath(path)) return NtStatus.ObjectNameInvalid;
+        if (c.Name == "NtCreateKey")
+            return NtCreateRegistryKey(c, parent, path, access, attributes.SecurityDescriptor, (attributes.Attributes & 2) != 0);
         var trace = c.Runtime.Options.MatchesTraceCommand(c.Process);
         ulong result;
         lock (store.Gate)

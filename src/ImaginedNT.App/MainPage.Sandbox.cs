@@ -1,6 +1,4 @@
-using ImaginedNT.Core.Io;
-using System.Text.Json;
-using Windows.Foundation;
+using ImaginedNT.FullTrustApp.Hosting;
 using Windows.Storage;
 using Windows.Storage.AccessCache;
 using Windows.Storage.Pickers;
@@ -10,134 +8,127 @@ namespace ImaginedNT.App;
 
 public sealed partial class MainPage
 {
-    private bool _choosingFolder;
-    private readonly StorageFolderFileAccess _storageAccess;
-    private readonly string _sandboxSettingsPath = Path.Combine(ApplicationData.Current.LocalFolder.Path, "sandbox-drives.json");
+    private bool _choosingImage;
+    private readonly VirtualDiskFileAccess _diskAccess;
+    private Task? _restoreImages;
 
-    private void LoadSandboxSettings()
-    {
-        if (HostFileSystem.FileExists(_sandboxSettingsPath))
-        {
-            var mappings = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_sandboxSettingsPath))
-                ?? throw new InvalidDataException("沙盒配置为空。");
-            if (!mappings.ContainsKey("C") || mappings.Any(d =>
-                d.Key.Length != 1 || d.Key[0] < 'A' || d.Key[0] > 'Z' || !Path.IsPathFullyQualified(d.Value)))
-                throw new InvalidDataException("沙盒驱动器配置无效。");
-            _sandboxRoot = mappings["C"];
-            foreach (var d in mappings)
-                if (d.Key != "C") _drives[d.Key[0]] = d.Value;
-        }
-        UpdateSandboxSettings();
-    }
+    private static string ImageToken(char letter) => $"SandboxImage{letter}";
 
-    private async Task RestoreSandboxAccessAsync()
+    private Task RestoreImagesAsync() => _restoreImages ??= RestoreImagesCoreAsync();
+
+    private async Task RestoreImagesCoreAsync()
     {
-        _storageAccess.Clear();
-        foreach (var letter in _drives.Keys.Prepend('C').ToArray())
+        var access = StorageApplicationPermissions.FutureAccessList;
+        for (var letter = 'A'; letter <= 'Z' && !_closed; letter++)
         {
-            var token = $"SandboxDrive{letter}";
-            if (StorageApplicationPermissions.FutureAccessList.ContainsItem(token))
+            var token = ImageToken(letter);
+            if (!access.ContainsItem(token)) continue;
+            try
             {
-                var folder = await AwaitStorageOperationAsync(StorageApplicationPermissions.FutureAccessList.GetFolderAsync(token));
-                _storageAccess.Register(letter, folder);
-                if (letter == 'C') _sandboxRoot = folder.Path;
-                else _drives[letter] = folder.Path;
-                _log.Info($"sandbox folder access restored: {letter}: -> {folder.Path}");
+                var file = await access.GetFileAsync(token);
+                var image = await OpenImageAsync(file, letter);
+                if (_closed) { image.Dispose(); return; }
+                _diskAccess.Mount(letter, image)?.Dispose();
+                if (letter != 'C') _drives[letter] = _diskAccess.DriveRoot(letter);
+                _log.Info($"sandbox image restored: {letter}: -> {image.Name}");
             }
+            catch (Exception ex) { ReportError($"恢复 {letter}: 磁盘镜像", ex); }
         }
-        SaveSandboxSettings();
-        UpdateSandboxSettings();
+        if (!_closed) UpdateSandboxSettings();
     }
 
-    private void SaveSandboxSettings()
+    private async Task<VirtualDiskFileAccess.Image> OpenImageAsync(StorageFile file, char letter)
     {
-        var mappings = _drives.ToDictionary(d => d.Key.ToString(), d => d.Value);
-        mappings["C"] = _sandboxRoot;
-        File.WriteAllText(_sandboxSettingsPath + ".tmp", JsonSerializer.Serialize(mappings));
-        HostFileSystem.Move(_sandboxSettingsPath + ".tmp", _sandboxSettingsPath, overwrite: true);
+        var identity = string.IsNullOrEmpty(file.Path) ? file.Name + "|" + file.DateCreated.UtcDateTime.Ticks : file.Path;
+        for (var drive = 'A'; drive <= 'Z'; drive++)
+            if (_diskAccess.GetImage(drive) is { } mounted &&
+                string.Equals(mounted.Identity, identity, StringComparison.OrdinalIgnoreCase))
+                throw new IOException($"此镜像已挂载到 {drive}:。");
+
+        var randomAccess = await file.OpenAsync(FileAccessMode.ReadWrite);
+        Stream stream;
+        try { stream = randomAccess.AsStream(); }
+        catch { randomAccess.Dispose(); throw; }
+        return await Task.Run(() => VirtualDiskFileAccess.OpenImage(stream, file.Name, identity, letter == 'C'));
     }
 
     private void UpdateSandboxSettings()
     {
-        SandboxRootInput.Text = _sandboxRoot;
-        DriveList.ItemsSource = _drives.OrderBy(d => d.Key).Select(d => $"{d.Key}:\\ → {d.Value}").ToArray();
+        SandboxRootInput.Text = _diskAccess.GetImage('C')?.Name ?? "";
+        DriveList.ItemsSource = _drives.Keys.Order().Select(d => $"{d}:\\ → {_diskAccess.GetImage(d)?.Name}").ToArray();
         DriveLetterInput.ItemsSource = Enumerable.Range('A', 26).Select(c => (char)c)
             .Where(c => c != 'C' && !_drives.ContainsKey(c)).Select(c => c.ToString()).ToArray();
-        DriveLetterInput.SelectedItem = _drives.ContainsKey('D') ? null : "D";
-        if (DriveLetterInput.SelectedIndex < 0 && DriveLetterInput.Items.Count > 0)
-            DriveLetterInput.SelectedIndex = 0;
-        SandboxPathText.Text = $"C:\\ → {_sandboxRoot}";
+        DriveLetterInput.SelectedIndex = DriveLetterInput.Items.Count > 0 ? 0 : -1;
+        SandboxPathText.Text = _diskAccess.GetImage('C') is { } image ? $"C:\\ → {image.Name}" : "请为 C: 选择磁盘镜像";
     }
 
-    private async void OnChooseSandboxRootClicked(object sender, RoutedEventArgs args) => await ChooseDriveFolderAsync('C');
+    private async void OnChooseSandboxRootClicked(object sender, RoutedEventArgs args) => await ChooseDriveImageAsync('C');
 
     private async void OnAddDriveClicked(object sender, RoutedEventArgs args)
     {
-        if (DriveLetterInput.SelectedItem is string letter) await ChooseDriveFolderAsync(letter[0]);
+        if (DriveLetterInput.SelectedItem is string letter) await ChooseDriveImageAsync(letter[0]);
     }
 
-    private async Task ChooseDriveFolderAsync(char letter)
+    private async Task ChooseDriveImageAsync(char letter)
     {
-        if (_closed || _stopping || _choosingFolder || _session?.IsRunning == true) return;
-        _choosingFolder = true;
+        if (_closed || _choosingImage || !AppRuntime.CanConfigure) return;
+        _choosingImage = true;
         SandboxControls.IsEnabled = false;
-        StartButton.IsEnabled = false;
         try
         {
-            var picker = new FolderPicker { SuggestedStartLocation = PickerLocationId.ComputerFolder };
-            picker.FileTypeFilter.Add("*");
-            var folder = await AwaitStorageOperationAsync(picker.PickSingleFolderAsync());
-            if (folder is null || _closed) return;
-            if (string.IsNullOrWhiteSpace(folder.Path)) throw new IOException("请选择本地文件系统中的文件夹。");
-            await Task.Run(() =>
-            {
-                var access = new StorageFolderFileAccess(_log);
-                access.Register(letter, folder);
-                using var entries = access.EnumerateInfos(folder.Path).GetEnumerator();
-                entries.MoveNext();
-                using var probe = new FileStream(access.OpenHandle(Path.Combine(folder.Path, $".imaginednt-{Guid.NewGuid():N}.tmp"),
-                    FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, FileOptions.DeleteOnClose), FileAccess.ReadWrite, 1);
-                probe.WriteByte(0);
-                probe.Position = 0;
-                if (probe.ReadByte() != 0) throw new IOException("无法读写所选目录。");
-            });
+            await RestoreImagesAsync();
             if (_closed) return;
-            StorageApplicationPermissions.FutureAccessList.AddOrReplace($"SandboxDrive{letter}", folder);
-            _storageAccess.Register(letter, folder);
-            if (letter == 'C') _sandboxRoot = folder.Path;
-            else _drives[letter] = folder.Path;
-            SaveSandboxSettings();
+            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.ComputerFolder };
+            picker.FileTypeFilter.Add(".vhd");
+            picker.FileTypeFilter.Add(".vhdx");
+            var file = await picker.PickSingleFileAsync();
+            if (file is null || _closed) return;
+            var image = await OpenImageAsync(file, letter);
+            VirtualDiskFileAccess.Image? previous;
+            try
+            {
+                if (_closed) throw new OperationCanceledException();
+                StorageApplicationPermissions.FutureAccessList.AddOrReplace(ImageToken(letter), file);
+                previous = _diskAccess.Mount(letter, image);
+            }
+            catch
+            {
+                image.Dispose();
+                throw;
+            }
+
+            if (letter != 'C') _drives[letter] = _diskAccess.DriveRoot(letter);
             UpdateSandboxSettings();
             PageError.Text = "";
-            _log.Info($"sandbox drive configured: {letter}: -> {folder.Path}");
+            _log.Info($"sandbox image mounted: {letter}: -> {image.Name}");
+            previous?.Dispose();
         }
-        catch (Exception ex) { ReportError("选择沙盒目录", ex); }
+        catch (OperationCanceledException) when (_closed) { }
+        catch (Exception ex) { ReportError("挂载磁盘镜像", ex); }
         finally
         {
-            _choosingFolder = false;
-            SandboxControls.IsEnabled = !_closed && !_stopping;
-            StartButton.IsEnabled = !_closed && !_stopping;
+            _choosingImage = false;
+            SandboxControls.IsEnabled = !_closed && AppRuntime.CanConfigure;
         }
     }
-
-    private static Task<T> AwaitStorageOperationAsync<T>(IAsyncOperation<T> operation) =>
-        StorageFolderFileAccess.AwaitAsync(operation);
 
     private void OnRemoveDriveClicked(object sender, RoutedEventArgs args)
     {
-        if (_closed || _stopping || _session?.IsRunning == true || DriveList.SelectedItem is not string selected) return;
+        if (_closed || _choosingImage ||
+            !AppRuntime.CanConfigure || DriveList.SelectedItem is not string selected) return;
+        var letter = selected[0];
+        _choosingImage = true;
         try
         {
-            _drives.Remove(selected[0]);
-            SaveSandboxSettings();
-            var token = $"SandboxDrive{selected[0]}";
-            if (StorageApplicationPermissions.FutureAccessList.ContainsItem(token))
-                StorageApplicationPermissions.FutureAccessList.Remove(token);
-            _storageAccess.Remove(selected[0]);
+            if (_closed) return;
+            StorageApplicationPermissions.FutureAccessList.Remove(ImageToken(letter));
+            _drives.Remove(letter);
+            _diskAccess.Unmount(letter);
             UpdateSandboxSettings();
             PageError.Text = "";
-            _log.Info($"sandbox drive removed: {selected[0]}:");
+            _log.Info($"sandbox image unmounted: {letter}:");
         }
-        catch (Exception ex) { ReportError("移除驱动器", ex); }
+        catch (Exception ex) { ReportError("卸载磁盘镜像", ex); }
+        finally { _choosingImage = false; }
     }
 }

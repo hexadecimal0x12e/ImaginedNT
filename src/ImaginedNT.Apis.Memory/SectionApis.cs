@@ -174,33 +174,86 @@ public static class SectionApis
         if ((access & ~sectionRead) != 0) return NtStatus.AccessDenied;
         var status = c.Handles.TryGet(fileHandle, NtAccess.FileReadData, out var obj);
         if (status != NtStatus.Success) return status;
-        if (obj is not (DiskFileObject or MappedFileObject) || obj is not FileObject { CanRead: true })
+        if (obj is not (DiskFileObject or MappedFileObject) || obj is not FileObject { CanRead: true } source)
             return NtStatus.ObjectTypeMismatch;
         status = c.Handles.AcquireNative(fileHandle, expand: true, out var file);
-        if (status != NtStatus.Success) return status;
-        using (file!)
+        SafeFileHandle native;
+        if (status == NtStatus.NotSupported)
+            status = CreateStreamSection(source, size, out native);
+        else if (status == NtStatus.Success)
         {
-            status = HostCreateSection(out var native, sectionRead, 0, c.Arg(3) == 0 ? null : &size,
-                protection, attributes, file!.GetNativeHandle());
-            if (!NtStatus.IsSuccess(status))
-            {
-                native?.Dispose();
-                return status;
-            }
-            using var section = new SectionObject
-            {
-                FileSection = native,
-                Attributes = attributes,
-                InitialProtection = MemoryProtection.ReadOnly
-            };
-            status = HostQuerySection(native, 0, out var basic, 24, 0);
-            if (!NtStatus.IsSuccess(status)) return status;
-            section.Size = basic.Size;
-            section.Attributes = basic.Attributes;
-            var handle = c.Handles.Create(section, access, inheritable: inherit);
-            if (handle == 0) return NtStatus.AccessDenied;
-            c.Write(c.Arg(0), handle);
+            using (file!)
+                status = HostCreateSection(out native, sectionRead, 0, c.Arg(3) == 0 ? null : &size,
+                    protection, attributes, file!.GetNativeHandle());
+        }
+        else return status;
+
+        if (!NtStatus.IsSuccess(status))
+        {
+            native?.Dispose();
             return status;
+        }
+        using var section = new SectionObject
+        {
+            FileSection = native,
+            Attributes = attributes,
+            InitialProtection = MemoryProtection.ReadOnly
+        };
+        status = HostQuerySection(native, 0, out var basic, 24, 0);
+        if (!NtStatus.IsSuccess(status)) return status;
+        section.Size = basic.Size;
+        var handle = c.Handles.Create(section, access, inheritable: inherit);
+        if (handle == 0) return NtStatus.AccessDenied;
+        c.Write(c.Arg(0), handle);
+        return status;
+    }
+
+    private static unsafe uint CreateStreamSection(FileObject file, ulong size, out SafeFileHandle section)
+    {
+        section = null!;
+        try
+        {
+            lock (file)
+            {
+                var length = (ulong)file.Length;
+                if (size == 0) size = length;
+                if (size == 0 || size > length) return NtStatus.InvalidParameter;
+                const uint sectionMapReadWrite = 0x000F0007;
+                var status = HostCreateSection(out section, sectionMapReadWrite, 0, &size,
+                    (uint)MemoryProtection.ReadWrite, 0x08000000, 0);
+                if (!NtStatus.IsSuccess(status)) return status;
+
+                nint address = 0;
+                nuint viewSize = 0;
+                status = HostMapView(section, -1, ref address, 0, 0, null, ref viewSize, 2, 0,
+                    (uint)MemoryProtection.ReadWrite);
+                if (!NtStatus.IsSuccess(status)) return status;
+                try
+                {
+                    var position = file.Position;
+                    try
+                    {
+                        file.Position = 0;
+                        for (ulong offset = 0; offset < size;)
+                        {
+                            var buffer = new Span<byte>((byte*)address + offset, (int)Math.Min(size - offset, 1024 * 1024UL));
+                            var read = file.Read(buffer);
+                            if (read == 0) return NtStatus.EndOfFile;
+                            offset += (uint)read;
+                        }
+                    }
+                    finally { file.Position = position; }
+                    return NtStatus.Success;
+                }
+                finally { HostUnmapView(-1, address); }
+            }
+        }
+        catch (UnauthorizedAccessException) { return NtStatus.AccessDenied; }
+        catch (IOException) { return 0xC0000185; } // STATUS_IO_DEVICE_ERROR
+        catch
+        {
+            section?.Dispose();
+            throw;
         }
     }
 

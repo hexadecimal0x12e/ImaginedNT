@@ -17,6 +17,7 @@ internal sealed partial class CrtStdioState : IDisposable
     private static readonly object PrintGate = new();
     private readonly ConcurrentDictionary<int, Descriptor> _descriptors = new();
     private readonly ConcurrentDictionary<int, OsHandle> _osHandles = new();
+    private readonly ConcurrentDictionary<int, StagedNativeFile> _nativeFiles = new();
     private readonly ConcurrentDictionary<ulong, int> _streams = new();
     private readonly ConcurrentDictionary<ulong, byte> _temporary = new();
     private readonly ConcurrentDictionary<ulong, ImaginedProcess> _children = new();
@@ -322,10 +323,18 @@ internal sealed partial class CrtStdioState : IDisposable
                 {
                     var result = 0;
                     foreach (var stream in _streams.Keys)
+                    {
                         if ((int)Native.Call("fflush", [stream]) != 0) result = -1;
+                        if (_streams.TryGetValue(stream, out var flushedFd) && _descriptors.TryGetValue(flushedFd, out var flushed) &&
+                            !FlushNativeFile(flushed.Host)) result = -1;
+                    }
+                    if (result != 0) CrtLocaleData.SetErrno(5);
                     return name == "_flushall" ? (ulong)StreamCount : unchecked((uint)result);
                 }
-                break;
+                if (!_streams.TryGetValue(a[0], out var flushFd) || !_descriptors.TryGetValue(flushFd, out var flushDescriptor))
+                    return Error(ctx, name, 9);
+                var flushResult = Native.Call(name, a);
+                return FlushNativeFile(flushDescriptor.Host) ? flushResult : Error(ctx, name, 5);
             case "_fileno":
                 return _streams.TryGetValue(a[0], out var fd) ? (ulong)fd : Error(ctx, name, 9);
             case "_close":
@@ -334,6 +343,7 @@ internal sealed partial class CrtStdioState : IDisposable
                 if (!TryDescriptor(ctx, (int)a[0], out var source)) return Error(ctx, name, 9);
                 var copy = (int)Native.Call("_dup", [(ulong)source.Host]);
                 if (copy < 0) return uint.MaxValue;
+                DuplicateNativeFile(source.Host, copy);
                 var duplicated = AddDescriptor(copy, source.Flags, source.Path);
                 _descriptors[duplicated] = source with { Host = copy };
                 return (ulong)duplicated;
@@ -343,16 +353,19 @@ internal sealed partial class CrtStdioState : IDisposable
                 if (a[0] == a[1]) return 0;
                 if (TryDescriptor(ctx, (int)a[1], out var target))
                 {
+                    if (!FlushNativeFile(target.Host)) return Error(ctx, name, 5);
                     var result = Native.Call("_dup2", [(ulong)source.Host, (ulong)target.Host]);
                     if ((int)result == 0)
                     {
                         CloseOsHandle((int)a[1]);
+                        DuplicateNativeFile(source.Host, target.Host);
                         _descriptors[(int)a[1]] = source with { Host = target.Host };
                     }
                     return result;
                 }
                 copy = (int)Native.Call("_dup", [(ulong)source.Host]);
                 if (copy < 0) return uint.MaxValue;
+                DuplicateNativeFile(source.Host, copy);
                 _descriptors[(int)a[1]] = source with { Host = copy };
                 return 0;
             case "_get_osfhandle":
@@ -364,6 +377,7 @@ internal sealed partial class CrtStdioState : IDisposable
                 copy = (int)Native.Call(name, [(ulong)handle, a[1]]);
                 if (copy >= 0)
                 {
+                    if (obj is StdioFileObject { StagedFile: { } importedFile }) _nativeFiles[copy] = importedFile.Retain();
                     var imported = AddDescriptor(copy, (int)a[1], ctx.ResolveHandlePath(a[0]));
                     _osHandles[imported] = new(a[0], obj);
                     return (ulong)imported;
@@ -421,7 +435,8 @@ internal sealed partial class CrtStdioState : IDisposable
             if (!TryDescriptor(ctx, fd, out var descriptor)) return Error(ctx, name, 9);
             using var input = name == "_read" ? BeginInput(ctx, fd) : null;
             a[0] = (ulong)descriptor.Host;
-            return Native.Call(name, a);
+            var result = Native.Call(name, a);
+            return name == "_commit" && !FlushNativeFile(descriptor.Host) ? Error(ctx, name, 5) : result;
         }
 
         var streamArg = StreamArgument(name);
@@ -503,7 +518,8 @@ internal sealed partial class CrtStdioState : IDisposable
             if (stream.Value == fd) return CloseStream(ctx, stream.Key, false);
         if (!_descriptors.TryRemove(fd, out _)) return Error(ctx, "_close", 9);
         CloseOsHandle(fd);
-        return Native.Call("_close", [(ulong)descriptor.Host]);
+        var result = Native.Call("_close", [(ulong)descriptor.Host]);
+        return ReleaseNativeFile(descriptor.Host) ? result : Error(ctx, "_close", 5);
     }
 
     private ulong CloseStream(ApiCallContext ctx, ulong stream, bool wait)
@@ -511,7 +527,8 @@ internal sealed partial class CrtStdioState : IDisposable
         if (wait && !_children.ContainsKey(stream)) return Error(ctx, "_pclose", 22);
         if (!_streams.TryRemove(stream, out var fd)) return Error(ctx, "fclose", 9);
         var result = Native.Call("fclose", [stream]);
-        _descriptors.TryRemove(fd, out _);
+        if (_descriptors.TryRemove(fd, out var descriptor) && !ReleaseNativeFile(descriptor.Host))
+            result = Error(ctx, "fclose", 5);
         CloseOsHandle(fd);
         _temporary.TryRemove(stream, out _);
         if (_children.TryRemove(stream, out var child))
@@ -532,7 +549,8 @@ internal sealed partial class CrtStdioState : IDisposable
         if (_osHandles.TryGetValue(fd, out var cached) && ctx.TryGetObject(cached.Value, out var obj) &&
             ReferenceEquals(cached.Object, obj)) return cached.Value;
         var native = (nint)Native.Call("_get_osfhandle", [(ulong)descriptor.Host]);
-        using var file = new StdioFileObject(new SafeFileHandle(Duplicate(native), true), descriptor.Flags, descriptor.Path);
+        using var file = new StdioFileObject(new SafeFileHandle(Duplicate(native), true), descriptor.Flags, descriptor.Path,
+            _nativeFiles.TryGetValue(descriptor.Host, out var staged) ? staged.Retain() : null);
         var handle = ctx.Handles.Create(file);
         _osHandles[fd] = new(handle, file);
         return handle;
@@ -542,6 +560,17 @@ internal sealed partial class CrtStdioState : IDisposable
     {
         if (_osHandles.TryRemove(fd, out var cached) && _process.Handles.TryGet(cached.Value, out var obj) &&
             ReferenceEquals(cached.Object, obj)) _process.Handles.Close(cached.Value);
+    }
+
+    private bool ReleaseNativeFile(int host) => !_nativeFiles.TryRemove(host, out var file) || file.Release();
+
+    private bool FlushNativeFile(int host) => !_nativeFiles.TryGetValue(host, out var file) || file.Flush();
+
+    private void DuplicateNativeFile(int source, int target)
+    {
+        var file = _nativeFiles.TryGetValue(source, out var staged) ? staged.Retain() : null;
+        ReleaseNativeFile(target);
+        if (file is not null) _nativeFiles[target] = file;
     }
 
     private static nint Duplicate(nint handle)
@@ -582,11 +611,16 @@ internal sealed partial class CrtStdioState : IDisposable
             if (_streams.TryRemove(stream, out var fd))
             {
                 Native.Call("fclose", [stream]);
-                _descriptors.TryRemove(fd, out _);
+                if (_descriptors.TryRemove(fd, out var descriptor)) ReleaseNativeFile(descriptor.Host);
             }
-        foreach (var descriptor in _descriptors.Values) Native.Call("_close", [(ulong)descriptor.Host]);
+        foreach (var descriptor in _descriptors.Values)
+        {
+            Native.Call("_close", [(ulong)descriptor.Host]);
+            ReleaseNativeFile(descriptor.Host);
+        }
         _descriptors.Clear();
         foreach (var fd in _osHandles.Keys) CloseOsHandle(fd);
+        foreach (var host in _nativeFiles.Keys) ReleaseNativeFile(host);
         lock (_gate)
         {
             foreach (var item in _pipes)

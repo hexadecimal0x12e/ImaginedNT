@@ -13,6 +13,7 @@ internal sealed class VirtualInteractiveSession(uint id)
 {
     internal uint Id { get; } = id;
     internal string UserName => UserToken?.User.Name ?? "";
+    internal bool AutoLogonAttempted { get; set; }
     internal AccessToken? UserToken { get; set; }
     internal VirtualSessionState State { get; set; } = VirtualSessionState.Starting;
     internal ImaginedProcess? Winlogon { get; set; }
@@ -59,6 +60,7 @@ internal sealed partial class VirtualWindowsSystem
     private int _smssStarted;
     private int _stopping;
     private Task? _boot;
+    private string? _criticalFailure;
     private Task? _stop;
 
     internal event Action<string>? MessageRequested;
@@ -117,7 +119,16 @@ internal sealed partial class VirtualWindowsSystem
         }
     }
 
-    internal Task StartAsync() => _boot ??= BootAsync();
+    internal Task StartAsync() => _boot ??= StartCoreAsync();
+
+    private async Task StartCoreAsync()
+    {
+        try { await BootAsync(); }
+        catch (Exception ex) when (Volatile.Read(ref _criticalFailure) is not null)
+        {
+            throw new InvalidOperationException(_criticalFailure, ex);
+        }
+    }
 
     private async Task BootAsync()
     {
@@ -224,14 +235,16 @@ internal sealed partial class VirtualWindowsSystem
         ulong port = 0;
         var notified = 0UL;
         var skipNotify = Environment.GetEnvironmentVariable("IMAGINEDNT_SKIP_CSR_NOTIFY") == "1";
+        // LSM may still be loading; start the connection retry budget only after its CSR request.
+        await _runtime.WaitForSessionCsrStartAsync(session).WaitAsync(token);
         long lastIteration = 0;
-        bool? lastListener = null, lastCsrStart = null;
+        bool? lastListener = null;
         for (var attempt = 0; attempt < 2400 && !token.IsCancellationRequested; attempt++)
         {
             var iterationStart = Environment.TickCount64;
             var gap = lastIteration == 0 ? 0 : iterationStart - lastIteration;
             lastIteration = iterationStart;
-            bool listener, csrStart;
+            bool listener;
             string listeners;
             lock (_runtime.StateGate)
             {
@@ -243,20 +256,18 @@ internal sealed partial class VirtualWindowsSystem
                     ? "none"
                     : string.Join(",", matching.Select(p => $"0x{p.GetNativeHandle():X}:{(p.IsDisconnected ? "closed" : "open")}:owner={p.Owner.Id}"));
             }
-            csrStart = _runtime.IsSessionCsrReady(session);
-            if (lastListener != listener || lastCsrStart != csrStart)
+            if (lastListener != listener)
             {
                 _runtime.Trace.Info($"csrss winstation wait state: session={session}, attempt={attempt}, " +
-                    $"listener={(listener ? "up" : "down")} [{listeners}], csrStart={(csrStart ? "requested" : "pending")}",
+                    $"listener={(listener ? "up" : "down")} [{listeners}]",
                     c.Process.Id, c.Thread.Id);
                 lastListener = listener;
-                lastCsrStart = csrStart;
             }
             if (gap > 200)
                 _runtime.Trace.Warn($"csrss winstation wait stall: session={session}, attempt={attempt}, gap={gap}ms, " +
-                    $"listener={listener}, csrStart={csrStart}, onPool={Thread.CurrentThread.IsThreadPoolThread}, " +
+                    $"listener={listener}, onPool={Thread.CurrentThread.IsThreadPoolThread}, " +
                     $"poolThreads={ThreadPool.ThreadCount}, poolPending={ThreadPool.PendingWorkItemCount}", c.Process.Id, c.Thread.Id);
-            if (listener && csrStart)
+            if (listener)
             {
                 port = VirtualSessionApis.Call(c, VirtualSessionApis.Module, "CsrConnectTerminalServer");
                 if (port != 0)
@@ -275,16 +286,8 @@ internal sealed partial class VirtualWindowsSystem
                     port = 0;
                 }
             }
-            // LSM retires a session whose CSR pipe does not connect shortly after its start
-            // request, so poll briskly instead of in 200 ms steps.  The wait returns as soon as
-            // the session manager records the start request, so the connect is not delayed by a
-            // poll interval (LSM's window is only a few hundred milliseconds).
-            if (csrStart) await Task.Delay(10, token);
-            else
-            {
-                try { await _runtime.WaitForSessionCsrStartAsync(session).WaitAsync(TimeSpan.FromMilliseconds(10), token); }
-                catch (TimeoutException) { }
-            }
+            // LSM retires the session if its CSR pipe does not connect promptly.
+            await Task.Delay(10, token);
         }
         if (port == 0 || notified == 0)
         {
@@ -541,7 +544,7 @@ internal sealed partial class VirtualWindowsSystem
 
     private static ResourceSecurity SystemSecurity() => new([new("S-1-5-18", uint.MaxValue)]);
 
-    private static void SetDesktopSecurity(VirtualInteractiveSession s)
+    internal static void SetDesktopSecurity(VirtualInteractiveSession s)
     {
         var rules = new List<AccessRule> { new("S-1-5-18", uint.MaxValue) };
         if (s.UserToken is { } token) rules.Add(new(token.User.Sid, uint.MaxValue));
@@ -855,7 +858,9 @@ internal sealed partial class VirtualWindowsSystem
             else _ = RestartSessionProcessAsync(session, p);
             return;
         }
-        _ = Task.Run(() => _runtime.StopWithBugCheck($"虚拟关键进程退出：{Path.GetFileName(p.ImagePath)}，PID {p.Id}，会话 {p.SessionId}，退出码 0x{unchecked((uint)(p.ExitCode ?? -1)):X8}。"));
+        var failure = $"虚拟关键进程退出：{Path.GetFileName(p.ImagePath)}，PID {p.Id}，会话 {p.SessionId}，退出码 0x{unchecked((uint)(p.ExitCode ?? -1)):X8}。";
+        if (Interlocked.CompareExchange(ref _criticalFailure, failure, null) is null)
+            _ = Task.Run(() => _runtime.StopWithBugCheck(failure));
     }
 
     private void ExpectExit(ImaginedProcess process)

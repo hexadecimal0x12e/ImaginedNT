@@ -1,10 +1,15 @@
-using System.Diagnostics;
 using ImaginedNT.AppShared.Settings;
 using ImaginedNT.Core.Runtime;
 using ImaginedNT.FullTrustApp.Hosting;
 using ImaginedNT.FullTrustApp.MockWindows;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using Windows.UI.StartScreen;
 
 namespace ImaginedNT.FullTrustApp;
 
@@ -35,25 +40,40 @@ public partial class App : Application
     {
         if (_shuttingDown) return;
         if (_launched) return;
+        if (Program.IsPackaged())
+        {
+            var jumpList = await JumpList.LoadCurrentAsync();
+            if (jumpList.Items.Count == 0)
+            {
+                var task = JumpListItem.CreateWithArguments("--no-auto-boot", "Start app but not start runtime");
+                task.Description = "Start app but not start runtime";
+                task.Logo = new Uri("ms-appx:///Assets/Tiles/AppIcon.png");
+                jumpList.Items.Add(task);
+                await jumpList.SaveAsync();
+            }
+        }
         _launched = true;
         AppDomain.CurrentDomain.ProcessExit += (_, _) => AppRuntime.Log.Flush();
         AppRuntime.BugChecked += OnBugChecked;
         AppRuntime.Changed += UpdateDesktop;
-        bool autostart = !File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-auto-boot"));
-        try
+        bool autostart = !File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-auto-boot")) && !Environment.GetCommandLineArgs().Contains("--no-auto-boot");
+        if (autostart)
         {
-            var data = Microsoft.Windows.Storage.ApplicationData.GetDefault().LocalPath;
-            Directory.CreateDirectory(data);
-            var option = new RuntimeSettings(Path.Combine(data, "runtime-settings.json"), new Core.Diagnostics.TraceLog(), () => new RuntimeOptions
+            try
             {
-                TerminationMode = ProcessTerminationMode.ThreadExit,
-                TraceFile = Path.Combine(data, "runtime.jsonl"),
-                CopyrightText = "Powered by ImaginedNT NT Simulator"
-            });
-            option.Load();
-            autostart = option.Options.ExecuteImage;
+                var data = Microsoft.Windows.Storage.ApplicationData.GetDefault().LocalPath;
+                Directory.CreateDirectory(data);
+                var option = new RuntimeSettings(Path.Combine(data, "runtime-settings.json"), new Core.Diagnostics.TraceLog(), () => new RuntimeOptions
+                {
+                    TerminationMode = ProcessTerminationMode.ThreadExit,
+                    TraceFile = Path.Combine(data, "runtime.jsonl"),
+                    CopyrightText = "Powered by ImaginedNT NT Simulator"
+                });
+                option.Load();
+                autostart = option.Options.ExecuteImage;
+            }
+            catch { }
         }
-        catch { }
         if (autostart && !Debugger.IsAttached)
         {
             ShowDesktop();
@@ -142,4 +162,77 @@ public partial class App : Application
 #endif
         }
     });
+}
+
+
+public static class Program
+{
+    [STAThread]
+    static void Main(string[] args)
+    {
+        if (IsPackaged())
+        {
+            try
+            {
+                var options = new Microsoft.Windows.ApplicationModel.WindowsAppRuntime.DeploymentInitializeOptions()
+                {
+                    OnErrorShowUI = true
+                };
+                var deploymentResult = Microsoft.Windows.ApplicationModel.WindowsAppRuntime.DeploymentManager.Initialize(options);
+                if (deploymentResult.Status != Microsoft.Windows.ApplicationModel.WindowsAppRuntime.DeploymentStatus.Ok)
+                {
+                    Environment.FailFast($"Cannot initialize Windows App SDK but application was packaged.", Marshal.GetExceptionForHR(deploymentResult.ExtendedError.HResult));
+                }
+            }
+            catch (Exception ex)
+            {
+                Environment.FailFast($"Cannot initialize Windows App SDK but application was packaged.", ex);
+            }
+        }
+        else
+        {
+            try
+            {
+                Microsoft.Windows.ApplicationModel.DynamicDependency.Bootstrap.Initialize(0x00020007);
+            }
+            catch (Exception ex)
+            {
+                //ignore, worker mode
+                //Environment.FailFast($"Cannot initialize Windows App SDK", ex);
+            }
+        }
+        XamlGeneratedProgram.XamlGeneratedMain();
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern int GetPackageFullName(IntPtr hProcess, ref int packageFullNameLength, StringBuilder packageFullName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern int GetPackageFamilyName(IntPtr hProcess, ref int packageFamilyNameLength, StringBuilder packageFamilyName);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
+
+    private const int APPMODEL_ERROR_NO_PACKAGE = 15700;
+
+    public static bool IsPackaged()
+    {
+        try
+        {
+            IntPtr h = GetCurrentProcess();
+            int length = 0;
+            int rc = GetPackageFullName(h, ref length, null);
+            if (rc == APPMODEL_ERROR_NO_PACKAGE)
+                return false;
+            if (length <= 0)
+                return false;
+
+            var sb = new StringBuilder(length);
+            rc = GetPackageFullName(h, ref length, sb);
+            return rc == 0 && sb.Length > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

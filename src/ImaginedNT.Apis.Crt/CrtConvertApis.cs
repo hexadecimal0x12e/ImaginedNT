@@ -41,7 +41,8 @@ public static class CrtConvertApis
     [PartiallyImaginedApi(Module, "_i64tow", ApiCategory.Memory, "ucrtbase!_i64tow")]
     private static ulong Int64Wide(ApiCallContext ctx) => Format(ctx, 64, true, 2, false);
 
-    [PartiallyImaginedApi(Module, "_ultow", ApiCategory.Memory, "ucrtbase!_ultow")]
+    [PartiallyImaginedApi(Module, "_ultow", ApiCategory.Memory, "ucrtbase!_ultow",
+        "api-ms-win-crt-private-l1-1-0!_o__ultow", "ucrtbase!_o__ultow")]
     private static ulong UInt32Wide(ApiCallContext ctx) => Format(ctx, 32, false, 2, false);
 
     [PartiallyImaginedApi(Module, "_ui64tow", ApiCategory.Memory, "ucrtbase!_ui64tow")]
@@ -54,7 +55,8 @@ public static class CrtConvertApis
     [PartiallyImaginedApi(Module, "_i64tow_s", ApiCategory.Memory, "ucrtbase!_i64tow_s")]
     private static ulong Int64WideSecure(ApiCallContext ctx) => Format(ctx, 64, true, 2, true);
 
-    [PartiallyImaginedApi(Module, "_ultow_s", ApiCategory.Memory, "ucrtbase!_ultow_s")]
+    [PartiallyImaginedApi(Module, "_ultow_s", ApiCategory.Memory, "ucrtbase!_ultow_s",
+        "api-ms-win-crt-private-l1-1-0!_o__ultow_s", "ucrtbase!_o__ultow_s")]
     private static ulong UInt32WideSecure(ApiCallContext ctx) => Format(ctx, 32, false, 2, true);
 
     [PartiallyImaginedApi(Module, "_ui64tow_s", ApiCategory.Memory, "ucrtbase!_ui64tow_s")]

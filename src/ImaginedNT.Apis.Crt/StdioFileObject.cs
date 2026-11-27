@@ -5,8 +5,9 @@ using Microsoft.Win32.SafeHandles;
 namespace ImaginedNT.Apis.Crt;
 
 // Win32 access to a CRT descriptor must share the actual OS file position, without FileStream read-ahead.
-internal sealed class StdioFileObject(SafeFileHandle handle, int flags, string? path) : FileObject
+internal sealed class StdioFileObject(SafeFileHandle handle, int flags, string? path, StagedNativeFile? staged = null) : FileObject
 {
+    internal StagedNativeFile? StagedFile => staged;
     public override string? Path => path;
     // _open_osfhandle accepts _O_RDONLY (0), _O_WRONLY (1), _O_RDWR (2) and _O_APPEND (0x8).
     // With only _O_APPEND the descriptor is still writable even though the low two bits are 0.
@@ -54,9 +55,14 @@ internal sealed class StdioFileObject(SafeFileHandle handle, int flags, string? 
     public override void Flush()
     {
         if (GetFileType(handle) == 1 && !FlushFileBuffers(handle)) throw Failure();
+        if (staged?.Flush() == false) throw new IOException("CRT virtual file write-back failed.");
     }
 
-    protected override void OnDispose() => handle.Dispose();
+    protected override void OnDispose()
+    {
+        handle.Dispose();
+        staged?.Dispose();
+    }
     private static IOException Failure() => new($"CRT file handle I/O failed: {Marshal.GetLastWin32Error()}");
 
     [DllImport("kernel32.dll", SetLastError = true)]

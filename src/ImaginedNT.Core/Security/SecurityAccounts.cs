@@ -77,6 +77,35 @@ public sealed class SecurityAccounts
     {
         lock (_gate) return _sam?.AliasMembership(domain, sids) ?? [];
     }
+
+    internal (string Name, string Comment, string[] Members)? GetAliasInformation(string sid)
+    {
+        lock (_gate)
+        {
+            if (_sam is not null) return _sam.GetAliasInformation(sid);
+            var group = _groups.Values.FirstOrDefault(g => g.Sid == sid);
+            if (group is null || !IsAlias(sid)) return null;
+            return (group.Name, "", _users.Values.Where(u => u.Groups.Contains(group.Name)).Select(u => u.Principal.Sid).ToArray());
+        }
+    }
+
+    internal void SetAliasMembership(string alias, string memberSid, bool member)
+    {
+        lock (_gate)
+        {
+            if (_sam is not null)
+            {
+                _sam.SetAliasMembership(alias, memberSid, member);
+                return;
+            }
+            var group = _groups.Values.FirstOrDefault(g => g.Sid == alias)
+                ?? throw new ArgumentException("Unknown local alias.", nameof(alias));
+            var user = _users.Values.FirstOrDefault(u => u.Principal.Sid == memberSid)
+                ?? throw new NotSupportedException("Alias member is not a local user.");
+            if (member) user.Groups.Add(group.Name);
+            else user.Groups.Remove(group.Name);
+        }
+    }
     public AccessToken SystemToken => CreateToken("SYSTEM");
 
     public SecurityPrincipal? FindUser(string name)

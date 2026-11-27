@@ -1,41 +1,7 @@
-# App
+# ImaginedNT UWP
 
-A simple UWP host for ImaginedNT using the **UI-layer window personality** (USER32
-and DWM) from `ImaginedNT.AppShared`.  The same app runs on Windows 10/11 desktop and other UWP-Compact targets supported by
-the runtime (x64 for guest execution).
+应用启动后进入虚拟 Windows 会话。首次使用时，从「运行时管理」打开「沙盒设置」，为 C: 选择含 NTFS 卷的独立 VHD 或 VHDX 镜像，再从「窗口桌面」的电源菜单启动会话。C: 优先挂载包含 `Windows\System32\winlogon.exe` 的 NTFS 卷。其他驱动器挂载镜像中的第一个 NTFS 卷。
 
-## Window desktop
+镜像本身由文件选择器授权，应用重启后会尝试恢复挂载。LTRData.DiscUtils 直接读写镜像内的来宾文件。镜像需要可写，来宾写入会更新原镜像。真实 Windows 启动仍取决于运行时支持的 Windows 构建和 x64 执行环境。
 
-The `窗口桌面` navigation page starts `samples/bin/window.exe` in a second `ImaginedRuntime` and
-shows its windows through `Controls/DwmCompositor.xaml`:
-
-- `../ImaginedNT.AppShared/Gui/WindowManager.cs` owns the App-side window classes, geometry, z-order, focus, system
-  colours, per-guest-thread message queues, timers and pointer/key state.
-- `../ImaginedNT.AppShared/Gui/WindowApis.cs` implements the minimal USER32 surface used by plain `CreateWindowExW`
-  applications: class registration, create/show/destroy, message loop (`GetMessageW`,
-  `PeekMessageW`, `DispatchMessageW`, `PostMessageW`, `SendMessageW`, `DefWindowProcW`),
-  window text/geometry/z-order/focus, mouse and keyboard state, and timers.
-- `../ImaginedNT.AppShared/Gui/DwmApis.cs` reports composition as enabled and accepts the common window-attribute calls.
-- `Controls/DwmCompositor.xaml` is the simplest DWM compositor: each top-level guest window is a
-  XAML surface with an App-drawn caption and client area, child `STATIC`/`BUTTON` windows are XAML
-  controls, and the compositor forwards pointer/keyboard events into the guest message queues.
-- `Gui/GuiSession.cs` creates the runtime, registers the AppShared API assembly and owns the manager.
-
-There is deliberately **no GDI**: the guest supplies geometry, titles, child-control ids and
-window messages, while XAML draws the chrome, backgrounds and text.  Painting APIs
-(`BeginPaint`/`GetDC`/`FillRect`/...) are not emulated, so a guest that only creates a window and
-runs a message loop can be displayed, but an arbitrary GDI application cannot render yet.
-
-The visual result is therefore an App-composited approximation, not a native Win32 window: the
-non-client area is a fixed 30 px XAML caption (no system menu/icon/minimize/maximize, no
-DWM shadow or snap), the simulated system palette is dark, and child `STATIC`/`BUTTON` windows
-are UWP controls rather than USER32/GDI controls.  Matching Windows pixel-for-pixel would require
-native non-client painting, theme metrics, and either guest pixels or a GDI subset.
-
-The window sample is built by `samples/build-samples.ps1` and copied into the package as
-`window.exec` (the storage-broker-safe extension used by this app).
-
-## Sandbox
-
-The sandbox file access and shell pages remain as before.  `GuiSession` uses a separate runtime
-from the command-line shell session, so a window guest and a console guest can coexist in the app.
+虚拟桌面和运行时管理页共用同一个会话。虚拟桌面中的「运行程序」接受来宾路径，例如 `C:\Windows\System32\cmd.exe`。

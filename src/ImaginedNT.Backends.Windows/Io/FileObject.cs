@@ -5,9 +5,9 @@ namespace ImaginedNT.Core.Io;
 
 public sealed class DiskFileObject : FileObject
 {
-    private readonly FileStream _stream;
+    private readonly Stream _stream;
 
-    public DiskFileObject(string hostPath, string ntPath, FileStream stream, uint grantedAccess)
+    public DiskFileObject(string hostPath, string ntPath, Stream stream, uint grantedAccess)
     {
         HostPath = hostPath;
         NtPath = ntPath;
@@ -28,13 +28,15 @@ public sealed class DiskFileObject : FileObject
     public override bool CanSeek => _stream.CanSeek;
     public override nint GetNativeHandle()
     {
-        _stream.Flush();
-        return _stream.SafeFileHandle.DangerousGetHandle();
+        if (_stream is not FileStream file) return 0;
+        file.Flush();
+        return file.SafeFileHandle.DangerousGetHandle();
     }
     public override int Read(Span<byte> buffer) => _stream.Read(buffer);
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
         _stream.ReadAsync(buffer, cancellationToken);
     public override void Write(ReadOnlySpan<byte> buffer) => _stream.Write(buffer);
+    public void SetLength(long length) => _stream.SetLength(length);
     public override void Flush() => _stream.Flush();
     protected override Stream GetSeekableStream() => _stream;
     public override string? Info => $"{HostPath} pos={Position} len={Length}";

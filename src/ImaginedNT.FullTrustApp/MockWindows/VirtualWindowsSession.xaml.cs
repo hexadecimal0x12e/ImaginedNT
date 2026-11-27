@@ -50,7 +50,7 @@ public sealed partial class VirtualWindowsSession : Window
         _timer.Tick += OnTick;
         Closed += OnClosed;
         _timer.Start();
-        UpdateSession();
+        if (AppRuntime.Session is not null || AppRuntime.IsInitializing) UpdateSession();
         ShowBootAnimation();
         Compositor.EmptyHint.Visibility = Visibility.Collapsed;
     }
@@ -95,10 +95,8 @@ public sealed partial class VirtualWindowsSession : Window
 
         var session = AppRuntime.IsRunning ? AppRuntime.Session : null;
         Compositor.Visibility = session is null ? Visibility.Collapsed : Visibility.Visible;
-        //StartSessionItem.IsEnabled = AppRuntime.CanConfigure;
-        //ShutdownSessionItem.IsEnabled = AppRuntime.IsRunning;
-        //ShutdownAndExitSessionItem.IsEnabled = !AppRuntime.IsClosed;
-        //RestartSessionItem.IsEnabled = AppRuntime.IsRunning;
+        StartSessionItem.IsEnabled = AppRuntime.CanConfigure;
+        ShutdownSessionItem.IsEnabled = AppRuntime.IsRunning;
         if (!ReferenceEquals(_session, session))
         {
             MessageFlyout.Hide();
@@ -176,17 +174,26 @@ public sealed partial class VirtualWindowsSession : Window
         var inputDesktop = runtime?.ActiveConsoleSessionId is uint id ? runtime.WindowStations.GetInputDesktop(id) : null;
         var secure = selected is null || (desktop == inputDesktop && selected.State != VirtualSessionState.Active);
 
-        // Phase 1 is done once the Imagined SMSS process has started; only then does the progress
-        // ring start spinning, so the splash shows slow image/registry inspection without motion.
-        var booting = _session is not null && (selected is null || selected.State == VirtualSessionState.Starting);
-        if (booting) ShowBootAnimation();
-        else if (BootAnimationPanel.Visibility == Visibility.Visible && _bootFade is null)
+        var booting = _session is null || selected is null || selected.State == VirtualSessionState.Starting;
+        if (booting)
         {
-            FadeOutBootAnimation(); 
-            Compositor.EmptyHint.Visibility = Visibility.Visible;
+            if (AppRuntime.IsInitializing || _session is not null)
+                BootMessageTextBlock.Text = "";
+            else if (AppRuntime.HasAttemptedStart)
+                BootMessageTextBlock.Text = "运行时未启动";
+            ShowBootAnimation();
+            RuntimeOptionsButton.IsEnabled = true;
+        }
+        else
+        {
+            BootMessageTextBlock.Text = "";
+            if (BootAnimationPanel.Visibility == Visibility.Visible && _bootFade is null)
+            {
+                FadeOutBootAnimation();
+                Compositor.EmptyHint.Visibility = Visibility.Visible;
+            }
         }
 
-        // Keep the ring spinning through the fade so it stops with the splash, not before it.
         var spinning = _session?.System.SmssStarted == true && BootAnimationPanel.Visibility == Visibility.Visible;
         if (BootProgressRing.IsActive != spinning) BootProgressRing.IsActive = spinning;
 
@@ -214,7 +221,7 @@ public sealed partial class VirtualWindowsSession : Window
         PollConsoleDiagnostics();
         SasButton.IsEnabled = !_busy && native && secure && selected is not null;
         SystemConsoleButton.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
-        var logonConsole = secure && console is { ForLogonUi: true, ScreenVersion: > 0 } &&
+        var logonConsole = secure && console is { ForLogonUi: true } &&
             selected?.State is (VirtualSessionState.SignedOut or VirtualSessionState.SigningIn or VirtualSessionState.Locked);
         SystemConsoleButton.Content = logonConsole ? "打开登录控制台" : "新建命令提示符";
         SystemConsoleButton.IsEnabled = !_busy && (logonConsole ||

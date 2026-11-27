@@ -399,7 +399,7 @@ public sealed class SandboxFileSystem
             _ => FileMode.Open
         };
         var sharing = (FileShare)((uint)share & 7);
-        FileStream? rs = null, ws = null;
+        Stream? rs = null, ws = null;
         try
         {
             if (write && !w.Discard && read && string.Equals(r.Path, w.Path, StringComparison.OrdinalIgnoreCase))
@@ -409,7 +409,8 @@ public sealed class SandboxFileSystem
                 if (read || !write) rs = HostFileSystem.Open(r.Path, FileMode.Open, FileAccess.Read, sharing);
                 if (write && !w.Discard) ws = HostFileSystem.Open(w.Path, mode, FileAccess.Write, sharing);
             }
-            file = new MappedFileObject(path, rs, ws, write && w.Discard, () => Delete(path, current));
+            file = new MappedFileObject(path, rs, ws, write && w.Discard, () => Delete(path, current),
+                rs is not null ? r.Path : ws is not null ? w.Path : null);
             return NtStatus.Success;
         }
         catch { rs?.Dispose(); if (!ReferenceEquals(rs, ws)) ws?.Dispose(); throw; }

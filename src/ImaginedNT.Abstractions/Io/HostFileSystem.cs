@@ -6,12 +6,12 @@ using Microsoft.Win32.SafeHandles;
 
 namespace ImaginedNT.Core.Io;
 
-// The frontend supplies access through the folders granted by the picker.
 public static class HostFileSystem
 {
     private static string[] _directAccessRoots = [];
     public static bool UseAppContainerApis { get; set; }
     public static IHostFileSystemAccess? GrantedAccess { get; set; }
+    public static string NativeCacheDirectory { get; set; } = Path.Combine(Path.GetTempPath(), "ImaginedNT", "native-files");
 
     private static IHostFileSystemAccess? GetGrantedAccess(string path) =>
         GrantedAccess is { } access && access.CanAccess(path) ? access : null;
@@ -25,7 +25,8 @@ public static class HostFileSystem
     public static SafeFileHandle OpenHandle(string path, FileMode mode, FileAccess access,
         FileShare share, FileOptions options = FileOptions.None)
     {
-        if (GetGrantedAccess(path) is { } granted) return granted.OpenHandle(path, mode, access, share, options);
+        if (GetGrantedAccess(path) is not null)
+            throw new IOException($"A native file handle is unavailable for '{path}'.", unchecked((int)0x80070032));
         try
         {
             return File.OpenHandle(path, mode, access, share, options);
@@ -50,14 +51,12 @@ public static class HostFileSystem
         throw Error(path, error);
     }
 
-    public static FileStream Open(string path, FileMode mode, FileAccess access, FileShare share,
+    public static Stream Open(string path, FileMode mode, FileAccess access, FileShare share,
         int bufferSize = 4096, FileOptions options = FileOptions.None)
     {
-        if (GetGrantedAccess(path) is null)
-        {
-            try { return new FileStream(path, mode, access, share, bufferSize, options); }
-            catch { }
-        }
+        if (GetGrantedAccess(path) is { } granted) return granted.Open(path, mode, access, share, options);
+        try { return new FileStream(path, mode, access, share, bufferSize, options); }
+        catch { }
         var handle = OpenHandle(path, mode, access, share, options);
         try
         {
@@ -68,7 +67,7 @@ public static class HostFileSystem
         catch { handle.Dispose(); throw; }
     }
 
-    public static FileStream OpenRead(string path) => Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    public static Stream OpenRead(string path) => Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
 
     public static byte[] ReadAllBytes(string path)
     {
@@ -90,7 +89,7 @@ public static class HostFileSystem
     {
         try
         {
-            if (GetGrantedAccess(path) is { } granted) return granted.TryGetInfo(path)?.IsDirectory == directory;
+            if (GetGrantedAccess(path) is { } granted) return granted.Exists(path, directory);
             if (directory ? Directory.Exists(path) : File.Exists(path)) return true;
             return GetFileAttributesExFromAppW(Path.GetFullPath(path), 0, out var data) &&
                 ((data.Attributes & FileAttributes.Directory) != 0) == directory;
@@ -320,9 +319,9 @@ public static class HostFileSystem
 public interface IHostFileSystemAccess
 {
     bool CanAccess(string path);
-    SafeFileHandle OpenHandle(string path, FileMode mode, FileAccess access, FileShare share, FileOptions options);
+    Stream Open(string path, FileMode mode, FileAccess access, FileShare share, FileOptions options);
     HostFileInfo GetInfo(string path);
-    HostFileInfo? TryGetInfo(string path);
+    bool Exists(string path, bool directory);
     IEnumerable<HostFileInfo> EnumerateInfos(string path);
     void CreateDirectory(string path);
     void DeleteFile(string path);

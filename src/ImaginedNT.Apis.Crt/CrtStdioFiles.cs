@@ -27,11 +27,16 @@ internal sealed partial class CrtStdioState
             CrtMemory.Read(ctx, CrtProcessState.GetFileModes(ctx), out int defaultMode) && defaultMode == 0x8000)
             mode += "b";
         var previousFd = reopen ? _streams[old] : -1;
+        var previousHost = reopen ? _descriptors[previousFd].Host : -1;
         ulong stream;
-        if (HostFileSystem.UseAppContainerApis)
+        if (HostFileSystem.UseAppContainerApis || HostFileSystem.GrantedAccess?.CanAccess(hostPath) == true)
         {
-            if (reopen) Native.Call("fclose", [old]);
-            stream = OpenAppStream(ctx, hostPath, mode, name is "_fsopen" or "_wfsopen" ? ctx.ArgInt32(2) : 0x40);
+            if (reopen && CloseStream(ctx, old, false) != 0)
+            {
+                stream = 0;
+                CrtLocaleData.SetErrno(5);
+            }
+            else stream = OpenAppStream(ctx, hostPath, mode, name is "_fsopen" or "_wfsopen" ? ctx.ArgInt32(2) : 0x40);
         }
         else
         {
@@ -39,12 +44,20 @@ internal sealed partial class CrtStdioState
                 stream = reopen ? Native.Call("_wfreopen", [(ulong)p, (ulong)m, old]) :
                     name is "_fsopen" or "_wfsopen" ? Native.Call("_wfsopen", [(ulong)p, (ulong)m, ctx.Arg(2)]) :
                     Native.Call("_wfopen", [(ulong)p, (ulong)m]);
+            if (reopen && !ReleaseNativeFile(previousHost))
+            {
+                if (stream != 0) Native.Call("fclose", [stream]);
+                stream = 0;
+                CrtLocaleData.SetErrno(5);
+            }
         }
         if (reopen)
         {
             if (_streams.TryRemove(old, out var previous)) _descriptors.TryRemove(previous, out _);
             CloseOsHandle(previousFd);
             _temporary.TryRemove(old, out _);
+            for (var i = 0; i < 3; i++)
+                if (_standard[i] == old) _standard[i] = stream;
         }
         if (stream != 0)
         {
@@ -53,9 +66,6 @@ internal sealed partial class CrtStdioState
             var fd = reopen ? previousFd : AddDescriptor(host, flags, path);
             if (reopen) _descriptors[fd] = new(host, flags, path);
             _streams[stream] = fd;
-            if (reopen)
-                for (var i = 0; i < 3; i++)
-                    if (_standard[i] == old) _standard[i] = stream;
         }
         if (!secure) return stream;
         if (!CrtMemory.Write(ctx, ctx.Arg(0), stream))
@@ -88,7 +98,7 @@ internal sealed partial class CrtStdioState
         if (status != NtStatus.Success) return Error(ctx, name, FileErrno(status));
         var host = -1;
         int result;
-        if (HostFileSystem.UseAppContainerApis)
+        if (HostFileSystem.UseAppContainerApis || HostFileSystem.GrantedAccess?.CanAccess(hostPath) == true)
         {
             host = OpenAppDescriptor(ctx, hostPath, flags, sharing);
             result = host < 0 ? GetErrno() : 0;
@@ -163,7 +173,8 @@ internal sealed partial class CrtStdioState
             if (StreamCount >= _maxStdio) return Error(ctx, name, 24);
             HostFileSystem.CreateDirectory(Path.GetDirectoryName(hostPath)!);
             ulong stream;
-            if (HostFileSystem.UseAppContainerApis) stream = OpenAppStream(ctx, hostPath, "w+bTD", 0x40);
+            if (HostFileSystem.UseAppContainerApis || HostFileSystem.GrantedAccess?.CanAccess(hostPath) == true)
+                stream = OpenAppStream(ctx, hostPath, "w+bTD", 0x40);
             else
             {
                 fixed (char* p = hostPath, m = "w+bTD") stream = Native.Call("_wfopen", [(ulong)p, (ulong)m]);
@@ -233,7 +244,7 @@ internal sealed partial class CrtStdioState
         return result;
     }
 
-    private static ulong OpenAppStream(ApiCallContext ctx, string path, string mode, int sharing)
+    private ulong OpenAppStream(ApiCallContext ctx, string path, string mode, int sharing)
     {
         if (mode[0] is not ('r' or 'w' or 'a'))
         {
@@ -249,11 +260,15 @@ internal sealed partial class CrtStdioState
         var fd = OpenAppDescriptor(ctx, path, flags, sharing);
         if (fd < 0) return 0;
         var stream = OpenDescriptorStream(fd, mode);
-        if (stream == 0) Native.Call("_close", [(ulong)fd]);
+        if (stream == 0)
+        {
+            Native.Call("_close", [(ulong)fd]);
+            ReleaseNativeFile(fd);
+        }
         return stream;
     }
 
-    private static int OpenAppDescriptor(ApiCallContext ctx, string path, int flags, int sharing)
+    private int OpenAppDescriptor(ApiCallContext ctx, string path, int flags, int sharing)
     {
         try
         {
@@ -280,11 +295,28 @@ internal sealed partial class CrtStdioState
                 0x80 => access == FileAccess.Read ? FileShare.Read : FileShare.None,
                 _ => throw new ArgumentException("Invalid file sharing mode.")
             };
-            using var handle = HostFileSystem.OpenHandle(path, mode, access, share,
-                (flags & 0x40) != 0 ? FileOptions.DeleteOnClose : FileOptions.None);
-            var fd = (int)Native.Call("_open_osfhandle", [(ulong)handle.DangerousGetHandle(), unchecked((uint)(flags & ~0x740))]);
-            if (fd >= 0) handle.SetHandleAsInvalid();
-            return fd;
+            StagedNativeFile? staged = null;
+            var options = (flags & 0x40) != 0 ? FileOptions.DeleteOnClose : FileOptions.None;
+            Microsoft.Win32.SafeHandles.SafeFileHandle handle;
+            if (HostFileSystem.GrantedAccess is { } backend && backend.CanAccess(path))
+                staged = StagedNativeFile.Open(backend, path, mode, access, share, options, ctx.Runtime.Trace, ctx.Process.Id, out handle);
+            else handle = HostFileSystem.OpenHandle(path, mode, access, share, options);
+            try
+            {
+                using (handle)
+                {
+                    var fd = (int)Native.Call("_open_osfhandle", [(ulong)handle.DangerousGetHandle(), unchecked((uint)(flags & ~0x740))]);
+                    if (fd >= 0)
+                    {
+                        handle.SetHandleAsInvalid();
+                        if (staged is not null) _nativeFiles[fd] = staged;
+                        staged = null;
+                        if ((flags & 8) != 0) Native.Call("_lseeki64", [(ulong)fd, 0, 2]);
+                    }
+                    return fd;
+                }
+            }
+            finally { staged?.Dispose(); }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {

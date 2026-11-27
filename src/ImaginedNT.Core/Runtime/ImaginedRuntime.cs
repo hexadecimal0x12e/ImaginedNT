@@ -92,6 +92,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         foreach (var source in _dllRedirects.Keys) ResolveLibraryName(source);
         var console = Options.TraceToConsole ? (Options.DiagnosticWriter ?? Console.Error) : null;
         Trace = new TraceLog(console, Options.WriteTrace ? Options.TraceFile : null, Options.VerboseMode);
+        ResourceModules = new ResourceModuleCache(Trace);
         Etw = new EtwEventRecorder(Options.VerboseMode);
         Security = new SecurityAccounts(Trace, Installation is { } installation
             ? new SamDatabase(RegistryStore.Get(this, installation.Root)) : null);
@@ -248,6 +249,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     public RuntimeOptions Options { get; }
     public Memory.RuntimeMemory Memory { get; }
     public TraceLog Trace { get; }
+    public ResourceModuleCache ResourceModules { get; }
     public EtwEventRecorder Etw { get; }
     public SecurityAccounts Security { get; }
     public ApiRegistry Apis { get; }
@@ -1532,6 +1534,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         try { Objects.Dispose(); } catch { }
         Thunks.Dispose();
         NativeApis.Dispose();
+        ResourceModules.Dispose();
         Trace.Flush();
         Trace.Dispose();
     }

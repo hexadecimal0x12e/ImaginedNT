@@ -11,6 +11,60 @@ internal static class VirtualSessionApis
     internal const string Module = "imagined.session.dll";
     internal static readonly ConditionalWeakTable<ImaginedRuntime, VirtualWindowsSystem> Systems = new();
 
+    private static string ReadString(RegistryKeyData? key, string name)
+    {
+        if (key is null || !key.Values.TryGetValue(name, out var value) || value.Type is not (1 or 2) || (value.Data.Length & 1) != 0) return "";
+        return Encoding.Unicode.GetString(value.Data).TrimEnd('\0');
+    }
+
+    internal static bool TryGetWindowsAutoLogon(ImaginedRuntime runtime, uint sessionId, out string user,
+        out string password, out string domain)
+    {
+        user = password = domain = "";
+        if (runtime.Installation is null || runtime.ActiveConsoleSessionId != sessionId) return false;
+        var store = RegistryStore.Get(runtime, runtime.Installation.Root);
+        var found = false;
+        var autoUser = "";
+        var autoPassword = "";
+        var autoDomain = "";
+        lock (store.Gate)
+        {
+            var key = RegistryStore.Find(store.Root(0x80000002), @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon");
+            if (ReadString(key, "AutoAdminLogon") == "1")
+            {
+                autoUser = ReadString(key, "DefaultUserName");
+                autoPassword = ReadString(key, "DefaultPassword");
+                autoDomain = ReadString(key, "DefaultDomainName");
+                found = autoUser.Length > 0;
+                if (found && key!.Values.TryGetValue("AutoLogonCount", out var value) && value.Type == 4 && value.Data.Length == 4)
+                {
+                    var count = BitConverter.ToUInt32(value.Data);
+                    if (count == 1) store.SetValue(key, "AutoAdminLogon", 1, Encoding.Unicode.GetBytes("0\0"));
+                    else if (count > 1) store.SetValue(key, "AutoLogonCount", 4, BitConverter.GetBytes(count - 1));
+                }
+            }
+        }
+        if (!found) return false;
+        user = autoUser;
+        password = autoPassword;
+        domain = autoDomain;
+        return true;
+    }
+
+    private static ulong GetAutomaticLogonCredentials(ApiCallContext c)
+    {
+        if (c.Runtime.Installation is null || c.Runtime.ActiveConsoleSessionId != c.Process.SessionId) return 0;
+        if (!TryGetWindowsAutoLogon(c.Runtime, c.Process.SessionId, out var user, out var password, out var domain)) return 0;
+        c.WriteBytes(c.Arg(0), Encoding.Unicode.GetBytes(user + "\0"));
+        c.WriteBytes(c.Arg(1), Encoding.Unicode.GetBytes(password + "\0"));
+        c.WriteBytes(c.Arg(2), Encoding.Unicode.GetBytes(domain + "\0"));
+        c.Runtime.Trace.Info($"automatic logon credentials supplied: user={user}, session={c.Process.SessionId}", c.Process.Id);
+        return 1;
+    }
+
+    [VirtualApi(Module, "GetAutomaticLogonCredentials", ApiCategory.Security)]
+    private static ulong AutoLogonCredentials(ApiCallContext c) => GetAutomaticLogonCredentials(c);
+
     [VirtualApi(Module, "CsrInitializeSession", ApiCategory.Process)]
     private static ulong CsrInitializeSession(ApiCallContext c)
     {

@@ -89,6 +89,14 @@ internal sealed class SamDatabase(RegistryStore registry)
     internal IEnumerable<SecurityPrincipal> Principals => Groups.Concat(Aliases.Select(a => a.Principal));
     internal bool IsAlias(string sid) => Aliases.Any(a => a.Principal.Sid == sid);
 
+    internal (string Name, string Comment, string[] Members)? GetAliasInformation(string sid)
+    {
+        var alias = Aliases.FirstOrDefault(a => a.Principal.Sid == sid);
+        if (alias is null) return null;
+        var data = Data(alias.Key, "C", AliasHeader);
+        return (alias.Principal.Name, Encoding.Unicode.GetString(Field(data, AliasHeader, 2)), Members(data).Order(StringComparer.OrdinalIgnoreCase).ToArray());
+    }
+
     internal uint[] AliasMembership(string domain, HashSet<string> sids) => Aliases
         .Where(a => a.Principal.Sid == $"{domain}-{a.Rid}" && Members(Data(a.Key, "C", AliasHeader)).Overlaps(sids))
         .Select(a => a.Rid).ToArray();
@@ -257,16 +265,20 @@ internal sealed class SamDatabase(RegistryStore registry)
     }
 
     internal void SetMembership(User user, string group, bool member)
+        => SetAliasMembership(group, user.Principal.Sid, member);
+
+    internal void SetAliasMembership(string group, string memberSid, bool member)
     {
         var alias = Aliases.FirstOrDefault(a => a.Principal.Name.Equals(group, StringComparison.OrdinalIgnoreCase) ||
             a.Principal.Sid.Equals(group, StringComparison.OrdinalIgnoreCase))
             ?? throw new ArgumentException("Unknown local alias.", nameof(group));
         var edit = new Edit(Account);
-        if (!ChangeAliasRecord(edit, user, alias, member)) return;
+        if (!ChangeAliasRecord(edit, memberSid, alias, member)) return;
         var index = Key(alias.Container, "Members");
-        var domain = DomainSid;
+        var split = memberSid.LastIndexOf('-');
+        var domain = memberSid[..split];
         var domainIndex = index.SubKeys.GetValueOrDefault(domain);
-        var rid = RidKey(user.Rid);
+        var rid = RidKey(uint.Parse(memberSid[(split + 1)..], System.Globalization.CultureInfo.InvariantCulture));
         var memberships = domainIndex?.SubKeys.GetValueOrDefault(rid)?.Values.GetValueOrDefault("")?.Data ?? [];
         if (memberships.Length % 4 != 0) throw new InvalidDataException("Invalid SAM alias index.");
         var rids = Enumerable.Range(0, memberships.Length / 4).Select(i => Read(memberships, i * 4)).ToHashSet();
@@ -300,10 +312,13 @@ internal sealed class SamDatabase(RegistryStore registry)
     }
 
     private static bool ChangeAliasRecord(Edit edit, User user, Alias alias, bool member)
+        => ChangeAliasRecord(edit, user.Principal.Sid, alias, member);
+
+    private static bool ChangeAliasRecord(Edit edit, string memberSid, Alias alias, bool member)
     {
         var c = Data(alias.Key, "C", AliasHeader);
         var members = Members(c);
-        if (member ? !members.Add(user.Principal.Sid) : !members.Remove(user.Principal.Sid)) return false;
+        if (member ? !members.Add(memberSid) : !members.Remove(memberSid)) return false;
         var updated = ReplaceFields(c, AliasHeader, 4, i => i == 3
             ? members.SelectMany(SidBytes).ToArray() : Field(c, AliasHeader, i).ToArray(), start: 4);
         Write(updated, 48, (uint)members.Count);
@@ -515,9 +530,18 @@ internal sealed class SamDatabase(RegistryStore registry)
     private sealed class Edit(RegistryKeyData anchor)
     {
         private readonly List<(Action Apply, Action Undo)> _changes = [];
+        private readonly HashSet<RegistryKeyData> _keys = [];
 
-        internal void Key(RegistryKeyData parent, string name, RegistryKeyData? value) => Set(parent.SubKeys, name, value);
-        internal void Value(RegistryKeyData key, string name, RegistryValueData? value) => Set(key.Values, name, value);
+        internal void Key(RegistryKeyData parent, string name, RegistryKeyData? value)
+        {
+            _keys.Add(parent);
+            Set(parent.SubKeys, name, value);
+        }
+        internal void Value(RegistryKeyData key, string name, RegistryValueData? value)
+        {
+            _keys.Add(key);
+            Set(key.Values, name, value);
+        }
 
         private void Set<T>(Dictionary<string, T> entries, string name, T? next) where T : class
         {
@@ -540,7 +564,7 @@ internal sealed class SamDatabase(RegistryStore registry)
                     change.Apply();
                     applied++;
                 }
-                anchor.Hive.Save();
+                anchor.Hive.SaveChanges(_keys);
             }
             catch
             {

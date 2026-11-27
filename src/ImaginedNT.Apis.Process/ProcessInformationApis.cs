@@ -28,7 +28,7 @@ public static class ProcessInformationApis
             ctx.SetLastError(Win32Error.InvalidParameter);
             return 0;
         }
-        if (!CanOpenProcess(ctx, process)) return BoolResult(ctx, false, Win32Error.AccessDenied);
+        if (!CanOpenProcess(ctx, process, ctx.Arg32(0))) return BoolResult(ctx, false, Win32Error.AccessDenied);
         using var obj = new ProcessObject(process);
         return ctx.Handles.Create(obj, ctx.Arg32(0), inheritable: ctx.ArgBool(1));
     }
@@ -48,17 +48,30 @@ public static class ProcessInformationApis
         }
         var process = id <= int.MaxValue ? ctx.Runtime.GetProcessById((int)id) : null;
         if (process is null || process.IsTerminating) return NtStatus.InvalidCid;
-        if (!CanOpenProcess(ctx, process)) return NtStatus.AccessDenied;
+        if (!CanOpenProcess(ctx, process, ctx.Arg32(1))) return NtStatus.AccessDenied;
         using var obj = new ProcessObject(process);
         ctx.Write(ctx.Arg(0), ctx.Handles.Create(obj, ctx.Arg32(1),
             inheritable: ctx.Arg(2) != 0 && (ctx.Read<uint>(ctx.Arg(2) + 24) & 2) != 0));
         return NtStatus.Success;
     }
 
-    private static bool CanOpenProcess(ApiCallContext ctx, ImaginedProcess process)
+    private static bool CanOpenProcess(ApiCallContext ctx, ImaginedProcess process, uint desiredAccess)
     {
         var token = ctx.Thread.EffectiveToken;
-        return token.IsSystem || token.User.Sid == process.Token.User.Sid || token.HasPrivilege("SeDebugPrivilege");
+        if (token.IsSystem || token.User.Sid == process.Token.User.Sid || token.HasPrivilege("SeDebugPrivilege"))
+            return true;
+        // Windows permits any authenticated caller to open with read-only query/synchronize access.
+        // PROCESS_QUERY_INFORMATION(0x0400) | PROCESS_QUERY_LIMITED_INFORMATION(0x1000) |
+        // PROCESS_VM_READ(0x0010) | SYNCHRONIZE(0x00100000)
+        const uint readOnlyMask = 0x0010_1410;
+        if ((desiredAccess & ~readOnlyMask) == 0) return true;
+        // Allow terminate/suspend of processes in the same interactive session.
+        // PROCESS_TERMINATE(0x0001) | PROCESS_SUSPEND_RESUME(0x0800) | SYNCHRONIZE(0x00100000)
+        const uint terminateMask = 0x0010_0801;
+        if ((desiredAccess & ~(readOnlyMask | terminateMask)) == 0 &&
+            ctx.Process.SessionId != 0 && ctx.Process.SessionId == process.SessionId)
+            return true;
+        return false;
     }
 
     /// <summary>

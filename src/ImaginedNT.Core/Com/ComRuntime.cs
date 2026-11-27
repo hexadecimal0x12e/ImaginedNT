@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using ImaginedNT.Core.Diagnostics;
+using ImaginedNT.Core.Io;
 using ImaginedNT.Core.Native;
 using ImaginedNT.Core.Runtime;
 using ImaginedNT.Core.Thunks;
@@ -1036,6 +1037,11 @@ public sealed unsafe class ComRuntime : IDisposable
             }
 
             var fullPath = Path.GetFullPath(path);
+            if (Runtime.Installation is not null || HostFileSystem.GrantedAccess?.CanAccess(fullPath) == true)
+            {
+                Runtime.Trace.Warn($"COM server '{path}' could not be resolved as a guest module; host loading is unavailable for this path", process.Id);
+                return new ComServerLoadState { Registration = registration, Process = process, Failed = true };
+            }
             if (!File.Exists(fullPath))
             {
                 Runtime.Trace.Warn($"COM server not found: '{path}'", process.Id);

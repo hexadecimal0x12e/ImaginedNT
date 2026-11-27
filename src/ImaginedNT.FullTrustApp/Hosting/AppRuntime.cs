@@ -30,6 +30,8 @@ internal static class AppRuntime
     public static string Error { get; private set; } = "";
     public static bool IsClosed { get; private set; }
     public static bool IsStopping { get; private set; }
+    public static bool IsInitializing { get; private set; }
+    public static bool HasAttemptedStart { get; private set; }
     public static bool CanConfigure => Session is null && !IsClosed && !IsStopping;
     public static bool IsRunning => Session is not null && !IsClosed && !IsStopping;
     public static event Action<string>? BugChecked;
@@ -110,6 +112,9 @@ internal static class AppRuntime
     public static async Task StartAsync(string? imagePath = null, string? arguments = null)
     {
         if (!CanConfigure) return;
+        HasAttemptedStart = true;
+        IsInitializing = true;
+        Changed?.Invoke();
         // Every guest thread blocks in await-based API emulation, and the scheduler runs guest
         // code from thread-pool continuations.  With the default minimum (one per core) a busy
         // boot starved such continuations for hundreds of milliseconds, which is longer than the
@@ -220,21 +225,29 @@ internal static class AppRuntime
         }
         finally
         {
-            if (ReferenceEquals(Session, session) && !IsStopping) await StopAsync();
-            if (fatal && !File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-runtime_error-auto-exit")))
+            try
             {
-                // A runtime that stopped on an unhandled exception is not recoverable: close the host
-                // exactly like a bugcheck does so `dotnet run` returns and the app does not linger on
-                // a dead session holding the deployment directory.
-                try
+                if (ReferenceEquals(Session, session) && !IsStopping) await StopAsync();
+                if (fatal && !File.Exists(Path.Combine(AppRuntime.DiagnosticDirectory, "no-runtime_error-auto-exit")))
                 {
-                    Log.Error($"runtime stopped on an unhandled exception; closing host with exitCode=1");
-                    Log.Flush();
-                }
-                catch { }
+                    // A runtime that stopped on an unhandled exception is not recoverable: close the host
+                    // exactly like a bugcheck does so `dotnet run` returns and the app does not linger on
+                    // a dead session holding the deployment directory.
+                    try
+                    {
+                        Log.Error($"runtime stopped on an unhandled exception; closing host with exitCode=1");
+                        Log.Flush();
+                    }
+                    catch { }
 #if DEBUG
-                Environment.Exit(1);
+                    Environment.Exit(1);
 #endif
+                }
+            }
+            finally
+            {
+                IsInitializing = false;
+                Changed?.Invoke();
             }
         }
     }
@@ -256,7 +269,7 @@ internal static class AppRuntime
     public static void UpdateStatus()
     {
         var runtime = Session?.Runtime;
-        Status = $"{(runtime is null ? "就绪" : "运行中")}　·　进程 {runtime?.Processes.Count(p => p.ExitCode is null) ?? 0}/{runtime?.Processes.Count ?? 0}";
+        Status = $"{(runtime is null ? "就绪" : "运行中")}　·　进程 {runtime?.Processes.Count(p => p.ExitCode is null) ?? 0}/{runtime?.Processes.Count ?? 0} · 内存使用 {Environment.WorkingSet / 1024 / 1024} MB";
         Changed?.Invoke();
     }
 

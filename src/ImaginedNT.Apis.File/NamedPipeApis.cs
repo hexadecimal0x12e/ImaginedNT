@@ -10,6 +10,45 @@ namespace ImaginedNT.Core.Runtime;
 
 public static partial class FileApis
 {
+    private static readonly Lazy<string> HostPipeDirectory = new(GetHostPipeDirectory);
+
+    private static string GetHostPipeDirectory()
+    {
+        if (!HostOpenPipeProcessToken(-1, 8, out var token))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            if (!HostGetPipeTokenInformation(token, 29, out var isAppContainer, 4, out _))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if (isAppContainer == 0) return @"\Device\NamedPipe";
+            var status = HostGetPipeAppContainerPath(token, 0, 0, out var path);
+            if (status != NtStatus.Success)
+                throw new InvalidOperationException($"Cannot resolve host pipe namespace: status=0x{status:X8}");
+            try
+            {
+                if (path.Buffer == 0 || path.Length == 0)
+                    throw new InvalidOperationException("Host AppContainer pipe namespace is empty");
+                return @"\Device\NamedPipe" + Marshal.PtrToStringUni(path.Buffer, path.Length / 2)!.TrimEnd('\\');
+            }
+            finally { HostFreePipeUnicodeString(ref path); }
+        }
+        finally { HostClosePipeToken(token); }
+    }
+
+    [DllImport("advapi32.dll", EntryPoint = "OpenProcessToken", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HostOpenPipeProcessToken(nint process, uint access, out nint token);
+    [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HostGetPipeTokenInformation(nint token, uint infoClass, out uint information, uint length, out uint returnLength);
+    [DllImport("ntdll.dll", EntryPoint = "RtlGetAppContainerNamedObjectPath", ExactSpelling = true)]
+    private static extern uint HostGetPipeAppContainerPath(nint token, nint sid, byte relativePath, out PipeUnicodeString path);
+    [DllImport("ntdll.dll", EntryPoint = "RtlFreeUnicodeString", ExactSpelling = true)]
+    private static extern void HostFreePipeUnicodeString(ref PipeUnicodeString path);
+    [DllImport("kernel32.dll", EntryPoint = "CloseHandle", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HostClosePipeToken(nint handle);
+
     private sealed class NamedPipeFile(nint handle, string path, uint access) : FileObject
     {
         private readonly SafeFileHandle _handle = new(handle, true);
@@ -58,7 +97,7 @@ public static partial class FileApis
         out ulong handle, uint flags = 0)
     {
         handle = 0;
-        var name = @"\Device\NamedPipe\ImaginedNT-" + c.Runtime.AlpcNamespace + "-" +
+        var name = HostPipeDirectory.Value + @"\ImaginedNT-" + c.Runtime.AlpcNamespace + "-" +
             Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(
                 path[(path.StartsWith(@"\Device\NamedPipe\", StringComparison.OrdinalIgnoreCase) ? 18 : 9)..].ToUpperInvariant())));
         fixed (char* text = name)
@@ -80,7 +119,12 @@ public static partial class FileApis
             {
                 if (c.Process.DisposalRequested || c.Process.IsTerminating) return NtStatus.ProcessIsTerminating;
                 var status = (uint)CallPipeNative(c, arguments is null ? "NtOpenFile" : "NtCreateNamedPipeFile", args);
-                if (status != NtStatus.Success) return status;
+                if (status != NtStatus.Success)
+                {
+                    c.Runtime.Trace.Warn($"named pipe {(arguments is null ? "open" : "create")} failed: path={path}, nativeName={name}, status=0x{status:X8}",
+                        c.Process.Id, c.Thread.Id);
+                    return status;
+                }
                 using var file = new NamedPipeFile((nint)native, path, access);
                 handle = c.Handles.Create(file, access, name: path, inheritable: (flags & 2) != 0);
                 if (arguments is not null)
