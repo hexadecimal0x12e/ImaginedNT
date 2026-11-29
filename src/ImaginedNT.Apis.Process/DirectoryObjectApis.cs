@@ -32,7 +32,11 @@ public static class DirectoryObjectApis
             obj ??= c.ObjectManager.EnsureDirectory(a.FullPath!);
         }
         if (obj is null) return NtStatus.ObjectNameNotFound;
-        if (obj is not DirectoryObject) return NtStatus.ObjectTypeMismatch;
+        if (obj is not DirectoryObject)
+        {
+            c.Runtime.Trace.Warn($"{c.Name}: '{a.FullPath}' resolved to {obj.TypeName}, expected Directory", c.Process.Id, c.Thread.Id);
+            return NtStatus.ObjectTypeMismatch;
+        }
         if (obj.Security is { } security && !security.Allows(c.Thread.EffectiveToken, access)) return NtStatus.AccessDenied;
         c.Write(c.Arg(0), c.Handles.Create(obj, access, inheritable: (a.Attributes & 2) != 0));
         return NtStatus.Success;

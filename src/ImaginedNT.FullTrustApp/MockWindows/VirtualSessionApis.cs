@@ -167,6 +167,64 @@ internal static class VirtualSessionApis
         return 0;
     }
 
+    [VirtualApi("winsta.dll", "WinStationGetConnectionProperty", ApiCategory.Process)]
+    [VirtualApi("ext-ms-win-session-winsta-l1-1-0.dll", "WinStationGetConnectionProperty", ApiCategory.Process)]
+    private static ulong WinStationGetConnectionProperty(ApiCallContext c)
+    {
+        // This image's credentials action queries the remote logon timeout at this call site.
+        if (c.Runtime.ActiveConsoleSessionId != c.Process.SessionId ||
+            c.Process.FindModuleByName("winlogon.exe") is not { } image ||
+            c.ReturnAddress - image.BaseAddress != 0x1B81B)
+        {
+            c.SetLastError(50);
+            return 0;
+        }
+        if (!c.Memory.IsWritable(c.Arg(2), 8))
+        {
+            c.SetLastError(87);
+            return 0;
+        }
+        var value = c.Process.Heap.Allocate(16);
+        if (value == 0)
+        {
+            c.SetLastError(8);
+            return 0;
+        }
+        c.WriteBytes(value, new byte[16]);
+        c.Write(value, (ushort)1);
+        c.Write(value + 8, uint.MaxValue);
+        c.Write(c.Arg(2), value);
+        c.Runtime.Trace.Info("winsta!WinStationGetConnectionProperty: local console logon has no remote timeout", c.Process.Id, c.Thread.Id);
+        return 1;
+    }
+
+    [VirtualApi("winsta.dll", "WinStationFreePropertyValue", ApiCategory.Process)]
+    [VirtualApi("ext-ms-win-session-winsta-l1-1-0.dll", "WinStationFreePropertyValue", ApiCategory.Process)]
+    private static ulong WinStationFreePropertyValue(ApiCallContext c)
+    {
+        if (c.Arg(0) != 0) c.Process.Heap.Free(c.Arg(0));
+        return 0;
+    }
+
+    [VirtualApi("winsta.dll", "WinStationIsBoundToCacheTerminal", ApiCategory.Process)]
+    [VirtualApi("ext-ms-win-session-winsta-l1-1-3.dll", "WinStationIsBoundToCacheTerminal", ApiCategory.Process)]
+    private static ulong WinStationIsBoundToCacheTerminal(ApiCallContext c)
+    {
+        c.Write(c.Arg(0), (byte)0);
+        return 0;
+    }
+
+    [VirtualApi("winsta.dll", "WinStationGetRestrictedLogonInfo", ApiCategory.Process)]
+    [VirtualApi("ext-ms-win-session-winsta-l1-1-0.dll", "WinStationGetRestrictedLogonInfo", ApiCategory.Process)]
+    private static ulong WinStationGetRestrictedLogonInfo(ApiCallContext c)
+    {
+        // The virtual session has no restricted credentials supplied by Terminal Services.
+        c.Write(c.Arg(0), 0u);
+        c.Write(c.Arg(1), 0UL);
+        c.Runtime.Trace.Info("winsta!WinStationGetRestrictedLogonInfo: unrestricted interactive logon", c.Process.Id, c.Thread.Id);
+        return 0;
+    }
+
     /// <summary>
     /// winlogon queries <c>WinStationQueryInformationW(NULL, -1, 8, buf, 0x4C0, &amp;len)</c> to detect the
     /// "connect and lock desktop" state.  Class 8 has no answer here, and answering "wrong" sends the
@@ -325,35 +383,24 @@ internal static class VirtualSessionApis
     {
         var heap = c.Process.Heap;
         var message = heap.Allocate(0x4070);
-        var length = heap.Allocate(8);
-        var timeoutAddress = heap.Allocate(8);
-        if (message == 0 || length == 0 || timeoutAddress == 0) return 0;
+        if (message == 0) return 0;
         try
         {
             var buffer = new byte[0x4070];
             BitConverter.TryWriteBytes(buffer.AsSpan(0), 0x40704048UL);
 
             c.Memory.WriteBytes(message, buffer);
-            c.Memory.Write(length, 0x4070UL);
-            // winsrvext passes a NULL receive length; provide the real buffer capacity instead
-            // and bound the wait so a missing reply cannot wedge the CSRSS body forever.
-            const long timeout = -20_000_000; // 2s
-            for (var i = 0; i < 8; i++) c.Memory.Write(timeoutAddress + (ulong)i, (byte)((timeout >> (8 * i)) & 0xFF));
+            // LSM sends its next command after this notification, rather than an acknowledgement.
+            // Leave that command queued for CsrReceiveTerminalServerRequest.
             var status = Invoke(c, "ntdll.dll", "NtAlpcSendWaitReceivePort",
-                [c.Arg(0), 0x20000, message, 0, message, 0, 0, timeoutAddress]);
-            var reply = status == 0
-                ? Convert.ToHexString(c.Memory.ReadBytes(message, Math.Min(160, (int)c.Memory.Read<ushort>(message + 2UL))))
-                : "";
-            c.Runtime.Trace.Info($"csrss winstation initialized notification: session={c.Process.SessionId}, status=0x{status:X8}" +
-                (reply.Length == 0 ? "" : $", reply={reply}"),
+                [c.Arg(0), 0, message, 0, 0, 0, 0, 0]);
+            c.Runtime.Trace.Info($"csrss winstation initialized notification: session={c.Process.SessionId}, status=0x{status:X8}",
                 c.Process.Id, c.Thread.Id);
-            return status == 0 || status == NtStatus.WaitTimeout ? 1UL : 0UL;
+            return status == NtStatus.Success ? 1UL : 0UL;
         }
         finally
         {
             heap.Free(message);
-            heap.Free(length);
-            heap.Free(timeoutAddress);
         }
     }
 

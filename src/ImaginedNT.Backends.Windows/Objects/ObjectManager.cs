@@ -154,7 +154,7 @@ public sealed class ObjectManager : IDisposable
         {
             lock (_gate)
             {
-                if (_objects.TryGetValue(path, out var direct)) return direct;
+                if (_objects.TryGetValue(path, out var direct) && direct is not SymbolicLinkObject) return direct;
             }
 
             var segments = path.Split('\\', StringSplitOptions.RemoveEmptyEntries);

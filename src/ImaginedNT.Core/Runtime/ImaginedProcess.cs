@@ -743,6 +743,7 @@ public sealed class ImaginedProcess : IDisposable
                     StaticTls.RegisterImage(mapped);
                     Runtime.Thunks.RegisterGuestImage(mapped.BaseAddress, mapped.Image.SizeOfImage);
                 });
+                Runtime.Installation?.InitializeNativeState(this, Image);
                 _failFastInterceptors.Add(Image, new GuestFailFastInterceptor(this, Image));
                 if (Runtime.InstallSyscallInterceptor(this, Image) is { } interceptor)
                     _syscallInterceptors.Add(Image, interceptor);

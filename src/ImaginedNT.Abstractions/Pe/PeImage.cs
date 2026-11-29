@@ -156,6 +156,7 @@ public sealed class PeImage
 
     /// <summary>IMAGE_FILE_RELOCS_STRIPPED: the linker guarantees the image cannot be rebased.</summary>
     public bool IsRelocationStripped => (Characteristics & 0x0001) != 0;
+    public bool RequiresPreferredBase => IsRelocationStripped || !HasRelocations;
     public bool HasDelayImports => DataDirectories.Count > DelayImportDirectoryIndex &&
                                    DataDirectories[DelayImportDirectoryIndex].IsPresent;
 
@@ -476,6 +477,7 @@ public sealed class PeImage
 
     private void ParseRelocations()
     {
+        if (IsRelocationStripped) return;
         var dir = Directory(BaseRelocationDirectoryIndex);
         if (!dir.IsPresent) return;
         var off = RvaToFileOffset(dir.VirtualAddress);

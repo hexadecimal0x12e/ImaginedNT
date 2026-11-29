@@ -40,6 +40,7 @@ public sealed class ImaginedThread : IDisposable
     private int _terminationExitCode;
     private volatile bool _exitRequested;
     private ulong _teb, _hostRpcState, _guestRpcState;
+    private ulong _hostOleState, _guestOleState;
     private uint _hostImpersonationState;
     private bool _tebIsGuest;
     private readonly Func<ImaginedProcessContext, CancellationToken, Task<int>>? _entryPoint;
@@ -493,13 +494,16 @@ public sealed class ImaginedThread : IDisposable
             if (status != 0) throw new InvalidOperationException($"Cannot query guest thread TEB: 0x{status:X8}");
             _teb = info[1];
         }
-        // RPCRT4 stores version-specific thread data here; host thread detach must never consume the guest block.
+        // Host thread detach must never consume guest RPC or COM thread state.
         var slot = (ulong*)(_teb + 0x1698);
+        var ole = (ulong*)(_teb + 0x1758);
         var impersonating = (uint*)(_teb + 0x179c);
         if (guest)
         {
             _hostRpcState = *slot;
             *slot = _guestRpcState;
+            _hostOleState = *ole;
+            *ole = _guestOleState;
             _hostImpersonationState = *impersonating;
             *impersonating = ImpersonationToken is null ? 0u : 1u;
         }
@@ -507,6 +511,8 @@ public sealed class ImaginedThread : IDisposable
         {
             _guestRpcState = *slot;
             *slot = _hostRpcState;
+            _guestOleState = *ole;
+            *ole = _hostOleState;
             *impersonating = _hostImpersonationState;
         }
         _tebIsGuest = guest;

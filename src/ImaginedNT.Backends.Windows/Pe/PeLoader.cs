@@ -78,19 +78,14 @@ public sealed unsafe class PeLoader
         if (image.SizeOfImage == 0) throw new BadImageFormatException($"{image.FileName}: SizeOfImage is zero");
 
         var preferred = forcedBase != 0 ? forcedBase : image.ImageBase;
-        var baseAddress = _memory.MapImage(preferred, image.SizeOfImage, image.FileName);
+        if (image.RequiresPreferredBase && preferred != image.ImageBase)
+            throw new BadImageFormatException($"{image.FileName}: cannot override fixed image base 0x{image.ImageBase:X16} with 0x{preferred:X16}: base relocations are unavailable");
+        var baseAddress = _memory.MapImage(preferred, image.SizeOfImage, image.FileName, image.RequiresPreferredBase);
         var delta = baseAddress - image.ImageBase;
         var relocated = delta != 0;
 
         try
         {
-            if (relocated && !image.HasRelocations && image.IsRelocationStripped)
-                throw new BadImageFormatException($"{image.FileName}: cannot relocate: loaded at 0x{baseAddress:X16}, preferred 0x{image.ImageBase:X16}, and the image has relocations stripped");
-
-            // An image without IMAGE_FILE_RELOCS_STRIPPED and with no .reloc entries needs no
-            // fixups at all, so loading it at another base is safe.  This is what lets several
-            // imagined processes map the same fixed-looking sample image at different bases.
-
             // Sections must be present before relocations are applied: relocations patch words
             // inside the copied image data, and copying afterwards would silently undo them.
             CopyHeaders(image, baseAddress);

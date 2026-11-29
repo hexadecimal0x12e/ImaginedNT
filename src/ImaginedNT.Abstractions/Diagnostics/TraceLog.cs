@@ -36,7 +36,10 @@ public readonly record struct TraceEvent(
 public sealed class TraceLog : IDisposable
 {
     private readonly object _gate = new();
-    private readonly List<TraceEvent> _events = new();
+    private const int EventCapacity = 16_384;
+    private const long FileCapacity = 32 * 1024 * 1024;
+    private readonly Queue<TraceEvent> _events = new();
+    private TraceEvent _latest;
     private readonly TextWriter? _console;
     private StreamWriter? _file;
     private bool _disposed;
@@ -81,7 +84,7 @@ public sealed class TraceLog : IDisposable
                 return false;
             }
 
-            latest = _events[^1];
+            latest = _latest;
             return true;
         }
     }
@@ -103,10 +106,22 @@ public sealed class TraceLog : IDisposable
         {
             if (_disposed) return;
             var sequence = ++_sequence;
-            _events.Add(ev);
+            if (_events.Count == EventCapacity) _events.Dequeue();
+            _events.Enqueue(ev);
+            _latest = ev;
             _console?.WriteLine($"{ev.Timestamp:HH:mm:ss.fff} [p{ev.ProcessId}:t{ev.ThreadId}] {kind,-9} {message}");
             if (_file is not null)
             {
+                if (_file.BaseStream.Position >= FileCapacity)
+                {
+                    _file.Dispose();
+                    _file = null;
+                    File.Move(FilePath!, FilePath + ".previous", overwrite: true);
+                    _file = new StreamWriter(new FileStream(FilePath!, FileMode.Create, System.IO.FileAccess.Write, FileShare.Read))
+                    {
+                        AutoFlush = true
+                    };
+                }
                 _file.WriteLine($"{{\"ts\":\"{ev.Timestamp:O}\",\"seq\":{sequence},\"hostPid\":{Environment.ProcessId},\"managedTid\":{Environment.CurrentManagedThreadId},\"pid\":{ev.ProcessId},\"tid\":{ev.ThreadId},\"kind\":\"{kind}\",\"msg\":{JsonEscape(message)}}}");
             }
             if (Debugger.IsAttached)

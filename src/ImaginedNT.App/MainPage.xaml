@@ -4,8 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Loaded="OnLoaded"
     Unloaded="OnUnloaded"
-    Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
-    RequiresPointer="WhenFocused">
+    Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
     <NavigationView x:Name="Navigation"
                     IsSettingsVisible="True"
                     PaneDisplayMode="LeftCompact"

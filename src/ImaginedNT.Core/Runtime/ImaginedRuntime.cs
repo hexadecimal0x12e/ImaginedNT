@@ -26,6 +26,9 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     private readonly object _gate = new();
     internal object StateGate => _gate;
     private readonly DateTimeOffset _startTime = DateTimeOffset.UtcNow;
+    private long _lastInputTick = Environment.TickCount64;
+    public uint LastInputTick => unchecked((uint)Volatile.Read(ref _lastInputTick));
+    public void NoteUserInput() => Volatile.Write(ref _lastInputTick, Environment.TickCount64);
     private readonly List<ImaginedProcess> _processes = new();
     private readonly Dictionary<uint, SessionInformation> _sessions = new();
     private uint? _activeConsoleSessionId;
@@ -772,6 +775,12 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
     private static bool CanRedirectApi(ImaginedProcess? process, ApiRegistration registration)
     {
+        if ((((registration.Module is "kernel32" or "kernelbase") && registration.Name == "QueueUserWorkItem") ||
+                (registration.Module == "ntdll" && registration.Name == "RtlQueueWorkItem")) &&
+            process is not null && process.Runtime.Installation is not null &&
+            Path.GetFileName(process.ImagePath).Equals("svchost.exe", StringComparison.OrdinalIgnoreCase) &&
+            process.CommandLine.EndsWith(" -s gpsvc", StringComparison.OrdinalIgnoreCase))
+            return true;
         if (registration.Module == "pdh" ||
             (registration.Module == "kernelbase" && registration.Name is
                 ("PcwCreateQuery" or "PcwAddQueryItem" or "PcwCollectData")) ||

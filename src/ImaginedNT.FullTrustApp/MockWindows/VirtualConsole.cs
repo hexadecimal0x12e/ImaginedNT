@@ -535,53 +535,48 @@ internal sealed class VirtualConsole
 
     internal void PresentConDrvScreen(ImaginedProcess client, VirtualConsole source, CancellationToken token)
     {
-        // ConsolepWriteConsoleOutput takes a SMALL_RECT and a packed CHAR_INFO array.
-        const int bodySize = 10;
-        var message = CreateConsoleMessage(0x02000011, bodySize, ScreenWidth * ScreenHeight * 4);
-        BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(12), ScreenWidth - 1);
-        BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(14), ScreenHeight - 1);
-        message[16] = 1; // Unicode
+        var text = new StringBuilder(ScreenWidth * ScreenHeight);
+        var rows = new string[ScreenHeight];
         int x, y;
         lock (source._gate)
         {
             (x, y) = source.Cursor;
             for (var row = 0; row < ScreenHeight; row++)
             {
+                text.Clear();
                 var column = 0;
                 var cursorColumn = 0;
                 var rowOffset = row * ScreenWidth;
                 for (var i = 0; i < ScreenWidth && column < ScreenWidth; i++)
                 {
                     var ch = source._cells[rowOffset + i];
-                    if (IsWideConsoleCharacter(ch))
-                    {
-                        if (column + 1 == ScreenWidth) break;
-                        WriteCell(rowOffset + column++, ch, 0x0107); // COMMON_LVB_LEADING_BYTE
-                        WriteCell(rowOffset + column++, ch, 0x0207); // COMMON_LVB_TRAILING_BYTE
-                    }
-                    else
-                    {
-                        WriteCell(rowOffset + column++, ch, 7);
-                    }
+                    var width = IsWideConsoleCharacter(ch) ? 2 : 1;
+                    if (column + width > ScreenWidth) break;
+                    text.Append(ch);
+                    column += width;
                     if (row == y && i < x) cursorColumn = column;
                 }
                 if (row == y) x = Math.Min(cursorColumn, ScreenWidth - 1);
-                while (column < ScreenWidth) WriteCell(rowOffset + column++, ' ', 7);
+                text.Append(' ', ScreenWidth - column);
+                rows[row] = text.ToString();
             }
         }
-        SendConDrvApi(client, false, message, bodySize, token);
+        // Write each Unicode character once; conhost owns the leading/trailing cells of wide glyphs.
+        const int bodySize = 12;
+        for (var row = 0; row < ScreenHeight; row++)
+        {
+            var bytes = Encoding.Unicode.GetBytes(rows[row]);
+            var message = CreateConsoleMessage(0x02000012, bodySize, bytes.Length); // ConsolepWriteConsoleOutputString
+            BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(10), (ushort)row);
+            BinaryPrimitives.WriteUInt32LittleEndian(message.AsSpan(12), 2); // CONSOLE_REAL_UNICODE
+            bytes.CopyTo(message.AsSpan(8 + bodySize));
+            SendConDrvApi(client, false, message, bodySize, token);
+        }
 
         var cursor = CreateConsoleMessage(0x0200000A, 4, 0);
         BinaryPrimitives.WriteUInt16LittleEndian(cursor.AsSpan(8), (ushort)x);
         BinaryPrimitives.WriteUInt16LittleEndian(cursor.AsSpan(10), (ushort)y);
         SendConDrvApi(client, false, cursor, 4, token);
-
-        void WriteCell(int index, char ch, ushort attributes)
-        {
-            var offset = 8 + bodySize + index * 4;
-            BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(offset), ch);
-            BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(offset + 2), attributes);
-        }
     }
 
     private static bool IsWideConsoleCharacter(char ch) => ch is
@@ -597,6 +592,7 @@ internal sealed class VirtualConsole
         if (ready.Length < 4) return;
         var count = Math.Min(32u, BinaryPrimitives.ReadUInt32LittleEndian(ready));
         if (count == 0) return;
+        client.Runtime.NoteUserInput();
 
         const int bodySize = 8, recordSize = 20;
         var message = CreateConsoleMessage(0x01000004, bodySize, 0);

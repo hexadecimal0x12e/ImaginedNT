@@ -46,9 +46,31 @@ public static class NetApis
         return NerrSuccess;
     }
 
+    [VirtualApi("dsrole.dll", "DsRoleGetPrimaryDomainInformation", ApiCategory.Network)]
+    [VirtualApi("netapi32.dll", "DsRoleGetPrimaryDomainInformation", ApiCategory.Network)]
+    private static ulong DsRoleGetPrimaryDomainInformation(ApiCallContext c)
+    {
+        if (!c.Memory.IsWritable(c.Arg(2), 8)) return ErrorInvalidParameter;
+        c.Write(c.Arg(2), 0UL);
+        if (c.Arg(0) != 0 && !string.IsNullOrEmpty(c.ReadUnicodeString(c.Arg(0)))) return 50;
+        if (c.Arg32(1) != 1) return 124; // ERROR_INVALID_LEVEL
+
+        var name = Encoding.Unicode.GetBytes(LsaLookupApis.DomainName(c) + '\0');
+        var block = AllocateBlock(c, 48 + name.Length);
+        if (block == 0) return ErrorNotEnoughMemory;
+        // DSROLE_PRIMARY_DOMAIN_INFO_BASIC: standalone workstation, no DNS domain or domain GUID.
+        c.Write(block + 8, block + 48);
+        c.WriteBytes(block + 48, name);
+        c.Write(c.Arg(2), block);
+        c.Runtime.Trace.Info("domain role query: standalone workstation", c.Process.Id, c.Thread.Id);
+        return NerrSuccess;
+    }
+
     /// <summary>Releases a buffer returned by one of the netapi32/wkscli enumerations above.</summary>
     [VirtualApi("netutils.dll", "NetApiBufferFree", ApiCategory.Network)]
     [VirtualApi("netapi32.dll", "NetApiBufferFree", ApiCategory.Network)]
+    [VirtualApi("dsrole.dll", "DsRoleFreeMemory", ApiCategory.Network)]
+    [VirtualApi("netapi32.dll", "DsRoleFreeMemory", ApiCategory.Network)]
     private static ulong NetApiBufferFree(ApiCallContext c)
     {
         var address = c.Arg(0);

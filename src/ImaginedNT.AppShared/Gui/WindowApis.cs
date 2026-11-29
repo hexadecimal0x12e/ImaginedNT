@@ -1234,6 +1234,18 @@ public static class WindowApis
     [VirtualApi("user32.dll", "GetMessageTime", ApiCategory.Gui)]
     private static ulong GetMessageTime(ApiCallContext ctx) => unchecked((uint)Environment.TickCount64);
 
+    [VirtualApi("user32.dll", "GetLastInputInfo", ApiCategory.Gui)]
+    private static ulong GetLastInputInfo(ApiCallContext ctx)
+    {
+        if (!ctx.Memory.IsWritable(ctx.Arg(0), 8) || ctx.Read<uint>(ctx.Arg(0)) != 8)
+        {
+            ctx.SetLastError(87);
+            return 0;
+        }
+        ctx.Write(ctx.Arg(0) + 4, ctx.Runtime.LastInputTick);
+        return 1;
+    }
+
     [VirtualApi("user32.dll", "WaitMessage", ApiCategory.Gui)]
     private static ulong WaitMessage(ApiCallContext ctx) => 1;
 

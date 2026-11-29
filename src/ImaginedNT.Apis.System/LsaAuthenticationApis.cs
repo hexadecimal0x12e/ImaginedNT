@@ -11,6 +11,7 @@ namespace ImaginedNT.Core.Runtime;
 public static class LsaAuthenticationApis
 {
     private const uint Interactive = 2;
+    private const uint RemoteInteractive = 10;
     private const uint Negotiate = 0x10000;
     private const uint Msv1_0 = 0x10001;
     private const uint LogonFailure = 0xC000006D;
@@ -29,7 +30,7 @@ public static class LsaAuthenticationApis
         internal bool Trusted { get; } = trusted;
     }
 
-    private sealed record LogonSession(AccessToken Token, string Domain, string Profile, string Package, long LogonTime);
+    private sealed record LogonSession(AccessToken Token, string Domain, string Profile, string Package, uint LogonType, long LogonTime);
 
     private static readonly ConditionalWeakTable<ImaginedRuntime, ConcurrentDictionary<ulong, LogonSession>> Sessions = new();
     private static readonly ConditionalWeakTable<ImaginedProcess, ConcurrentDictionary<ulong, byte>> ReturnBuffers = new();
@@ -71,8 +72,28 @@ public static class LsaAuthenticationApis
     [VirtualApi("sspicli.dll", "LsaCallAuthenticationPackage", ApiCategory.Security, "secur32.dll!LsaCallAuthenticationPackage")]
     private static ulong CallAuthenticationPackage(ApiCallContext c)
     {
-        if (GetConnection(c) is null) return NtStatus.InvalidHandle;
-        return c.Arg32(1) is Negotiate or Msv1_0 ? NtStatus.NotSupported : NoSuchPackage;
+        if (GetConnection(c) is not { } connection) return NtStatus.InvalidHandle;
+        if (c.Arg32(1) is not (Negotiate or Msv1_0)) return NoSuchPackage;
+        if (!c.Memory.IsWritable(c.Arg(4), 8) || !c.Memory.IsWritable(c.Arg(5), 4) ||
+            !c.Memory.IsWritable(c.Arg(6), 4)) return NtStatus.AccessViolation;
+        c.Write(c.Arg(4), 0UL);
+        c.Write(c.Arg(5), 0u);
+        c.Write(c.Arg(6), NtStatus.NotSupported);
+        if (c.Arg32(1) != Negotiate || c.Arg32(3) != 24 || !c.Memory.IsReadable(c.Arg(2), 24) ||
+            c.Read<uint>(c.Arg(2)) is not (2 or 0x402)) return NtStatus.NotSupported;
+        if (!connection.Trusted || !c.Thread.EffectiveToken.IsSystem) return NtStatus.AccessDenied;
+
+        var source = c.Read<ulong>(c.Arg(2) + 4);
+        var target = c.Read<ulong>(c.Arg(2) + 12);
+        var flags = c.Read<uint>(c.Arg(2) + 20);
+        // Winlogon transfers credentials after authentication; local SAM logons have no network credentials.
+        var sessions = Sessions.GetOrCreateValue(c.Runtime);
+        var status = !sessions.ContainsKey(source) || target != 0 && !sessions.ContainsKey(target)
+            ? NoSuchLogonSession : flags == 2 ? NtStatus.Success : NtStatus.NotSupported;
+        c.Write(c.Arg(6), status);
+        c.Runtime.Trace.Info($"LSA credential transfer: source=0x{source:X}, target=0x{target:X}, flags=0x{flags:X}, status=0x{status:X8}",
+            c.Process.Id, c.Thread.Id);
+        return NtStatus.Success;
     }
 
     [VirtualApi("sspicli.dll", "LsaLogonUser", ApiCategory.Security, "secur32.dll!LsaLogonUser")]
@@ -80,7 +101,7 @@ public static class LsaAuthenticationApis
     {
         if (GetConnection(c) is not { } connection) return NtStatus.InvalidHandle;
         if (c.Arg32(3) is not (Negotiate or Msv1_0)) return NoSuchPackage;
-        if (c.Arg32(2) != Interactive) return NtStatus.NotSupported;
+        if (c.Arg32(2) is not (Interactive or RemoteInteractive)) return NtStatus.NotSupported;
         if (!c.Memory.IsWritable(c.Arg(8), 8) || !c.Memory.IsWritable(c.Arg(9), 4) || !c.Memory.IsWritable(c.Arg(10), 8) ||
             !c.Memory.IsWritable(c.Arg(11), 8) || !c.Memory.IsWritable(c.Arg(12), 0x30) || !c.Memory.IsWritable(c.Arg(13), 4))
             return NtStatus.AccessViolation;
@@ -124,7 +145,7 @@ public static class LsaAuthenticationApis
             $@"C:\Users\{token.User.Name}";
         profilePath = c.Process.ExpandEnvironmentVariables(profilePath);
         var logon = new LogonSession(token, localName, profilePath,
-            c.Arg32(3) == Negotiate ? "Negotiate" : "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0", DateTime.UtcNow.ToFileTimeUtc());
+            c.Arg32(3) == Negotiate ? "Negotiate" : "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0", c.Arg32(2), DateTime.UtcNow.ToFileTimeUtc());
         var profile = AllocateRecord(c, InteractiveProfileSize, [], out var profileLength,
             (72, profilePath), (88, token.User.Name), (104, profilePath), (136, localName));
         if (profile == 0) return NtStatus.NoMemory;
@@ -171,8 +192,8 @@ public static class LsaAuthenticationApis
             (0xB8, session.Profile), (0xC8, session.Profile));
         if (data == 0) return NtStatus.NoMemory;
         c.Write(data, (uint)LogonSessionDataSize);
-        c.Write(data + 4, id);
-        c.Write(data + 0x40, Interactive);
+        c.Write(data + 8, id);
+        c.Write(data + 0x40, session.LogonType);
         c.Write(data + 0x44, session.Token.SessionId);
         c.Write(data + 0x48, data + LogonSessionDataSize);
         c.Write(data + 0x50, session.LogonTime);
@@ -247,8 +268,11 @@ public static class LsaAuthenticationApis
             if (!c.Memory.TryRead(address, bytes.AsSpan(0, length))) return NtStatus.AccessViolation;
             var input = scratch + 8;
             c.WriteBytes(input, bytes);
-            if (!c.TryInvokeGuestExport("sechost.dll", "CredIsProtectedW", [input, scratch], out var result, out _) || result == 0)
+            if (!c.TryInvokeGuestExport("sechost.dll", "CredIsProtectedW", [input, scratch], out var result, out var error) || result == 0)
+            {
+                c.Runtime.Trace.Warn($"LSA credential protection query failed: lastError={c.LastError}, error={error}", c.Process.Id, c.Thread.Id);
                 return LogonFailure;
+            }
             var protection = c.Read<uint>(scratch);
             if (protection == 0)
             {
@@ -259,10 +283,14 @@ public static class LsaAuthenticationApis
             var characters = (uint)length / 2 + 1;
             var plaintext = input + length + 2;
             c.Write(scratch + 4, characters);
-            var flags = protection == 3 ? 3UL : 1UL; // AS_SELF, optionally ALLOW_TO_SYSTEM.
-            if (!c.TryInvokeGuestExport("sechost.dll", "CredUnprotectEx", [flags, input, characters, plaintext, scratch + 4],
-                out result, out _) || result == 0)
+            // Older CredIsProtectedW maps system-protected blobs to user/trusted protection too.
+            var flags = protection == 3 || c.Thread.EffectiveToken.IsSystem ? 3UL : 1UL;
+            if (!c.TryInvokeGuestExport("sechost.dll", "CredUnprotectEx", [flags, input, (uint)length / 2, plaintext, scratch + 4],
+                out result, out error) || result == 0)
+            {
+                c.Runtime.Trace.Warn($"LSA credential decryption failed: protection={protection}, flags={flags}, lastError={c.LastError}, error={error}", c.Process.Id, c.Thread.Id);
                 return LogonFailure;
+            }
             var count = c.Read<uint>(scratch + 4);
             if (count > characters) return LogonFailure;
             var size = (int)count * 2;

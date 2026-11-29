@@ -219,6 +219,14 @@ internal static class GdiApis
     [VirtualApi("win32u.dll", "NtGdiExtEscape", ApiCategory.Gui)]
     private static ulong ExtEscape(ApiCallContext c)
     {
+        if (c.Arg32(3) == 0x13 && c.Arg32(4) == 0x30 && c.Arg(5) != 0 &&
+            Path.GetFileName(c.Process.ImagePath).Equals("fontdrvhost.exe", StringComparison.OrdinalIgnoreCase) &&
+            c.Read<uint>(c.Arg(5)) == 0)
+        {
+            // Win2D/GDI renders fonts directly, so no kernel font requests are queued here.
+            while (!c.Thread.TerminationRequested && !c.Process.IsTerminating) Thread.Sleep(50);
+            throw new GuestThreadExitException(c.Thread.TerminationExitCode);
+        }
         var escapes = UnsupportedEscapes.GetOrCreateValue(c.Runtime);
         lock (escapes)
             if (escapes.Add(c.ArgInt32(3))) c.Runtime.Trace.Warn($"GDI escape unsupported: code=0x{c.Arg32(3):X}, input={c.Arg32(4)}, output={c.Arg32(6)}", c.Process.Id, c.Thread.Id);

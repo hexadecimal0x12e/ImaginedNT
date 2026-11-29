@@ -448,6 +448,7 @@ internal static class ConsoleApis
         var address = c.Arg(1);
         while (written < length && console.TryDequeueKey(out var key))
         {
+            c.Runtime.NoteUserInput();
             if (synthetic == 0) firstKey = key.VirtualKey;
             address += (ulong)WriteKeyRecord(c, address, key.VirtualKey, key.ScanCode, key.Character, key.ControlState, key.Down);
             written++;

@@ -71,6 +71,7 @@
                                 <Button Content="新建会话" Click="OnNewSession" />
                                 <Button Content="锁定" Click="OnLock" />
                                 <Button Content="注销" Click="OnSignOut" />
+                                <Button Content="使运行时崩溃" Click="OnCrashRequested" />
                                 <Button Content="电源选项">
                                     <Button.Flyout>
                                         <MenuFlyout>

@@ -63,6 +63,11 @@ internal sealed class WindowsInstallation
 
     internal void InitializeNativeState(ImaginedProcess process, PeMappedImage module)
     {
+        if (module.Image.FileName.Equals("userinit.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            InitializePebReferences(process, module);
+            return;
+        }
         if (ApiRegistry.NormalizeModule(module.Image.FileName) == "user32")
         {
             InitializeUserState(process, module);
@@ -92,9 +97,14 @@ internal sealed class WindowsInstallation
         if (Convert.ToHexString(SHA256.HashData(module.Image.Data.Span)) !=
             "A1331A9B4C8CCA6CCDDA97EFA7B57FE249CB1753B0EE9C212A41856866C21B23")
             throw new PlatformNotSupportedException("The Windows USER32 build has no CSR connection layout.");
+        InitializePebReferences(process, module);
+    }
+
+    private static void InitializePebReferences(ImaginedProcess process, PeMappedImage module)
+    {
         InitializeGuestPeb(process);
         var count = 0;
-        // Keep native USER32's PEB writes out of the host PEB. mov r32,imm32 zero-extends to 64 bits.
+        // Native session checks and USER32 state must use the guest PEB.
         foreach (var section in module.Image.Sections.Where(s => s.IsExecutable))
         {
             var bytes = module.Image.ReadRva(section.VirtualAddress, checked((int)section.SizeOfRawData));
@@ -111,7 +121,7 @@ internal sealed class WindowsInstallation
         }
         if (!Native.NativeMethods.FlushInstructionCache(Native.NativeMethods.GetCurrentProcess(), (nint)module.BaseAddress,
             (nuint)module.Image.SizeOfImage)) throw new Win32Exception(Marshal.GetLastWin32Error());
-        process.Trace.Emit(TraceKind.Image, $"USER32 guest PEB initialized: address=0x{process.UserPebAddress:X}, references={count}", process.Id);
+        process.Trace.Emit(TraceKind.Image, $"{module.Image.FileName} guest PEB initialized: address=0x{process.UserPebAddress:X}, references={count}", process.Id);
     }
 
     private static void InitializeGuestPeb(ImaginedProcess process)

@@ -1300,6 +1300,7 @@ public sealed class WindowManager : IDisposable
 
     public void PointerMove(int x, int y)
     {
+        _runtime.NoteUserInput();
         WindowHit hit;
         lock (_gate)
         {
@@ -1344,6 +1345,7 @@ public sealed class WindowManager : IDisposable
 
     public void MouseDown(WindowHit hit, int button)
     {
+        _runtime.NoteUserInput();
         lock (_gate)
         {
             if (!hit.IsValid || !CanInputLocked(hit.Handle)) return;
@@ -1374,6 +1376,7 @@ public sealed class WindowManager : IDisposable
 
     public void MouseUp(int x, int y, int button)
     {
+        _runtime.NoteUserInput();
         lock (_gate)
         {
             SyncDesktopLocked();
@@ -1443,6 +1446,7 @@ public sealed class WindowManager : IDisposable
 
     public void MouseWheel(WindowHit hit, int delta)
     {
+        _runtime.NoteUserInput();
         lock (_gate)
         {
             if (!hit.IsValid || !CanInputLocked(hit.Handle)) return;
@@ -1478,6 +1482,7 @@ public sealed class WindowManager : IDisposable
     private bool SetKey(int virtualKey, bool down, uint scanCode, bool extended, bool wasDown)
     {
         if (virtualKey < 0 || virtualKey > 255) return false;
+        _runtime.NoteUserInput();
         lock (_gate)
         {
             SyncDesktopLocked();
@@ -1501,6 +1506,7 @@ public sealed class WindowManager : IDisposable
 
     public bool Character(char character, uint scanCode = 0, bool extended = false, uint repeatCount = 1)
     {
+        _runtime.NoteUserInput();
         lock (_gate)
         {
             SyncDesktopLocked();

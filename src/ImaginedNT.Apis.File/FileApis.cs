@@ -79,8 +79,8 @@ public static partial class FileApis
         {
             if (disposition != CreateDisposition.Open) return NtStatus.NotSupported;
             if ((options & CreateOptions.DirectoryFile) != 0 &&
-                ctx.Runtime.GetSession(ctx.Process.SessionId) is { } session &&
-                path.Equals(session.AppContainerNamedPipesPath, StringComparison.OrdinalIgnoreCase))
+                ctx.Runtime.Sessions.Any(session =>
+                    path.Equals(session.AppContainerNamedPipesPath, StringComparison.OrdinalIgnoreCase)))
             {
                 if (!ctx.Thread.EffectiveToken.IsSystem) return NtStatus.AccessDenied;
                 if (ctx.ObjectManager.Open(path) is not DirectoryObject directory) return NtStatus.ObjectNameNotFound;

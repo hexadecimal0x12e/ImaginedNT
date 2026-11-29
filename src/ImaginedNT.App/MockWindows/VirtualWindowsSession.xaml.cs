@@ -566,6 +566,10 @@ public sealed partial class VirtualWindowsSession : Page
         LogOutput.Visibility = LogWindowToggleButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         RefreshLog();
     }
+    private void OnCrashRequested(object sender, RoutedEventArgs e)
+    {
+        Environment.FailFast("Crash requested by user");
+    }
 
     private void RefreshLog()
     {
