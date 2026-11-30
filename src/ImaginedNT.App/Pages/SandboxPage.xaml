@@ -1,3 +1,23 @@
 <Page x:Class="ImaginedNT.App.Pages.SandboxPage" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
- <ScrollViewer><StackPanel Spacing="12" MaxWidth="800" HorizontalAlignment="Left"><TextBlock Text="停止会话后可修改，下次启动时生效。" TextWrapping="Wrap"/><TextBlock Text="选择包含 NTFS 卷的 VHD 或 VHDX。" TextWrapping="Wrap"/><ContentControl x:Name="Controls" IsEnabled="False" HorizontalContentAlignment="Stretch"><StackPanel Spacing="12"><TextBox x:Name="RootInput" Header="系统磁盘镜像（C:）" IsReadOnly="True" TextWrapping="Wrap"/><Button x:Name="ChooseRootButton" Content="选择磁盘镜像…"/><TextBlock Text="其他驱动器" FontWeight="SemiBold"/><ListView x:Name="DriveList" MaxHeight="300"/><StackPanel Orientation="Horizontal" Spacing="8"><ComboBox x:Name="DriveLetterInput" MinWidth="80"/><Button x:Name="AddDriveButton" Content="挂载磁盘镜像…"/><Button x:Name="RemoveDriveButton" Content="移除选中驱动器"/></StackPanel><TextBlock Text="来宾写入会直接更新所选磁盘镜像。" TextWrapping="Wrap"/></StackPanel></ContentControl></StackPanel></ScrollViewer>
+    <ScrollViewer>
+        <StackPanel Spacing="12" MaxWidth="800" HorizontalAlignment="Left">
+            <TextBlock Text="停止会话后可修改，下次启动时生效。" TextWrapping="Wrap"/>
+            <TextBlock Text="选择包含 NTFS 卷的 VHDX。" TextWrapping="Wrap"/>
+            <ContentControl x:Name="Controls" IsEnabled="False" HorizontalContentAlignment="Stretch">
+                <StackPanel Spacing="12">
+                    <TextBox x:Name="RootInput" Header="系统磁盘镜像（C:）" IsReadOnly="True" TextWrapping="Wrap"/>
+                    <Button x:Name="ChooseRootButton" Content="选择磁盘镜像…"/>
+                    <TextBlock Text="其他驱动器" FontWeight="SemiBold"/>
+                    <ListView x:Name="DriveList" MaxHeight="300"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <ComboBox x:Name="DriveLetterInput" MinWidth="80"/>
+                        <Button x:Name="AddDriveButton" Content="挂载磁盘镜像…"/>
+                        <Button x:Name="RemoveDriveButton" Content="移除选中驱动器"/>
+                    </StackPanel>
+                    <TextBlock Text="来宾写入会直接更新所选磁盘镜像。" TextWrapping="Wrap"/>
+                </StackPanel>
+            </ContentControl>
+        </StackPanel>
+    </ScrollViewer>
 </Page>
+

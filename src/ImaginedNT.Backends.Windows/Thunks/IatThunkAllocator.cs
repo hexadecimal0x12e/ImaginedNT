@@ -58,6 +58,8 @@ public sealed unsafe class IatThunkAllocator : IDisposable
     private int _guestImageCount;
     private int _nextStub;
     private int _nextThreadTrampoline;
+    private readonly List<ulong> _threadTrampolinePages = new();
+    private ulong _threadTrampolinePage;
     private readonly List<ulong> _nativePages = new();
     private int _nextNativeOffset = PageSize;
     private ulong _lazyFailureThunk;
@@ -164,9 +166,22 @@ public sealed unsafe class IatThunkAllocator : IDisposable
         lock (_gate)
         {
             if (_disposed || contextAddress == 0) return 0;
-            if (_nextThreadTrampoline >= MaxThreadTrampolines) return 0;
-            var address = _pageAddress + ThreadTrampolineOffset + (ulong)(_nextThreadTrampoline++ * ThreadTrampolineSize);
-            var trampoline = X64StubEmitter.EmitThreadExitTrampoline(address, contextAddress, _restoreStubAddress);
+            if (_nextThreadTrampoline >= (_threadTrampolinePages.Count == 0 ? MaxThreadTrampolines : PageSize / ThreadTrampolineSize))
+            {
+                var page = NativeMethods.VirtualAlloc(IntPtr.Zero, (UIntPtr)PageSize,
+                    NativeMethods.MEM_RESERVE | NativeMethods.MEM_COMMIT, NativeMethods.PAGE_EXECUTE_READWRITE);
+                if (page == IntPtr.Zero)
+                {
+                    _trace?.Error($"thread exit trampoline page allocation failed (err={Marshal.GetLastWin32Error()})");
+                    return 0;
+                }
+                _threadTrampolinePage = (ulong)(long)page;
+                _threadTrampolinePages.Add(_threadTrampolinePage);
+                _nextThreadTrampoline = 0;
+            }
+            var address = (_threadTrampolinePages.Count == 0 ? _pageAddress + ThreadTrampolineOffset : _threadTrampolinePage) +
+                (ulong)(_nextThreadTrampoline++ * ThreadTrampolineSize);
+            var trampoline = X64StubEmitter.EmitThreadExitTrampoline(contextAddress, _restoreStubAddress);
             fixed (byte* p = trampoline)
             {
                 Buffer.MemoryCopy(p, (void*)(long)address, ThreadTrampolineSize, trampoline.Length);
@@ -333,6 +348,9 @@ public sealed unsafe class IatThunkAllocator : IDisposable
             foreach (var page in _apiPages)
                 NativeMethods.VirtualFree((IntPtr)(long)page, UIntPtr.Zero, NativeMethods.MEM_RELEASE);
             _apiPages.Clear();
+            foreach (var page in _threadTrampolinePages)
+                NativeMethods.VirtualFree((IntPtr)(long)page, UIntPtr.Zero, NativeMethods.MEM_RELEASE);
+            _threadTrampolinePages.Clear();
             foreach (var page in _nativePages)
                 NativeMethods.VirtualFree((IntPtr)(long)page, UIntPtr.Zero, NativeMethods.MEM_RELEASE);
             _nativePages.Clear();

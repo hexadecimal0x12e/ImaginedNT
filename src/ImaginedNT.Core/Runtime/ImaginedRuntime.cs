@@ -52,6 +52,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     private static ImaginedRuntime? _diagnosticRuntime;
     private IntPtr _diagnosticHandler;
     internal WindowsInstallation? Installation { get; }
+    private readonly SandboxFileSystem _imageFileSystem;
     internal CsrServer Csr { get; } = new();
     internal string AlpcNamespace { get; } = Guid.NewGuid().ToString("N");
     internal HashSet<NativeAlpcPort> AlpcPorts { get; } = new();
@@ -95,6 +96,11 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         foreach (var source in _dllRedirects.Keys) ResolveLibraryName(source);
         var console = Options.TraceToConsole ? (Options.DiagnosticWriter ?? Console.Error) : null;
         Trace = new TraceLog(console, Options.WriteTrace ? Options.TraceFile : null, Options.VerboseMode);
+        _imageFileSystem = new SandboxFileSystem(Options.SandboxRoot, Options.AllowFileWrites, Trace, drives: Options.Drives,
+            windowsInstallation: Installation?.Root, registryOverlay: Options.RegistryOverlayRoot)
+        {
+            RestrictImageLoadsToDrives = Options.RestrictImageLoadsToDrives
+        };
         ResourceModules = new ResourceModuleCache(Trace);
         Etw = new EtwEventRecorder(Options.VerboseMode);
         Security = new SecurityAccounts(Trace, Installation is { } installation
@@ -139,7 +145,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
         Apis = new ApiRegistry();
         NativeDeclarations = new NativeApiRegistry();
-        NativeApis = Options.NativeForwarderFactory?.Invoke(Trace) ?? new NativeForwarder(Trace, 0);
+        NativeApis = new ImageCheckedNativeForwarder(Options.NativeForwarderFactory?.Invoke(Trace) ?? new NativeForwarder(Trace, 0),
+            () => GetCurrentThread()?.Process.FileSystem ?? PrimaryProcess?.FileSystem ?? _imageFileSystem);
         Thunks = new IatThunkAllocator(Trace);
         Thunks.EnterHostContext = () => GetCurrentThread()?.SwitchTebState(false) ?? false;
         Thunks.LeaveHostContext = () => { GetCurrentThread()?.SwitchTebState(true); };
@@ -206,7 +213,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     public void RegisterLibrary(string path)
     {
         ObjectDisposedException.ThrowIf(_disposed || IsBugChecked, this);
-        var fullPath = Path.GetFullPath(path);
+        var fullPath = _imageFileSystem.MapImagePath(path);
         var image = PeImage.Load(fullPath);
         if (!image.IsDll || !image.Is64Bit || image.Machine != PeMachine.Amd64)
             throw new BadImageFormatException($"{path}: expected a Windows x64 DLL");
@@ -232,13 +239,15 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     }
 
     /// <summary>解析 DLL 重定向链；模块名不区分大小写，可省略 .dll。</summary>
-    public string ResolveLibraryName(string name, string? importingPath = null)
+    public string ResolveLibraryName(string name, string? importingPath = null, ImaginedProcess? process = null)
     {
         HashSet<string>? visited = null;
         while (true)
         {
             var key = ApiRegistry.NormalizeModule(name);
-            var target = _dllRedirects.GetValueOrDefault(key) ?? Installation?.Resolve(name, importingPath) ?? name;
+            var target = _dllRedirects.GetValueOrDefault(key) ??
+                (process ?? GetCurrentThread()?.Process)?.ResolveSideBySideLibrary(name, importingPath) ??
+                Installation?.Resolve(name, importingPath) ?? name;
             if (string.Equals(target, name, StringComparison.OrdinalIgnoreCase)) return name;
             if (!(visited ??= new(StringComparer.OrdinalIgnoreCase)).Add(key))
                 throw new ArgumentException($"DLL redirect cycle at '{name}'");
@@ -597,6 +606,15 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     /// <summary>Raised once when a virtual process signals its exit, before its resources are disposed.</summary>
     public event Action<ImaginedProcess>? ProcessExited;
     public event Action<ImaginedThread>? ThreadExited;
+    public event Action<ImaginedProcess, ImageImportException>? ImageLoadFailed;
+
+    internal void ReportImageLoadFailure(ImaginedProcess process, ImageImportException error)
+    {
+        if (ImageLoadFailed is not { } handlers) return;
+        foreach (Action<ImaginedProcess, ImageImportException> handler in handlers.GetInvocationList())
+            try { handler(process, error); }
+            catch (Exception ex) { Trace.Warn($"image load error notification failed: {ex}", process.Id); }
+    }
 
     internal void OnThreadExited(ImaginedThread thread)
     {
@@ -663,12 +681,32 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     {
         if (_disposed || IsBugChecked || process?.DisposalRequested == true || process?.IsTerminating == true)
             throw new OperationCanceledException("runtime or process is stopping during import resolution");
-        if (TryResolveImport(import, process: process, importingPath: importingPath) is { } resolved) return resolved;
+        try
+        {
+            if (TryResolveImport(import, process: process, importingPath: importingPath) is { } resolved) return resolved;
+        }
+        catch (FileNotFoundException ex)
+        {
+            throw new ImageImportException(Path.GetFileName(ex.FileName ?? import.ModuleName),
+                import.DisplayName, true, ex.Message);
+        }
 
         var message = $"unresolved import {import.ModuleName}!{import.DisplayName} " +
                       $"(policy={Options.ImportPolicy}, nativeForwarding={Options.AllowNativeForwarding}, " +
                       $"nativeFallback={Options.AllowUnimplementedApiForwarding})";
-        if (Options.FailOnUnresolvedImport) throw new BadImageFormatException(message);
+        if (Options.FailOnUnresolvedImport)
+        {
+            if (process is not null && Options.AllowNativeForwarding && Options.ImportPolicy != ImportPolicy.ManagedOnly &&
+                IsNativeForwardingAllowed(import.ModuleName, import.Name, import.Ordinal))
+            {
+                var moduleName = ResolveLibraryName(import.ModuleName, importingPath, process);
+                var missing = process.FindModuleByName(moduleName) is null &&
+                    process.FindLibraryPath(moduleName, importingPath, includeSystem: true) is null &&
+                    (Installation is not null || NativeApis.GetModuleHandle(moduleName) == IntPtr.Zero);
+                throw new ImageImportException(moduleName, import.DisplayName, missing, message);
+            }
+            throw new BadImageFormatException(message);
+        }
         Trace.Warn(message);
         var failThunk = Thunks.Register(frame =>
         {
@@ -806,7 +844,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     internal ImportResolution? TryResolvePartialDelayImport(PeImport import, string? importingPath, ImaginedProcess process)
     {
         if (IsSecurityServer(process) && IsLsaModule(import.ModuleName)) return null;
-        var resolved = ResolveLibraryName(import.ModuleName, importingPath);
+        var resolved = ResolveLibraryName(import.ModuleName, importingPath, process);
         if (!Apis.IsPartiallyImagined(resolved)) return null;
         if (!Apis.TryGetExact(resolved, import.DisplayName, out var registration) || registration is null)
             Apis.TryGet(resolved, import.DisplayName, out registration);
@@ -909,7 +947,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         string? importingPath = null, int depth = 0)
     {
         if (depth >= 64) throw new BadImageFormatException($"export forwarder cycle at {import.ModuleName}!{import.DisplayName}");
-        var redirected = ResolveLibraryName(import.ModuleName, importingPath);
+        var redirected = ResolveLibraryName(import.ModuleName, importingPath, process);
         if (!string.Equals(redirected, import.ModuleName, StringComparison.OrdinalIgnoreCase))
         {
             import = new PeImport

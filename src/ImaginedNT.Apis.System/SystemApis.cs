@@ -176,7 +176,7 @@ public static class SystemApis
             c.Runtime.Trace.Info($"service dispatcher starting: {service}, main=0x{main:X16}", c.Process.Id, c.Thread.Id);
             var thread = c.Process.CreateThreadAt(main, serviceArgs, name: $"service-{service}", arguments: [1, serviceArgs]);
             serviceThreads.Add((thread, serviceArgs, service));
-            ServiceControlApis.NoteServiceRunning(c.Runtime, service);
+            ServiceControlApis.NoteServiceRunning(c.Runtime, service, c.Process.Id);
             started = true;
         }
         c.Runtime.Trace.Info($"service dispatcher table: pid={c.Process.Id}, target={targetService ?? "<all>"}, " +
@@ -991,18 +991,33 @@ public static class SystemApis
             ctx.SetLastError(126);
             return 0;
         }
-        var handle = ctx.Runtime.NativeApis.GetModuleHandle(name);
-        if (handle == IntPtr.Zero)
+        try
         {
-            ctx.Runtime.Trace.Info($"GetModuleHandle: module '{name}' not found (host)", ctx.Process.Id, ctx.Thread.Id);
-            ctx.SetLastError(126);
+            var handle = ctx.Runtime.NativeApis.GetModuleHandle(name);
+            if (handle == IntPtr.Zero)
+            {
+                ctx.Runtime.Trace.Info($"GetModuleHandle: module '{name}' not found (host)", ctx.Process.Id, ctx.Thread.Id);
+                ctx.SetLastError(126);
+            }
+            return (ulong)(long)handle;
         }
-        return (ulong)(long)handle;
+        catch (NtFileException ex)
+        {
+            ctx.SetLastError(Win32FromStatus(ex.Status));
+            return 0;
+        }
     }
 
     [VirtualApi("kernel32.dll", "GetProcAddress", ApiCategory.Library)]
     private static ulong GetProcAddress(ApiCallContext ctx)
-        => ResolveProcedureAddress(ctx, ctx.Arg(0), ctx.Arg(1));
+    {
+        try { return ResolveProcedureAddress(ctx, ctx.Arg(0), ctx.Arg(1)); }
+        catch (NtFileException ex)
+        {
+            ctx.SetLastError(Win32FromStatus(ex.Status));
+            return 0;
+        }
+    }
 
     [VirtualApi("ntdll.dll", "LdrGetProcedureAddress", ApiCategory.Library)]
     private static ulong LdrGetProcedureAddress(ApiCallContext ctx)
@@ -1086,9 +1101,18 @@ public static class SystemApis
 
     private static nint LoadResourceModule(ApiCallContext ctx, string path)
     {
-        var handle = ctx.Runtime.ResourceModules.Load(path, out var error);
-        if (handle == 0) ctx.SetLastError(error);
-        return handle;
+        try
+        {
+            path = ctx.Process.FileSystem.MapImagePath(path);
+            var handle = ctx.Runtime.ResourceModules.Load(path, out var error);
+            if (handle == 0) ctx.SetLastError(error);
+            return handle;
+        }
+        catch (NtFileException ex)
+        {
+            ctx.SetLastError(Win32FromStatus(ex.Status));
+            return 0;
+        }
     }
 
     [VirtualApi("user32.dll", "LoadStringW", ApiCategory.Library,
@@ -1357,7 +1381,19 @@ public static class SystemApis
 
     private static ulong LoadLibrary(ApiCallContext ctx, string? name)
     {
-        var result = LoadLibraryCore(ctx, name);
+        ulong result;
+        try { result = LoadLibraryCore(ctx, name); }
+        catch (NtFileException ex)
+        {
+            ctx.SetLastError(Win32FromStatus(ex.Status));
+            return 0;
+        }
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or System.Xml.XmlException)
+        {
+            ctx.Runtime.Trace.Warn($"{ctx.Name}('{name}') failed: {ex}", ctx.Process.Id, ctx.Thread.Id);
+            ctx.SetLastError(14001);
+            return 0;
+        }
         if (ctx.Runtime.Options.MatchesTraceCommand(ctx.Process))
             ctx.Runtime.Trace.Info($"LoadLibrary('{name}') -> 0x{result:X}, lastError={ctx.LastError}",
                 ctx.Process.Id, ctx.Thread.Id);

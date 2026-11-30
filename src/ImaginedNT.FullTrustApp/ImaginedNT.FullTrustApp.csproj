@@ -23,6 +23,7 @@
 		<WindowsAppSdkDeploymentManagerInitialize>false</WindowsAppSdkDeploymentManagerInitialize>
 	</PropertyGroup>
 	<ItemGroup>
+		<PackageReference Include="LTRData.DiscUtils" Version="1.0.91" />
 		<None Remove="MockWindows\VirtualWindowsSession.xaml" />
 	</ItemGroup>
 

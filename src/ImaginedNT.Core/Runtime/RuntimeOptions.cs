@@ -120,6 +120,12 @@ public sealed class RuntimeOptions
     /// <summary>是否修补已加载映像中的直接系统调用指令以进行拦截，默认为 false。</summary>
     public bool InterceptSyscalls { get; set; }
 
+    /// <summary>需要换址且缺少重定位表时，自动尝试重建重定位表，默认开启。</summary>
+    public bool AutoRepairRelocations { get; set; } = true;
+
+    /// <summary>加载 PE 和库之前检查路径是否属于已挂载的虚拟驱动器</summary>
+    public bool RestrictImageLoadsToDrives { get; set; } = false;
+
     /// <summary>无父进程时的默认会话，在运行时启动时创建。</summary>
     public uint DefaultSessionId { get; set; }
 

@@ -127,6 +127,14 @@
                     </Grid>
                 </Grid>
             </Border>
+            <Grid x:Name="LogOverlay" Visibility="Collapsed">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <TextBox x:Name="LogOutput" Grid.Row="1" IsReadOnly="True" AcceptsReturn="True"
+                         FontFamily="Consolas" ScrollViewer.VerticalScrollBarVisibility="Auto" />
+            </Grid>
         </Grid>
     </Grid>
 </Window>

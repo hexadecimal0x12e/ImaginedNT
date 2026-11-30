@@ -1,4 +1,4 @@
-using ImaginedNT.Core.Diagnostics;
+﻿using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Runtime;
 using ImaginedNT.FullTrustApp.Hosting;
 using Windows.UI.Xaml;
@@ -18,6 +18,7 @@ public sealed partial class VirtualWindowsSession : Page
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(60) };
     private HostSession? _session;
     private VirtualSessionSnapshot[] _sessions = [];
+    private bool _pageScaleReady;
     private bool _updating;
     private bool _busy;
     private int _logTicks;
@@ -34,7 +35,45 @@ public sealed partial class VirtualWindowsSession : Page
     public VirtualWindowsSession()
     {
         InitializeComponent();
+        try
+        {
+            if (Windows.Storage.ApplicationData.Current.LocalSettings.Values["VirtualWindowsSession.PageScale"] is double scale &&
+                !double.IsNaN(scale) && !double.IsInfinity(scale))
+                PageScaleSlider.Value = Math.Clamp(scale, PageScaleSlider.Minimum, PageScaleSlider.Maximum);
+        }
+        catch (Exception ex)
+        {
+            AppRuntime.ReportError("读取页面缩放", ex);
+        }
+        _pageScaleReady = true;
         _timer.Tick += OnTick;
+    }
+
+    private void OnGamepadControlExited(object? sender, EventArgs e) => MoreOptionFlyoutButton.Focus(FocusState.Keyboard);
+
+    private void OnPageViewportSizeChanged(object sender, SizeChangedEventArgs e) => UpdatePageScale();
+
+    private void OnPageScaleChanged(object sender, Windows.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        UpdatePageScale();
+        if (!_pageScaleReady) return;
+        try
+        {
+            Windows.Storage.ApplicationData.Current.LocalSettings.Values["VirtualWindowsSession.PageScale"] = e.NewValue;
+        }
+        catch (Exception ex)
+        {
+            AppRuntime.ReportError("保存页面缩放", ex);
+        }
+    }
+
+    private void UpdatePageScale()
+    {
+        if (PageContent is null || PageViewport is null || PageScaleSlider is null || PageScaleTransform is null ||
+            PageViewport.ActualWidth <= 0 || PageViewport.ActualHeight <= 0) return;
+        PageScaleTransform.ScaleX = PageScaleTransform.ScaleY = PageScaleSlider.Value / 100;
+        PageContent.Width = PageViewport.ActualWidth / PageScaleTransform.ScaleX;
+        PageContent.Height = PageViewport.ActualHeight / PageScaleTransform.ScaleY;
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -211,8 +250,6 @@ public sealed partial class VirtualWindowsSession : Page
         PollConsoleDiagnostics();
         SasButton.IsEnabled = !_busy && secure && selected is not null;
         SystemConsoleButton.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
-        SignInButton.Visibility = !native && selected?.State is (VirtualSessionState.SignedOut or VirtualSessionState.Locked)
-            ? Visibility.Visible : Visibility.Collapsed;
         var logonConsole = secure && console is { ForLogonUi: true } &&
             selected?.State is (VirtualSessionState.SignedOut or VirtualSessionState.SigningIn or VirtualSessionState.Locked);
         SystemConsoleButton.Content = logonConsole ? "打开登录控制台" : "新建命令提示符";

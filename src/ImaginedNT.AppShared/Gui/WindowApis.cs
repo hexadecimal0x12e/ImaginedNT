@@ -174,6 +174,11 @@ public static class WindowApis
             return 0;
         }
 
+        if ((style & Win32.WS_CHILD) == 0 && menu == 0 && windowClass.MenuName is { Length: > 0 } menuName)
+        {
+            menu = GuestMenus.Load(ctx, instance == 0 ? windowClass.Instance : instance, menuName);
+            if (menu == 0) ctx.Runtime.Trace.Warn($"window class menu load failed: class='{windowClass.Name}', menu='{menuName}'", ctx.Process.Id, ctx.Thread.Id);
+        }
         var window = manager.CreateWindow(ctx.Process.Id, ctx.Thread.Id, windowClass, title, style, exStyle,
             x, y, width, height, parent, menu, instance, ctx.Name == "CreateWindowInBand" ? ctx.Arg32(12) : 1u);
         if (window is null)
@@ -309,6 +314,25 @@ public static class WindowApis
         ulong wParam, long lParam)
     {
         if (handle == 0 || !manager.TryGetWindow(handle, out var window) || window is null) return 0;
+        if (window.StatusBar is not null && StatusBarControl.Handles(message))
+            return manager.UpdateStatusBar(() => StatusBarControl.Handle(ctx, manager, window, message, wParam, lParam));
+        if (window.ClassName.Equals("EDIT", StringComparison.OrdinalIgnoreCase) && message == Win32.WM_CHAR)
+        {
+            if ((window.Style & 0x800) != 0) return 0;
+            var text = manager.GetTitle(handle);
+            var character = (char)wParam;
+            if (character == '\b')
+            {
+                if (text.Length == 0) return 0;
+                text = text[..^1];
+            }
+            else if (character == '\r' && (window.Style & 0x4) != 0) text += "\r\n";
+            else if (!char.IsControl(character)) text += character;
+            else return 0;
+            manager.SetTitle(handle, text);
+            manager.PostCommand(window.Parent, handle, 0x300);
+            return 0;
+        }
         switch (message)
         {
             case Win32.WM_NCCREATE:
@@ -369,7 +393,7 @@ public static class WindowApis
                 manager.SetTitle(handle, lParam == 0 ? string.Empty : ctx.ReadUnicodeString(unchecked((ulong)lParam)));
                 return 1;
             case Win32.WM_GETTEXT:
-                return WriteGuestString(ctx, wParam, (int)lParam, manager.GetTitle(handle), ansi: false);
+                return WriteGuestString(ctx, unchecked((ulong)lParam), unchecked((int)wParam), manager.GetTitle(handle), ansi: false);
             case Win32.WM_GETTEXTLENGTH:
                 return (ulong)manager.GetTitle(handle).Length;
             case Win32.WM_ERASEBKGND:
@@ -752,6 +776,14 @@ public static class WindowApis
     [VirtualApi("user32.dll", "IsWindowEnabled", ApiCategory.Gui)]
     private static ulong IsWindowEnabled(ApiCallContext ctx) =>
         Manager(ctx).IsEnabled(ctx.Arg(0)) ? 1UL : 0UL;
+
+    [VirtualApi("user32.dll", "GhostWindowFromHungWindow", ApiCategory.Gui, "win32u!NtUserGhostWindowFromHungWindow")]
+    [VirtualApi("user32.dll", "HungWindowFromGhostWindow", ApiCategory.Gui, "win32u!NtUserHungWindowFromGhostWindow")]
+    private static ulong GetGhostWindow(ApiCallContext ctx)
+    {
+        // 此窗口管理器不创建幽灵窗口，查询结果必须为空句柄。
+        return 0;
+    }
 
     [VirtualApi("user32.dll", "IsIconic", ApiCategory.Gui)]
     private static ulong IsIconic(ApiCallContext ctx) =>

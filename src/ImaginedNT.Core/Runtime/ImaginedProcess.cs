@@ -16,7 +16,7 @@ public sealed record ProcessExitInfo(int ExitCode, bool TimedOut, TimeSpan Durat
 /// threads, which lets several imagined processes coexist in one host process while keeping
 /// their runtime state (and their guest stacks) separate.
 /// </summary>
-public sealed class ImaginedProcess : IDisposable
+public sealed partial class ImaginedProcess : IDisposable
 {
     public (ulong Start, ulong Exit) ThreadPoolCallbacks { get; set; }
     public (ulong Probe, ulong CreateActivationContext, ulong ReleaseActivationContext) ManifestCallbacks { get; set; }
@@ -28,6 +28,24 @@ public sealed class ImaginedProcess : IDisposable
     private readonly object _disposeGate = new();
     private readonly object _moduleGate = new();
     private readonly System.Threading.AsyncLocal<uint> _librarySearchFlags = new();
+    private readonly ConcurrentDictionary<string, Lazy<SideBySideContext>> _sideBySideContexts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _sideBySidePaths = new(StringComparer.OrdinalIgnoreCase);
+    private SideBySideContext? _applicationContext;
+
+    internal string? ResolveSideBySideLibrary(string name, string? importer)
+    {
+        if (Path.IsPathRooted(name)) return null;
+        var path = ResolveActiveSideBySideLibrary(name);
+        if (path is null && importer is not null && !string.Equals(importer, Image?.Image.Path, StringComparison.OrdinalIgnoreCase))
+        {
+            var context = _sideBySideContexts.GetOrAdd(importer,
+                path => new Lazy<SideBySideContext>(() => SideBySideContext.Create(this, path)));
+            path = context.Value.Resolve(name);
+        }
+        path ??= _applicationContext?.Resolve(name);
+        if (path is not null) _sideBySidePaths.TryAdd(path, 0);
+        return path;
+    }
 
     public IDisposable PushLibrarySearch(uint flags)
     {
@@ -116,7 +134,10 @@ public sealed class ImaginedProcess : IDisposable
         ObjectManager = runtime.Objects;
         Handles = new HandleTable(Trace, id) { TokenProvider = () => EffectiveToken };
         FileSystem = new SandboxFileSystem(sandboxRoot, _options.AllowFileWrites, Trace, id, _options.Drives,
-            () => EffectiveToken, runtime.Installation?.Root, _options.RegistryOverlayRoot);
+            () => EffectiveToken, runtime.Installation?.Root, _options.RegistryOverlayRoot)
+        {
+            RestrictImageLoadsToDrives = _options.RestrictImageLoadsToDrives
+        };
         foreach (var drive in FileSystem.Drives)
         {
             ObjectManager.EnsureDirectory(drive.DevicePath);
@@ -315,10 +336,24 @@ public sealed class ImaginedProcess : IDisposable
 
     public PeMappedImage? FindModuleByName(string name)
     {
-        var file = ApiRegistry.NormalizeModule(Runtime.ResolveLibraryName(name));
+        name = Runtime.ResolveLibraryName(name, process: this);
+        var file = ApiRegistry.NormalizeModule(name);
         lock (_moduleGate)
             lock (_threadGate)
             {
+                if (Path.IsPathRooted(name))
+                {
+                    var path = name;
+                    if (!FileSystem.Drives.Any(d =>
+                    {
+                        var relative = Path.GetRelativePath(d.HostDirectory, name);
+                        return relative != ".." && !relative.StartsWith("..\\", StringComparison.Ordinal) && !Path.IsPathRooted(relative);
+                    }) && FileSystem.TryMapGuestImagePath(name, CurrentDirectory, out var guestPath) == NtStatus.Success)
+                        path = guestPath;
+                    path = FileSystem.MapImagePath(path);
+                    if (Image is not null && string.Equals(Image.Image.Path, path, StringComparison.OrdinalIgnoreCase)) return Image;
+                    return _modules.FirstOrDefault(m => string.Equals(m.Image.Path, path, StringComparison.OrdinalIgnoreCase));
+                }
                 if (Image is not null && ApiRegistry.NormalizeModule(Image.Image.FileName) == file) return Image;
                 return _modules.FirstOrDefault(m => ApiRegistry.NormalizeModule(m.Image.FileName) == file);
             }
@@ -334,7 +369,7 @@ public sealed class ImaginedProcess : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed || _disposeRequested, this);
             if (IsTerminating || Runtime.IsBugChecked) throw new OperationCanceledException("process is stopping");
-            var fullPath = Path.GetFullPath(hostPath);
+            var fullPath = FileSystem.MapImagePath(hostPath);
             if (NoRemoteImages && fullPath.StartsWith(@"\\", StringComparison.Ordinal))
                 throw new NtFileException(NtStatus.AccessDenied, fullPath);
             if (FindModuleByName(fullPath) is { } existing)
@@ -343,6 +378,7 @@ public sealed class ImaginedProcess : IDisposable
                 return existing;
             }
             var image = PeImage.Load(fullPath);
+            _sideBySideContexts.TryAdd(fullPath, new Lazy<SideBySideContext>(() => SideBySideContext.Create(this, fullPath, image: image)));
             // Some system images are EXEs that also export functions consumed by DLLs: netlogon.dll
             // imports Lsa* helpers from lsass.exe.  Map such providers as modules (DllMain is skipped
             // in InitializeLibrary) so the guest imports can resolve.
@@ -357,7 +393,7 @@ public sealed class ImaginedProcess : IDisposable
             try
             {
                 var loader = new PeLoader(Memory, import => ResolveImageImport(import, fullPath),
-                    Trace, _options.ApplySectionProtections);
+                    Trace, _options.ApplySectionProtections, _options.AutoRepairRelocations);
                 mapped = loader.Load(image, beforeImports: m =>
                 {
                     mapped = m;
@@ -365,7 +401,7 @@ public sealed class ImaginedProcess : IDisposable
                     lock (_threadGate) _modules.Add(m);
                     _loadTransaction!.Add(m);
                     Runtime.Thunks.RegisterGuestImage(m.BaseAddress, m.Image.SizeOfImage);
-                    Trace.Emit(TraceKind.Image, $"DLL mapped: {image.FileName}, base=0x{m.BaseAddress:X16}, size=0x{image.SizeOfImage:X}, entry=0x{m.EntryPoint:X16}",
+                    Trace.Emit(TraceKind.Image, $"DLL mapped: {m.Image.FileName}, base=0x{m.BaseAddress:X16}, size=0x{m.Image.SizeOfImage:X}, entry=0x{m.EntryPoint:X16}",
                         Id, Runtime.GetCurrentThread()?.Id ?? 0);
                 });
                 loaded = true;
@@ -421,7 +457,7 @@ public sealed class ImaginedProcess : IDisposable
                 if (target == 0)
                 {
                     var resolved = Runtime.ResolveImport(import, this, importingPath);
-                    if (FindModuleByName(Runtime.ResolveLibraryName(import.ModuleName, importingPath)) is { Image.IsDll: true } dependency)
+                    if (FindModuleByName(Runtime.ResolveLibraryName(import.ModuleName, importingPath, this)) is { Image.IsDll: true } dependency)
                         InitializeLibrary(dependency);
                     target = resolved.Address;
                 }
@@ -449,19 +485,18 @@ public sealed class ImaginedProcess : IDisposable
 
     internal string? FindLibraryPath(string name, string? importingPath = null, bool includeSystem = false)
     {
-        name = Runtime.ResolveLibraryName(name, importingPath);
+        name = Runtime.ResolveLibraryName(name, importingPath, this);
         if (Runtime.IsDllRedirectPath(name))
-            return HostFileSystem.FileExists(name) ? name : throw new FileNotFoundException($"redirected DLL not found: '{name}'", name);
-        if (Runtime.Installation?.IsCommonControlsV6Path(name) == true)
+            return HostFileSystem.FileExists(name) ? FileSystem.MapImagePath(name) : throw new FileNotFoundException($"redirected DLL not found: '{name}'", name);
+        if (_sideBySidePaths.ContainsKey(name))
             return FileSystem.MapImagePath(name);
-        if (Runtime.FindImportedLibrary(name) is { } imported) return imported;
+        if (Runtime.FindImportedLibrary(name) is { } imported) return FileSystem.MapImagePath(imported);
         var candidates = new List<string>();
         if (!Path.IsPathRooted(name) && (_librarySearchFlags.Value & 0x100) != 0 && importingPath is not null)
             candidates.Add(Path.Combine(Path.GetDirectoryName(importingPath)!, name));
         try
         {
-            if (FileSystem.TryMapPath(name, CurrentDirectory, FileOperation.Execute, out _) == NtStatus.Success &&
-                FileSystem.TryMapPath(name, CurrentDirectory, FileOperation.Read, out var host) == NtStatus.Success)
+            if (FileSystem.TryMapGuestImagePath(name, CurrentDirectory, out var host) == NtStatus.Success)
                 if ((_librarySearchFlags.Value & 0x1000) == 0 || Path.IsPathRooted(name)) candidates.Add(host);
         }
         catch (NtFileException) { }
@@ -534,7 +569,7 @@ public sealed class ImaginedProcess : IDisposable
                 return;
             }
             foreach (var name in mapped.Image.Imports.Where(i => !i.IsDelayLoad).Select(i => i.ModuleName).Distinct(StringComparer.OrdinalIgnoreCase))
-                if (FindModuleByName(name) is { } dependency && dependency.Image.IsDll) InitializeLibrary(dependency);
+                if (FindModuleByName(Runtime.ResolveLibraryName(name, mapped.Image.Path, this)) is { } dependency && dependency.Image.IsDll) InitializeLibrary(dependency);
             RunTlsCallbacks(mapped, 1 /* DLL_PROCESS_ATTACH */);
             if (mapped.EntryPoint != 0)
             {
@@ -735,8 +770,10 @@ public sealed class ImaginedProcess : IDisposable
             _loadTransaction = new();
             try
             {
+                _applicationContext = SideBySideContext.Create(this, path, image: image);
+                RegisterDefaultActivationContext();
                 var loader = new PeLoader(Memory, import => ResolveImageImport(import, image.Path),
-                    Trace, _options.ApplySectionProtections);
+                    Trace, _options.ApplySectionProtections, _options.AutoRepairRelocations);
                 Image = loader.Load(image, forcedBase, mapped =>
                 {
                     Image = mapped;
@@ -752,6 +789,7 @@ public sealed class ImaginedProcess : IDisposable
             catch (Exception ex)
             {
                 Trace.Error($"loading guest image '{path}' failed: {ex}", Id);
+                if (ex is ImageImportException importError) Runtime.ReportImageLoadFailure(this, importError);
                 if (Image is not null) Runtime.Thunks.UnregisterGuestImage(Image.BaseAddress);
                 if (Image is not null && _failFastInterceptors.Remove(Image, out var traps)) traps.Dispose();
                 if (Image is not null && _syscallInterceptors.Remove(Image, out var interceptor)) interceptor.Dispose();
@@ -955,6 +993,7 @@ public sealed class ImaginedProcess : IDisposable
 
     internal void DetachThread(ImaginedThread thread)
     {
+        ReleaseThreadActivationContexts(thread.Id);
         lock (_threadGate)
         {
             if (thread.NativeId != 0 &&

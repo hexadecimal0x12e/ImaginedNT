@@ -5,7 +5,9 @@ namespace ImaginedNT.Core.Pe;
 
 public static class PeVersionResource
 {
-    public static byte[]? Read(PeImage image)
+    public static byte[]? Read(PeImage image) => ReadResource(image, 16, 1, true);
+
+    public static byte[]? ReadResource(PeImage image, uint typeId, uint resourceId, bool fallback = false)
     {
         const int resourceDirectory = 2;
         const uint directoryBit = 0x80000000;
@@ -21,10 +23,10 @@ public static class PeVersionResource
         if (offset >= (ulong)data.Length) return null;
         var table = data.Slice((int)offset,
             (int)Math.Min(Math.Min(directory.Size, section.SizeOfRawData - delta), (uint)(data.Length - (int)offset)));
-        var type = FindEntry(table, 0, 16, directory: true);
+        var type = FindEntry(table, 0, typeId, directory: true);
         if (type is null) return null;
-        var name = FindEntry(table, type.Value & ~directoryBit, 1, directory: true)
-            ?? FindEntry(table, type.Value & ~directoryBit, null, directory: true);
+        var name = FindEntry(table, type.Value & ~directoryBit, resourceId, directory: true);
+        if (name is null && fallback) name = FindEntry(table, type.Value & ~directoryBit, null, directory: true);
         if (name is null) return null;
         var language = FindEntry(table, name.Value & ~directoryBit, 0, directory: false)
             ?? FindEntry(table, name.Value & ~directoryBit, null, directory: false);

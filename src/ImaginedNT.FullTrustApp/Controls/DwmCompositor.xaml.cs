@@ -27,6 +27,8 @@ public sealed partial class DwmCompositor : UserControl
         public Border Frame = null!;
         public Grid Layout = null!;
         public Grid? TitleBar;
+        public MenuBar? MenuBar;
+        public string? MenuSignature;
         public TextBlock? TitleText;
         public Button? MinimizeButton;
         public Button? MaximizeButton;
@@ -35,6 +37,8 @@ public sealed partial class DwmCompositor : UserControl
         public Border? ContentSurface;
         public Canvas? ChildCanvas;
         public TextBlock? ChildText;
+        public TextBox? ChildEdit;
+        public Canvas? StatusBarCanvas;
         public Button? ChildButton;
         public Image? BitmapImage;
         public WriteableBitmap? Bitmap;
@@ -56,7 +60,7 @@ public sealed partial class DwmCompositor : UserControl
     }
 
     private readonly Dictionary<ulong, WindowVisual> _visuals = new();
-    private readonly Queue<MessageBoxRequest> _messageBoxQueue = new();
+    private readonly Dictionary<MessageBoxRequest, Border> _messageBoxes = new();
     private WindowManager? _manager;
     private MessageBoxRequest? _activeMessageBox;
     private int _lastVersion = -1;
@@ -93,7 +97,8 @@ public sealed partial class DwmCompositor : UserControl
         LostFocus += OnLostFocus;
     }
 
-    public int WindowCount => _visuals.Values.Count(v => !v.IsChild);
+    public int WindowCount => _visuals.Values.Count(v => !v.IsChild) +
+        _messageBoxes.Count(pair => !pair.Key.Completion.IsCompleted && pair.Key.Desktop == _manager?.DisplayDesktop);
 
     public bool SendCtrlAltDelete()
     {
@@ -173,7 +178,11 @@ public sealed partial class DwmCompositor : UserControl
                 IsHitTestVisible = false, Stretch = Stretch.Fill,
                 HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
             };
-            if (visual.ChildCanvas is not null)
+            if (visual.IsChild && visual.Frame.Child is Grid childGrid)
+            {
+                childGrid.Children.Insert(0, visual.BitmapImage);
+            }
+            else if (visual.ChildCanvas is not null)
             {
                 Canvas.SetZIndex(visual.BitmapImage, -1);
                 visual.ChildCanvas.Children.Add(visual.BitmapImage);
@@ -263,7 +272,7 @@ public sealed partial class DwmCompositor : UserControl
 
     private void ClearVisuals()
     {
-        Surface.Children.Clear();
+        foreach (var visual in _visuals.Values) RemoveVisual(visual);
         MinimizedWindows.Children.Clear();
         _visuals.Clear();
         _lastVersion = -1;
@@ -347,6 +356,31 @@ public sealed partial class DwmCompositor : UserControl
                 visual.ChildButton = button;
                 content.Children.Add(button);
             }
+            else if (snapshot.ClassName.Equals("EDIT", StringComparison.OrdinalIgnoreCase))
+            {
+                var edit = new TextBox
+                {
+                    Text = snapshot.Title,
+                    AcceptsReturn = (snapshot.Style & 0x4) != 0,
+                    TextWrapping = (snapshot.Style & 0x84) == 0x4 ? TextWrapping.Wrap : TextWrapping.NoWrap,
+                    IsReadOnly = (snapshot.Style & 0x800) != 0,
+                    MinWidth = 0, MinHeight = 0, Padding = new Thickness(2),
+                    BorderThickness = new Thickness(0), FontSize = 13
+                };
+                edit.GotFocus += (_, _) => _manager?.Activate(snapshot.Handle);
+                edit.TextChanging += (_, _) =>
+                {
+                    if (_manager is not { } manager || manager.GetTitle(snapshot.Handle) == edit.Text) return;
+                    if (manager.SetTitle(snapshot.Handle, edit.Text)) manager.PostCommand(snapshot.Parent, snapshot.Handle, 0x300);
+                };
+                visual.ChildEdit = edit;
+                content.Children.Add(edit);
+            }
+            else if (snapshot.StatusBar is not null)
+            {
+                visual.StatusBarCanvas = new Canvas { IsHitTestVisible = false };
+                content.Children.Add(visual.StatusBarCanvas);
+            }
             else
             {
                 var isAboutBanner = snapshot.ClassName == ShellAboutApis.BannerClass;
@@ -371,6 +405,7 @@ public sealed partial class DwmCompositor : UserControl
         var layout = new Grid();
         visual.Layout = layout;
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(WindowGeometry.CaptionHeight) });
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(0) });
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         var titleBar = new Grid { Background = new SolidColorBrush(ChromeColor) };
         titleBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -413,7 +448,11 @@ public sealed partial class DwmCompositor : UserControl
             VerticalAlignment = VerticalAlignment.Stretch
         };
         contentSurface.Child = childCanvas;
-        Grid.SetRow(contentSurface, 1);
+        var menuBar = new MenuBar { Padding = new Thickness(0), MinHeight = 0 };
+        visual.MenuBar = menuBar;
+        Grid.SetRow(menuBar, 1);
+        layout.Children.Add(menuBar);
+        Grid.SetRow(contentSurface, 2);
         layout.Children.Add(contentSurface);
         visual.ContentSurface = contentSurface;
         visual.ChildCanvas = childCanvas;
@@ -456,6 +495,66 @@ public sealed partial class DwmCompositor : UserControl
 
         if (snapshot.IsChild)
         {
+            if (visual.ChildEdit is { } edit)
+            {
+                var text = _manager?.GetTitle(snapshot.Handle) ?? snapshot.Title;
+                if (edit.Text != text) edit.Text = text;
+                edit.IsReadOnly = (snapshot.Style & 0x800) != 0;
+                if (_manager?.FocusWindow == snapshot.Handle && FocusState != FocusState.Unfocused && edit.FocusState == FocusState.Unfocused)
+                    edit.Focus(FocusState.Programmatic);
+            }
+            if (snapshot.StatusBar is { } status && visual.StatusBarCanvas is { } statusCanvas)
+            {
+                statusCanvas.Children.Clear();
+                var background = status.Background == 0xFF000000 ? snapshot.BackgroundArgb
+                    : 0xFF000000u | ((status.Background & 0xFF) << 16) | (status.Background & 0xFF00) | ((status.Background >> 16) & 0xFF);
+                statusCanvas.Background = new SolidColorBrush(ColorFromArgb(background));
+                statusCanvas.Width = snapshot.Client.Width;
+                statusCanvas.Height = snapshot.Client.Height;
+                statusCanvas.Clip = new RectangleGeometry { Rect = new Rect(0, 0, snapshot.Client.Width, snapshot.Client.Height) };
+                var left = 1;
+                foreach (var part in status.Parts)
+                {
+                    var right = part.Right == -1 ? snapshot.Client.Width - 1 : part.Right;
+                    var pane = new Border
+                    {
+                        Width = Math.Max(0, right - left - 1),
+                        Height = Math.Max(0, snapshot.Client.Height - 2),
+                        BorderBrush = new SolidColorBrush(InactiveBorderColor),
+                        BorderThickness = (part.Style & 0x100) != 0 ? new Thickness(0) : new Thickness(1, 0, 0, 0)
+                    };
+                    var text = new Grid { Margin = new Thickness(4, 0, 4, 0) };
+                    var segments = (part.Style & 0x800) != 0 ? new[] { part.Text } : part.Text.Split('\t', 3);
+                    for (var i = 0; i < segments.Length; i++)
+                        text.Children.Add(new TextBlock
+                        {
+                            Text = segments[i],
+                            FontSize = 12,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            HorizontalAlignment = i == 0 ? HorizontalAlignment.Left : i == 1 ? HorizontalAlignment.Center : HorizontalAlignment.Right,
+                            FlowDirection = (part.Style & 0x400) != 0 ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+                            Foreground = new SolidColorBrush(ColorFromArgb(snapshot.ForegroundArgb)),
+                            TextTrimming = TextTrimming.CharacterEllipsis
+                        });
+                    pane.Child = text;
+                    Canvas.SetLeft(pane, left);
+                    Canvas.SetTop(pane, 1);
+                    statusCanvas.Children.Add(pane);
+                    left = right + 1;
+                }
+                if ((snapshot.Style & 0x100) != 0)
+                {
+                    var grip = new TextBlock
+                    {
+                        Text = "\u25E2",
+                        FontSize = 12,
+                        Foreground = new SolidColorBrush(InactiveBorderColor)
+                    };
+                    Canvas.SetLeft(grip, Math.Max(0, snapshot.Client.Width - 13));
+                    Canvas.SetTop(grip, Math.Max(0, snapshot.Client.Height - 16));
+                    statusCanvas.Children.Add(grip);
+                }
+            }
             if (visual.ChildText is not null)
             {
                 visual.ChildText.Text = snapshot.Title;
@@ -523,6 +622,22 @@ public sealed partial class DwmCompositor : UserControl
             visual.TitleBar.Visibility = snapshot.HasCaption ? Visibility.Visible : Visibility.Collapsed;
             visual.Layout.RowDefinitions[0].Height = new GridLength(snapshot.HasCaption ? WindowGeometry.CaptionHeight : 0);
         }
+        if (visual.MenuBar is { } menuBar)
+        {
+            visual.Layout.RowDefinitions[1].Height = new GridLength(snapshot.MenuItems.Length == 0 ? 0 : WindowGeometry.MenuHeight);
+            var signature = System.Text.Json.JsonSerializer.Serialize(snapshot.MenuItems);
+            if (signature != visual.MenuSignature)
+            {
+                visual.MenuSignature = signature;
+                menuBar.Items.Clear();
+                foreach (var item in snapshot.MenuItems)
+                {
+                    var top = new MenuBarItem { Title = item.Text.Replace("&", "") };
+                    foreach (var child in item.Children) top.Items.Add(CreateMenuItem(snapshot.Handle, child));
+                    menuBar.Items.Add(top);
+                }
+            }
+        }
         frame.CornerRadius = new CornerRadius(snapshot.Maximized || frame.BorderThickness.Left == 0 ? 0 : 7);
         var hasSystemMenu = (snapshot.Style & Win32.WS_SYSMENU) != 0;
         var isToolWindow = (snapshot.ExStyle & Win32.WS_EX_TOOLWINDOW) != 0;
@@ -564,42 +679,49 @@ public sealed partial class DwmCompositor : UserControl
             request.TryCancel();
             return;
         }
-        _messageBoxQueue.Enqueue(request);
+        if (request.Completion.IsCompleted || _messageBoxes.ContainsKey(request)) return;
+        RenderMessageBox(request);
         SyncMessageBoxes();
     }
 
     private void SyncMessageBoxes()
     {
-        if (_activeMessageBox?.Completion.IsCompleted == true)
+        foreach (var pair in _messageBoxes.ToArray())
+        {
+            if (pair.Key.Completion.IsCompleted)
+            {
+                Surface.Children.Remove(pair.Value);
+                _messageBoxes.Remove(pair.Key);
+            }
+            else
+                pair.Value.Visibility = _manager?.DisplayDesktop == pair.Key.Desktop ? Visibility.Visible : Visibility.Collapsed;
+        }
+        EmptyHint.Visibility = _visuals.Values.Any(visual => !visual.IsChild && (visual.Snapshot.Visible || visual.Snapshot.Minimized)) ||
+            _messageBoxes.Values.Any(card => card.Visibility == Visibility.Visible) ? Visibility.Collapsed : Visibility.Visible;
+        if (_activeMessageBox is { } active &&
+            (!_messageBoxes.ContainsKey(active) || _manager?.DisplayDesktop != active.Desktop))
         {
             _activeMessageBox = null;
-            MessageBoxOverlay.Children.Clear();
-            MessageBoxOverlay.Visibility = Visibility.Collapsed;
+            Focus(FocusState.Programmatic);
         }
-        if (_activeMessageBox is not null)
-        {
-            if (_manager?.DisplayDesktop == _activeMessageBox.Desktop && MessageBoxOverlay.Visibility != Visibility.Visible)
-                RenderMessageBox(_activeMessageBox);
-            else if (_manager?.DisplayDesktop != _activeMessageBox.Desktop)
-                MessageBoxOverlay.Visibility = Visibility.Collapsed;
-            return;
-        }
+    }
 
-        var pending = _messageBoxQueue.Count;
-        while (pending-- > 0)
-        {
-            var request = _messageBoxQueue.Dequeue();
-            if (request.Completion.IsCompleted) continue;
-            if (_manager?.DisplayDesktop != request.Desktop)
-            {
-                _messageBoxQueue.Enqueue(request);
-                continue;
-            }
-            _activeMessageBox = request;
-            ResetPointerState();
-            RenderMessageBox(request);
-            return;
-        }
+    private MessageBoxRequest? GetMessageBox(object source)
+    {
+        for (var current = source as DependencyObject; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (current is Border { Tag: MessageBoxRequest request }) return request;
+        return null;
+    }
+
+    private void ActivateMessageBox(MessageBoxRequest request)
+    {
+        if (!_messageBoxes.ContainsKey(request)) return;
+        _manager?.ReleaseKeyboard();
+        _activeMessageBox = request;
+        var card = _messageBoxes[request];
+        var z = 1000000 - _messageBoxes.Count;
+        foreach (var other in _messageBoxes.Values.OrderBy(Canvas.GetZIndex).Where(other => other != card).Append(card))
+            Canvas.SetZIndex(other, ++z);
     }
 
     private void RenderMessageBox(MessageBoxRequest request)
@@ -609,15 +731,20 @@ public sealed partial class DwmCompositor : UserControl
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        layout.Children.Add(new TextBlock
+        var titleBar = new Grid { Background = new SolidColorBrush(ChromeColor), MinHeight = 30 };
+        titleBar.Children.Add(new TextBlock
         {
             Text = request.Caption,
             FontSize = 16,
             FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(TitleTextColor),
-            Margin = new Thickness(0, 0, 0, 18)
+            Margin = new Thickness(8, 4, 40, 4)
         });
-        var body = new Grid { Margin = new Thickness(0, 0, 0, 20) };
+        var close = new Button { Content = "×", HorizontalAlignment = HorizontalAlignment.Right, Style = (Style)Resources["CaptionButtonStyle"] };
+        close.Click += (_, _) => CompleteMessageBox(request, request.EscapeResult);
+        titleBar.Children.Add(close);
+        layout.Children.Add(titleBar);
+        var body = new Grid { Margin = new Thickness(22, 20, 22, 20) };
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         if (request.IconGlyph is { } icon)
@@ -646,7 +773,9 @@ public sealed partial class DwmCompositor : UserControl
         Grid.SetRow(body, 1);
         layout.Children.Add(body);
 
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8, Margin = new Thickness(22, 0, 22, 22) };
+        if (request.Buttons.Count > 3 || request.Buttons.Sum(button => button.Text.Length) > 30)
+            buttons.Orientation = Orientation.Vertical;
         Button? defaultButton = null;
         for (var index = 0; index < request.Buttons.Count; index++)
         {
@@ -654,16 +783,17 @@ public sealed partial class DwmCompositor : UserControl
             var isDefault = index == request.DefaultButtonIndex;
             var button = new Button
             {
-                Content = buttonSpec.Text,
+                Content = new TextBlock { Text = buttonSpec.Text, TextWrapping = TextWrapping.Wrap, MaxWidth = 340 },
+                Tag = buttonSpec.Result,
                 MinWidth = 84,
-                Height = 34,
+                MinHeight = 34,
                 Padding = new Thickness(12, 0, 12, 0),
                 Background = new SolidColorBrush(isDefault ? AccentColor : ChromeColor),
                 Foreground = new SolidColorBrush(TitleTextColor),
                 BorderBrush = new SolidColorBrush(isDefault ? AccentColor : InactiveBorderColor),
                 BorderThickness = new Thickness(1)
             };
-            button.Click += (_, _) => CompleteMessageBox(buttonSpec.Result);
+            button.Click += (_, _) => CompleteMessageBox(request, buttonSpec.Result);
             buttons.Children.Add(button);
             if (isDefault) defaultButton = button;
         }
@@ -674,7 +804,7 @@ public sealed partial class DwmCompositor : UserControl
         {
             Width = 460,
             MaxWidth = Math.Max(260, ActualWidth - 40),
-            Padding = new Thickness(22),
+            Tag = request,
             Background = new SolidColorBrush(FrameColor),
             BorderBrush = new SolidColorBrush(InactiveBorderColor),
             BorderThickness = new Thickness(1),
@@ -683,37 +813,73 @@ public sealed partial class DwmCompositor : UserControl
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
-        MessageBoxOverlay.Children.Clear();
-        MessageBoxOverlay.Children.Add(card);
-        MessageBoxOverlay.Visibility = Visibility.Visible;
-        Focus(FocusState.Programmatic);
-        defaultButton?.Focus(FocusState.Programmatic);
+        _messageBoxes.Add(request, card);
+        Surface.Children.Add(card);
+        card.Measure(new Size(card.Width, double.PositiveInfinity));
+        var offset = (_messageBoxes.Count - 1) % 8 * 24;
+        Canvas.SetLeft(card, Math.Max(0, (ActualWidth - card.Width) / 2 + offset));
+        Canvas.SetTop(card, Math.Max(0, (ActualHeight - card.DesiredSize.Height) / 2 + offset));
+        Point? drag = null;
+        titleBar.PointerPressed += (_, args) =>
+        {
+            if (IsButtonSource(args.OriginalSource) || !args.GetCurrentPoint(Surface).Properties.IsLeftButtonPressed) return;
+            drag = args.GetCurrentPoint(Surface).Position;
+            titleBar.CapturePointer(args.Pointer);
+            args.Handled = true;
+        };
+        titleBar.PointerMoved += (_, args) =>
+        {
+            if (drag is not { } previous) return;
+            var point = args.GetCurrentPoint(Surface).Position;
+            Canvas.SetLeft(card, Math.Clamp(Canvas.GetLeft(card) + point.X - previous.X, 0, Math.Max(0, ActualWidth - card.ActualWidth)));
+            Canvas.SetTop(card, Math.Clamp(Canvas.GetTop(card) + point.Y - previous.Y, 0, Math.Max(0, ActualHeight - 30)));
+            drag = point;
+            args.Handled = true;
+        };
+        titleBar.PointerReleased += (_, args) =>
+        {
+            drag = null;
+            titleBar.ReleasePointerCapture(args.Pointer);
+        };
+        titleBar.PointerCaptureLost += (_, _) => drag = null;
+        card.GotFocus += (_, _) => ActivateMessageBox(request);
+        if (_manager?.DisplayDesktop == request.Desktop)
+        {
+            ResetPointerState();
+            ActivateMessageBox(request);
+            defaultButton?.Focus(FocusState.Programmatic);
+        }
     }
 
-    private void CompleteMessageBox(uint result)
+    private void CompleteMessageBox(MessageBoxRequest request, uint result)
     {
-        if (_activeMessageBox is not { } request || !request.TryComplete(result)) return;
-        _activeMessageBox = null;
-        MessageBoxOverlay.Children.Clear();
-        MessageBoxOverlay.Visibility = Visibility.Collapsed;
-        Focus(FocusState.Programmatic);
+        if (!request.TryComplete(result)) return;
         SyncMessageBoxes();
     }
 
     private void ClearMessageBoxes()
     {
-        _activeMessageBox?.TryCancel();
+        foreach (var pair in _messageBoxes)
+        {
+            pair.Key.TryCancel();
+            Surface.Children.Remove(pair.Value);
+        }
+        _messageBoxes.Clear();
         _activeMessageBox = null;
-        while (_messageBoxQueue.TryDequeue(out var request)) request.TryCancel();
-        MessageBoxOverlay.Children.Clear();
-        MessageBoxOverlay.Visibility = Visibility.Collapsed;
     }
 
     // --- pointer input ---------------------------------------------------------
 
     private void OnPointerPressed(object sender, PointerRoutedEventArgs args)
     {
-        if (_activeMessageBox is not null) return;
+        if (GetMessageBox(args.OriginalSource) is { } request)
+        {
+            ActivateMessageBox(request);
+            SetResizeCursor(ResizeEdge.None);
+            if (!IsButtonSource(args.OriginalSource)) Focus(FocusState.Programmatic);
+            return;
+        }
+        _activeMessageBox = null;
         var manager = _manager;
         if (manager is null) return;
         if (IsButtonSource(args.OriginalSource)) return;
@@ -755,7 +921,7 @@ public sealed partial class DwmCompositor : UserControl
 
     private void OnPointerMoved(object sender, PointerRoutedEventArgs args)
     {
-        if (_activeMessageBox is not null) return;
+        if (GetMessageBox(args.OriginalSource) is not null) return;
         var manager = _manager;
         if (manager is null) return;
         var point = args.GetCurrentPoint(Surface);
@@ -836,7 +1002,7 @@ public sealed partial class DwmCompositor : UserControl
 
     private void OnPointerReleased(object sender, PointerRoutedEventArgs args)
     {
-        if (_activeMessageBox is not null) return;
+        if (GetMessageBox(args.OriginalSource) is not null) return;
         var manager = _manager;
         if (manager is null || _pressedButton < 0) return;
         var point = args.GetCurrentPoint(Surface);
@@ -852,7 +1018,7 @@ public sealed partial class DwmCompositor : UserControl
 
     private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs args)
     {
-        if (_activeMessageBox is not null) { args.Handled = true; return; }
+        if (GetMessageBox(args.OriginalSource) is not null) return;
         var manager = _manager;
         if (manager is null) return;
         var point = args.GetCurrentPoint(Surface);
@@ -898,12 +1064,26 @@ public sealed partial class DwmCompositor : UserControl
         SetResizeCursor(ResizeEdge.None);
     }
 
+    private MenuFlyoutItemBase CreateMenuItem(ulong hwnd, GuestMenuItem item)
+    {
+        if ((item.State & 0x800) != 0) return new MenuFlyoutSeparator();
+        if (item.Children.Length != 0)
+        {
+            var submenu = new MenuFlyoutSubItem { Text = item.Text.Replace("&", ""), IsEnabled = (item.State & 3) == 0 };
+            foreach (var child in item.Children) submenu.Items.Add(CreateMenuItem(hwnd, child));
+            return submenu;
+        }
+        var entry = new MenuFlyoutItem { Text = item.Text.Replace("&", ""), IsEnabled = (item.State & 3) == 0 };
+        entry.Click += (_, _) => _manager?.PostMessage(hwnd, Win32.WM_COMMAND, item.Id, 0);
+        return entry;
+    }
+
     private static bool IsButtonSource(object source)
     {
         var current = source as DependencyObject;
         while (current is not null)
         {
-            if (current is Button) return true;
+            if (current is Button or MenuBar or TextBox) return true;
             current = VisualTreeHelper.GetParent(current);
         }
         return false;
@@ -913,10 +1093,18 @@ public sealed partial class DwmCompositor : UserControl
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (IsEditSource(args.OriginalSource)) return;
         if (_activeMessageBox is { } messageBox)
         {
-            if (args.Key == VirtualKey.Escape) CompleteMessageBox(messageBox.EscapeResult);
-            else if (args.Key == VirtualKey.Enter) CompleteMessageBox(messageBox.Buttons[messageBox.DefaultButtonIndex].Result);
+            if (args.Key == VirtualKey.Escape) CompleteMessageBox(messageBox, messageBox.EscapeResult);
+            else if (args.Key == VirtualKey.Enter)
+            {
+                var result = messageBox.Buttons[messageBox.DefaultButtonIndex].Result;
+                for (var current = args.OriginalSource as DependencyObject; current is not null; current = VisualTreeHelper.GetParent(current))
+                    if (current is Button { Tag: uint value }) { result = value; break; }
+                CompleteMessageBox(messageBox, result);
+            }
+            else return;
             args.Handled = true;
             return;
         }
@@ -927,6 +1115,7 @@ public sealed partial class DwmCompositor : UserControl
 
     private void OnKeyUp(object sender, KeyRoutedEventArgs args)
     {
+        if (XamlRoot is not null && IsEditSource(FocusManager.GetFocusedElement(XamlRoot))) return;
         if (_activeMessageBox is not null) { args.Handled = true; return; }
         if (CompositorInput.KeyUp(_manager, (int)args.Key, args.KeyStatus.ScanCode, args.KeyStatus.IsExtendedKey))
             args.Handled = true;
@@ -934,6 +1123,7 @@ public sealed partial class DwmCompositor : UserControl
 
     private void OnCharacterReceived(UIElement sender, CharacterReceivedRoutedEventArgs args)
     {
+        if (XamlRoot is not null && IsEditSource(FocusManager.GetFocusedElement(XamlRoot))) return;
         if (_activeMessageBox is not null) { args.Handled = true; return; }
         var key = args.KeyStatus;
         if (_manager?.Character(args.Character, key.ScanCode, key.IsExtendedKey, key.RepeatCount) == true)
@@ -941,6 +1131,13 @@ public sealed partial class DwmCompositor : UserControl
     }
 
     // --- helpers ---------------------------------------------------------------
+
+    private static bool IsEditSource(object? source)
+    {
+        for (var current = source as DependencyObject; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (current is TextBox) return true;
+        return false;
+    }
 
     private static Color ColorFromArgb(uint argb) => Color.FromArgb(
         (byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);

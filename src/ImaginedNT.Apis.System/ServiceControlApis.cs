@@ -35,6 +35,7 @@ public static class ServiceControlApis
     private sealed class State
     {
         public Dictionary<string, uint> Services { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> ProcessIds { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private static readonly ConditionalWeakTable<ImaginedRuntime, State> States = new();
@@ -50,11 +51,15 @@ public static class ServiceControlApis
     private static readonly string[] AlwaysRunning = ["LanmanWorkstation", "LanmanServer"];
 
     /// <summary>Records that a service host was launched (called by the service dispatcher).</summary>
-    public static void NoteServiceRunning(ImaginedRuntime runtime, string? name)
+    public static void NoteServiceRunning(ImaginedRuntime runtime, string? name, int processId = 0)
     {
         if (string.IsNullOrWhiteSpace(name)) return;
         var state = States.GetValue(runtime, _ => new State());
-        lock (state) state.Services[name] = ServiceRunning;
+        lock (state)
+        {
+            state.Services[name] = ServiceRunning;
+            if (processId != 0) state.ProcessIds[name] = processId;
+        }
     }
 
     public static void NoteServiceStopped(ImaginedRuntime runtime, string? name)
@@ -181,6 +186,87 @@ public static class ServiceControlApis
             text += (uint)field.Data.Length;
         }
         return BoolResult(c, true, 0);
+    }
+
+    [VirtualApi("advapi32.dll", "EnumServicesStatusExW", ApiCategory.System)]
+    [VirtualApi("advapi32.dll", "EnumServicesStatusExA", ApiCategory.System)]
+    [VirtualApi("sechost.dll", "EnumServicesStatusExW", ApiCategory.System)]
+    [VirtualApi("sechost.dll", "EnumServicesStatusExA", ApiCategory.System)]
+    [VirtualApi("advapi32.dll", "EnumServicesStatusW", ApiCategory.System)]
+    [VirtualApi("advapi32.dll", "EnumServicesStatusA", ApiCategory.System)]
+    [VirtualApi("sechost.dll", "EnumServicesStatusW", ApiCategory.System)]
+    [VirtualApi("sechost.dll", "EnumServicesStatusA", ApiCategory.System)]
+    private static ulong EnumServicesStatus(ApiCallContext c)
+    {
+        if (!c.TryGetObject(c.Arg(0), out var obj) || obj is not ScmHandle)
+            return BoolResult(c, false, Win32Error.InvalidHandle);
+        var extended = c.Name.Contains("Ex", StringComparison.Ordinal);
+        var i = extended ? 1 : 0;
+        if (extended && c.Arg32(1) != 0 || c.Arg32(2 + i) is < 1 or > 3 ||
+            !c.Memory.IsWritable(c.Arg(5 + i), 4) || !c.Memory.IsWritable(c.Arg(6 + i), 4) ||
+            c.Arg(7 + i) != 0 && !c.Memory.IsWritable(c.Arg(7 + i), 4))
+            return BoolResult(c, false, Win32Error.InvalidParameter);
+
+        const string path = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services";
+        var state = States.GetValue(c.Runtime, _ => new State());
+        string[] names;
+        lock (state) names = state.Services.Keys.ToArray();
+        names = names.Concat(ImaginedRegistry.GetSnapshot(c.Runtime, c.Process.FileSystem.Root, path)?.SubKeys ?? [])
+            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+        var encoding = c.Name.EndsWith('A') ? CodePagesEncodingProvider.Instance.GetEncoding(0) ?? Encoding.UTF8 : Encoding.Unicode;
+        var group = extended && c.Arg(9) != 0 ? ReadName(c, c.Arg(9), c.Name.EndsWith('A')) : null;
+        var entries = new List<(byte[] NameBytes, byte[] DisplayBytes, uint Type, uint Status, uint Pid)>();
+        foreach (var name in names)
+        {
+            var key = ImaginedRegistry.GetSnapshot(c.Runtime, c.Process.FileSystem.Root, path + "\\" + name);
+            var typeValue = key?.Values.FirstOrDefault(v => v.Name.Equals("Type", StringComparison.OrdinalIgnoreCase));
+            var type = typeValue is { Type: 4, Data.Length: 4 } ? BitConverter.ToUInt32(typeValue.Data) : ServiceTypeWin32ShareProcess;
+            var status = QueryState(c.Runtime, name);
+            if ((type & c.Arg32(1 + i)) == 0) continue;
+            if ((c.Arg32(2 + i) & (status == ServiceStopped ? 2u : 1u)) == 0) continue;
+            string Text(string value) => key?.Values.FirstOrDefault(v => v.Name.Equals(value, StringComparison.OrdinalIgnoreCase))
+                is { Type: 1 or 2 } v ? Encoding.Unicode.GetString(v.Data).TrimEnd('\0') : "";
+            if (group is not null && !Text("Group").Equals(group, StringComparison.OrdinalIgnoreCase)) continue;
+            uint pid;
+            lock (state) pid = status == ServiceStopped ? 0 : (uint)state.ProcessIds.GetValueOrDefault(name);
+            entries.Add((encoding.GetBytes(name + '\0'),
+                encoding.GetBytes((Text("DisplayName") is { Length: > 0 } display ? display : name) + '\0'), type, status, pid));
+        }
+
+        var start = c.Arg(7 + i) == 0 ? 0 : (int)Math.Min(c.Read<uint>(c.Arg(7 + i)), (uint)entries.Count);
+        var headerSize = extended ? 56u : 48u;
+        uint size = 0;
+        var count = 0;
+        foreach (var entry in entries.Skip(start))
+        {
+            var length = headerSize + (uint)(entry.NameBytes.Length + entry.DisplayBytes.Length);
+            if (length > c.Arg32(4 + i) - size) break;
+            size += length;
+            count++;
+        }
+        var buffer = c.Arg(3 + i);
+        if (size != 0 && !c.Memory.IsWritable(buffer, size)) return BoolResult(c, false, Win32Error.InvalidParameter);
+        var text = buffer + (ulong)count * headerSize;
+        for (var n = 0; n < count; n++)
+        {
+            var entry = entries[start + n];
+            var address = buffer + (ulong)n * headerSize;
+            c.WriteBytes(address, new byte[headerSize]);
+            c.Write(address, text);
+            c.WriteBytes(text, entry.NameBytes);
+            text += (uint)entry.NameBytes.Length;
+            c.Write(address + 8, text);
+            c.WriteBytes(text, entry.DisplayBytes);
+            text += (uint)entry.DisplayBytes.Length;
+            c.Write(address + 16, entry.Type);
+            c.Write(address + 20, entry.Status);
+            if (extended) c.Write(address + 44, entry.Pid);
+        }
+        var remaining = checked((uint)entries.Skip(start + count).Sum(e => (long)headerSize + e.NameBytes.Length + e.DisplayBytes.Length));
+        c.Write(c.Arg(5 + i), remaining);
+        c.Write(c.Arg(6 + i), (uint)count);
+        if (c.Arg(7 + i) != 0) c.Write(c.Arg(7 + i), remaining == 0 ? 0u : (uint)(start + count));
+        return BoolResult(c, remaining == 0, remaining == 0 ? 0 : 234);
     }
 
     [VirtualApi("advapi32.dll", "QueryServiceStatus", ApiCategory.System)]

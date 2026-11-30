@@ -1,10 +1,11 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text;
 using ImaginedNT.Core.Io;
 using ImaginedNT.AppShared.Settings;
 using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Runtime;
+using ImaginedNT.AppShared;
 
 namespace ImaginedNT.FullTrustApp.Hosting;
 
@@ -14,6 +15,8 @@ internal static class AppRuntime
     private static readonly string ConfigPath;
     private static Task? _stop;
     private static Task? _shutdown;
+    private static readonly VirtualDiskFileAccess DiskAccess = new(Path.Combine(Microsoft.Windows.Storage.ApplicationData.GetDefault().LocalPath, "virtual-disks"));
+    private static readonly Dictionary<char, FileStream> ImageStreams = new();
 
     public static TraceLog Log { get; }
     public static RuntimeSettings Settings { get; }
@@ -24,6 +27,7 @@ internal static class AppRuntime
     public static string RootProcessPath { get; private set; } = "";
     public static string RootProcessArguments { get; private set; } = "";
     public static Dictionary<char, string> DriveYaml { get; } = new();
+    public static Dictionary<char, string> DriveImages { get; } = new();
     public static HostSession? Session { get; private set; }
     public static string TerminalOutput { get; private set; } = "";
     public static string Status { get; private set; } = "就绪";
@@ -65,19 +69,19 @@ internal static class AppRuntime
             var map = File.Exists(ConfigPath)
                 ? JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(ConfigPath)) ?? []
                 : new Dictionary<string, string>();
-            foreach (var p in map.Where(p => p.Key.StartsWith("yaml:") && p.Key.Length == 6)) DriveYaml[p.Key[5]] = p.Value;
-            if (!map.ContainsKey("windowsSourceConfigured"))
-            {
-                map["C"] = DefaultWindowsRoot;
-                DriveYaml.Remove('C');
-            }
+            foreach (var p in map.Where(p => p.Key.StartsWith("yaml:") && p.Key.Length == 6)) DriveYaml[char.ToUpperInvariant(p.Key[5])] = Path.GetFullPath(p.Value);
+            foreach (var p in map.Where(p => p.Key.StartsWith("image:") && p.Key.Length == 7)) DriveImages[char.ToUpperInvariant(p.Key[6])] = Path.GetFullPath(p.Value);
             if (map.TryGetValue("C", out var root)) SandboxRoot = root;
             if (map.TryGetValue("rootProcess", out var image) && !IsLegacyConsoleHost(image)) RootProcessPath = image;
             if (map.TryGetValue("rootArguments", out var arguments)) RootProcessArguments = arguments;
-            foreach (var p in map.Where(p => p.Key != "C"))
-                if (p.Key.Length == 1 && char.IsAsciiLetter(p.Key[0]) && Path.IsPathFullyQualified(p.Value))
-                    Drives[char.ToUpperInvariant(p.Key[0])] = Path.GetFullPath(p.Value);
-            if (DriveYaml.TryGetValue('C', out var yaml)) SandboxRoot = DriveMapTable.Load(yaml).Options.HostDirectory;
+            foreach (var p in map.Where(p => p.Key.Length == 1 && char.IsAsciiLetter(p.Key[0]) && char.ToUpperInvariant(p.Key[0]) != 'C' && Path.IsPathFullyQualified(p.Value)))
+                Drives[char.ToUpperInvariant(p.Key[0])] = Path.GetFullPath(p.Value);
+            foreach (var p in DriveYaml)
+            {
+                var table = DriveMapTable.Load(p.Value);
+                if (p.Key == 'C') SandboxRoot = table.Options.HostDirectory;
+                else Drives[p.Key] = table.Options.HostDirectory;
+            }
         }
         catch (Exception ex) { ReportError("读取配置", ex); }
     }
@@ -88,20 +92,52 @@ internal static class AppRuntime
             !File.Exists(path));
 
     public static Dictionary<char, string> GetDrivePaths() =>
-        Drives.Append(new KeyValuePair<char, string>('C', SandboxRoot)).ToDictionary(d => d.Key, d => d.Value);
+        Drives.Keys.Concat(DriveImages.Keys).Where(letter => letter != 'C').Append('C').Distinct().ToDictionary(letter => letter, letter => letter == 'C' ? ConfiguredRoot : DriveImages.ContainsKey(letter) ? DiskAccess.DriveRoot(letter) : Drives[letter]);
+
+    private static string ConfiguredRoot => DriveImages.ContainsKey('C') ? DiskAccess.DriveRoot('C') : SandboxRoot;
+
+    private static void MountImages()
+    {
+        foreach (var pair in DriveImages.OrderBy(p => p.Key))
+        {
+            if (DiskAccess.GetImage(pair.Key) is not null) continue;
+            var stream = new FileStream(pair.Value, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+            try
+            {
+                var image = DiskAccess.OpenImage(stream, Path.GetFileName(pair.Value), Path.GetFullPath(pair.Value), pair.Key == 'C');
+                DiskAccess.Mount(pair.Key, image);
+                ImageStreams[pair.Key] = stream;
+                Log.Info($"virtual drive mounted: {pair.Key}: -> {pair.Value}");
+            }
+            catch { stream.Dispose(); throw; }
+        }
+        HostFileSystem.GrantedAccess = DiskAccess;
+    }
+
+    private static void UnmountImages()
+    {
+        HostFileSystem.GrantedAccess = null;
+        foreach (var letter in ImageStreams.Keys.ToArray())
+        {
+            try { DiskAccess.Unmount(letter); }
+            catch (Exception ex) { Log.Error($"virtual drive unmount failed: {letter}: {ex}"); }
+            ImageStreams.Remove(letter);
+        }
+    }
 
     public static void SaveConfig(string? rootProcessPath = null, string? rootProcessArguments = null)
     {
-        var root = Path.GetFullPath(SandboxRoot.Trim());
-        var mappings = Drives.ToDictionary(p => p.Key.ToString(), p => p.Value);
-        mappings["C"] = root;
+        var root = DriveImages.ContainsKey('C') ? DriveImages['C'] : Path.GetFullPath(SandboxRoot.Trim());
+        var mappings = Drives.Where(p => !DriveImages.ContainsKey(p.Key)).ToDictionary(p => p.Key.ToString(), p => p.Value);
+        if (!DriveImages.ContainsKey('C')) mappings["C"] = root; else mappings.Remove("C");
         mappings["windowsSourceConfigured"] = "true";
         mappings["rootProcess"] = rootProcessPath ?? RootProcessPath;
         mappings["rootArguments"] = rootProcessArguments ?? RootProcessArguments;
         foreach (var p in DriveYaml) mappings[$"yaml:{p.Key}"] = p.Value;
+        foreach (var p in DriveImages) mappings[$"image:{p.Key}"] = p.Value;
         File.WriteAllText(ConfigPath + ".tmp", JsonSerializer.Serialize(mappings, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(ConfigPath + ".tmp", ConfigPath, true);
-        SandboxRoot = root;
+        if (!DriveImages.ContainsKey('C')) SandboxRoot = root;
         RootProcessPath = mappings["rootProcess"];
         RootProcessArguments = mappings["rootArguments"];
         Log.Info($"sandbox configuration saved: {root}");
@@ -129,7 +165,8 @@ internal static class AppRuntime
             arguments ??= RootProcessArguments;
             SaveConfig();
             SetMessage(""); //cleanup message from SaveConfig()
-            var options = Settings.CreateOptions(SandboxRoot, Drives);
+            MountImages();
+            var options = Settings.CreateOptions(ConfiguredRoot, GetDrivePaths().Where(p => p.Key != 'C').ToDictionary(p => p.Key, p => p.Value));
             // Per-call argument tracing is useful when diagnosing a specific failure but the
             // Windows image boot performs millions of calls; keep it off by default so the
             // runtime log remains navigable and startup is not I/O bound.
@@ -184,10 +221,11 @@ internal static class AppRuntime
             foreach (var p in DriveYaml)
             {
                 var table = DriveMapTable.Load(p.Value);
-                options.Drives[p.Key] = table.Options with { MapTablePath = p.Value };
+                options.Drives[p.Key] = (Settings.Options.Drives.GetValueOrDefault(p.Key) ?? table.Options) with
+                { HostDirectory = table.Options.HostDirectory, MapTablePath = p.Value };
                 if (p.Key == 'C') options.SandboxRoot = table.Options.HostDirectory;
             }
-            if (!DriveYaml.ContainsKey('C') && (SandboxRoot.Equals(DefaultWindowsRoot, StringComparison.OrdinalIgnoreCase) ||
+            if (!DriveImages.ContainsKey('C') && !DriveYaml.ContainsKey('C') && (SandboxRoot.Equals(DefaultWindowsRoot, StringComparison.OrdinalIgnoreCase) ||
                 File.Exists(Path.Combine(SandboxRoot, "Windows", "System32", "winlogon.exe"))))
                 options.WindowsInstallationRoot = Path.GetFullPath(SandboxRoot);
             if (options.WindowsInstallationRoot is not null)
@@ -199,7 +237,7 @@ internal static class AppRuntime
                 Log.Info($"Using Windows installation root: {options.WindowsInstallationRoot}, registry overlay: {options.RegistryOverlayRoot}");
             }
             var image = !options.ExecuteImage || imagePath.Length == 0 ? "" : Path.IsPathFullyQualified(imagePath) ? Path.GetFullPath(imagePath)
-                : DriveYaml.ContainsKey('C') ? imagePath
+                : DriveYaml.ContainsKey('C') || DriveImages.ContainsKey('C') ? imagePath
                 : Path.GetFullPath(imagePath, SandboxRoot);
             Log.Info($"runtime start requested: root={options.SandboxRoot}, source={options.WindowsInstallationRoot}, registry={options.RegistryOverlayRoot}, trace={options.TraceFile}, image={image}, execute={options.ExecuteImage}, policy={options.ImportPolicy}");
             session = new HostSession(options, Log);
@@ -225,6 +263,7 @@ internal static class AppRuntime
         }
         finally
         {
+            if (Session is null) UnmountImages();
             try
             {
                 if (ReferenceEquals(Session, session) && !IsStopping) await StopAsync();
@@ -316,6 +355,7 @@ internal static class AppRuntime
         {
             DrainOutput();
             Session = null;
+            UnmountImages();
             _stop = null;
             IsStopping = false;
             Status = "已停止";

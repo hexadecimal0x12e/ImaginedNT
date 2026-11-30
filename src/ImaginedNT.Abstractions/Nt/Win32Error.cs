@@ -29,6 +29,8 @@ public static class Win32Error
     public const int AlreadyExists = 183;
     public const int DirectoryNotEmpty = 145;
     public const int BadExeFormat = 193;
+    public const int DllNotFound = 1157;
+    public const int ProcNotFound = 127;
     public const int FileExists = 80;
     public const int EnvVarNotFound = 203;
     public const int NotSupported = 50;

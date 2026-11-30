@@ -1,4 +1,5 @@
 using ImaginedNT.Core.Runtime;
+using ImaginedNT.AppShared.Gui;
 
 namespace ImaginedNT.FullTrustApp.MockWindows;
 
@@ -32,22 +33,51 @@ internal static class VirtualMenuApis
     }
 
     [VirtualApi("user32.dll", "DeleteMenu", ApiCategory.Gui)]
-    private static ulong DeleteMenu(ApiCallContext c) => IsMenu(c.Arg(0)) ? 1UL : 0UL;
+    private static ulong DeleteMenu(ApiCallContext c) => GuestMenus.IsMenu((nint)(long)c.Arg(0))
+        ? (GuestMenus.Delete((nint)(long)c.Arg(0), c.Arg32(1), c.Arg32(2)) ? 1UL : 0UL) : IsMenu(c.Arg(0)) ? 1UL : 0UL;
 
     [VirtualApi("user32.dll", "RemoveMenu", ApiCategory.Gui)]
-    private static ulong RemoveMenu(ApiCallContext c) => IsMenu(c.Arg(0)) ? 1UL : 0UL;
+    private static ulong RemoveMenu(ApiCallContext c) => GuestMenus.IsMenu((nint)(long)c.Arg(0))
+        ? (GuestMenus.Remove((nint)(long)c.Arg(0), c.Arg32(1), c.Arg32(2)) ? 1UL : 0UL) : IsMenu(c.Arg(0)) ? 1UL : 0UL;
 
     [VirtualApi("user32.dll", "EnableMenuItem", ApiCategory.Gui)]
-    private static ulong EnableMenuItem(ApiCallContext c) => IsMenu(c.Arg(0)) ? 0UL : 1UL;
+    private static ulong EnableMenuItem(ApiCallContext c) => GuestMenus.IsMenu((nint)(long)c.Arg(0))
+        ? GuestMenus.EnableMenuItem((nint)(long)c.Arg(0), c.Arg32(1), c.Arg32(2)) : IsMenu(c.Arg(0)) ? 0UL : 1UL;
+
+    [VirtualApi("user32.dll", "LoadMenuW", ApiCategory.Gui)]
+    private static ulong LoadMenuW(ApiCallContext c) => GuestMenus.Load(c, c.Arg(0),
+        c.Arg(1) <= ushort.MaxValue ? $"#{c.Arg(1)}" : c.ReadUnicodeString(c.Arg(1)));
+
+    [VirtualApi("user32.dll", "GetSubMenu", ApiCategory.Gui)]
+    private static ulong GetSubMenu(ApiCallContext c) => (ulong)(long)GuestMenus.GetSubMenu((nint)(long)c.Arg(0), c.ArgInt32(1));
+
+    [VirtualApi("user32.dll", "GetMenuItemCount", ApiCategory.Gui)]
+    private static ulong GetMenuItemCount(ApiCallContext c) => unchecked((ulong)(long)GuestMenus.GetMenuItemCount((nint)(long)c.Arg(0)));
+
+    [VirtualApi("user32.dll", "GetMenuItemID", ApiCategory.Gui)]
+    private static ulong GetMenuItemID(ApiCallContext c) => GuestMenus.GetMenuItemID((nint)(long)c.Arg(0), c.ArgInt32(1));
+
+    [VirtualApi("user32.dll", "GetMenuState", ApiCategory.Gui)]
+    private static ulong GetMenuState(ApiCallContext c) => GuestMenus.GetMenuState((nint)(long)c.Arg(0), c.Arg32(1), c.Arg32(2));
+
+    [VirtualApi("user32.dll", "CheckMenuItem", ApiCategory.Gui)]
+    private static ulong CheckMenuItem(ApiCallContext c) => GuestMenus.CheckMenuItem((nint)(long)c.Arg(0), c.Arg32(1), c.Arg32(2));
+
+    [VirtualApi("user32.dll", "DestroyMenu", ApiCategory.Gui)]
+    private static ulong DestroyMenu(ApiCallContext c) => GuestMenus.DestroyMenu((nint)(long)c.Arg(0)) ? 1UL : 0UL;
 
     [VirtualApi("user32.dll", "GetMenu", ApiCategory.Gui)]
-    private static ulong GetMenu(ApiCallContext c) => MenuFor(c.Arg(0));
+    private static ulong GetMenu(ApiCallContext c) => GuiLibrary.GetManager(c.Runtime).GetMenu(c.Arg(0));
 
     [VirtualApi("user32.dll", "SetMenu", ApiCategory.Gui)]
-    private static ulong SetMenu(ApiCallContext c) => 1UL;
+    private static ulong SetMenu(ApiCallContext c) => GuiLibrary.GetManager(c.Runtime).SetMenu(c.Arg(0), c.Arg(1)) ? 1UL : 0UL;
 
     [VirtualApi("user32.dll", "DrawMenuBar", ApiCategory.Gui)]
-    private static ulong DrawMenuBar(ApiCallContext c) => c.Arg(0) != 0 ? 1UL : 0UL;
+    private static ulong DrawMenuBar(ApiCallContext c)
+    {
+        GuiLibrary.GetManager(c.Runtime).RefreshMenu(c.Arg(0));
+        return c.Arg(0) != 0 ? 1UL : 0UL;
+    }
 
     [VirtualApi("user32.dll", "GetMenuBarInfo", ApiCategory.Gui)]
     private static ulong GetMenuBarInfo(ApiCallContext c)

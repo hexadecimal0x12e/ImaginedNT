@@ -62,7 +62,6 @@
             <TextBlock Text="没有任何来宾窗口参与合成" FontSize="20" Foreground="#59636F"
                        HorizontalAlignment="Center" />
         </StackPanel>
-        <Grid x:Name="MessageBoxOverlay" Visibility="Collapsed" Background="#99000000" />
     </Grid>
 </UserControl>
 

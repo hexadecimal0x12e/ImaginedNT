@@ -7,7 +7,7 @@ public sealed class MessageBoxRequest
     private readonly TaskCompletionSource<uint> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public MessageBoxRequest(int processId, int threadId, ulong owner, string text, string caption, uint style,
-        ImaginedNT.Core.Runtime.DesktopObject desktop)
+        ImaginedNT.Core.Runtime.DesktopObject desktop, IReadOnlyList<MessageBoxButton>? buttons = null)
     {
         ProcessId = processId;
         ThreadId = threadId;
@@ -16,9 +16,10 @@ public sealed class MessageBoxRequest
         Caption = caption;
         Style = style;
         Desktop = desktop;
-        Buttons = GetButtons(style);
+        Buttons = buttons is { Count: > 0 } ? buttons.ToArray() : GetButtons(style);
         DefaultButtonIndex = Math.Clamp((int)((style & 0x300) >> 8), 0, Buttons.Count - 1);
-        EscapeResult = GetEscapeResult(style & 0xF);
+        EscapeResult = Buttons.Any(button => button.Result == GetEscapeResult(style & 0xF))
+            ? GetEscapeResult(style & 0xF) : Buttons[DefaultButtonIndex].Result;
     }
 
     public int ProcessId { get; }

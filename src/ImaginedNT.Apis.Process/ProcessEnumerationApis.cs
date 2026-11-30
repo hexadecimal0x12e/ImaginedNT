@@ -8,6 +8,9 @@ namespace ImaginedNT.Core.Runtime;
 
 public static unsafe class ProcessEnumerationApis
 {
+    [DllImport("ntdll.dll", EntryPoint = "NtQuerySystemInformation", ExactSpelling = true)]
+    private static extern uint HostQuerySystemInformation(uint infoClass, nint buffer, uint length, nint returnLength);
+
     private sealed class ProcessSnapshot(IReadOnlyList<ProcessInformation> processes) : NtObject
     {
         public override ObjectType ObjectType => ObjectType.Unknown;
@@ -84,9 +87,8 @@ public static unsafe class ProcessEnumerationApis
                 ctx.Runtime.Options.ImportPolicy == ImportPolicy.ManagedOnly ||
                 !ctx.Runtime.IsNativeForwardingAllowed("ntdll", "NtQuerySystemInformation"))
                 return NtStatus.InvalidInfoClass;
-            var address = ctx.Runtime.NativeApis.Resolve("ntdll.dll", "NtQuerySystemInformation", null, out _);
-            return address == 0 ? NtStatus.InvalidInfoClass :
-                ((delegate* unmanaged<uint, ulong, uint, ulong, uint>)(nint)address)(infoClass, ctx.Arg(1), ctx.Arg32(2), ctx.Arg(3));
+            // This is a host query made by the API implementation, not a guest image load.
+            return HostQuerySystemInformation(infoClass, (nint)ctx.Arg(1), ctx.Arg32(2), (nint)ctx.Arg(3));
         }
         var processes = ctx.Runtime.GetProcessInformation();
         var basic = infoClass == 252;

@@ -83,6 +83,8 @@ public sealed record WindowSnapshot(
     int ControlId)
 {
     public ImaginedNT.Core.Runtime.DesktopObject Desktop { get; init; } = null!;
+    public StatusBarSnapshot? StatusBar { get; init; }
+    public GuestMenuItem[] MenuItems { get; init; } = [];
 }
 
 /// <summary>Window class registered by RegisterClassExW/A or one of the built-in classes.</summary>
@@ -109,6 +111,7 @@ internal sealed class GuestWindow
     public required int ThreadId { get; init; }
     public required string ClassName { get; init; }
     public ulong WndProc { get; set; }
+    public StatusBarState? StatusBar { get; init; }
     public ulong Parent { get; set; }
     public ulong Owner { get; set; }
     public uint Band { get; init; } = 1;
@@ -143,6 +146,7 @@ internal static class WindowGeometry
     // The App chrome is one pixel of frame plus a 30 px caption bar.
     public const int BorderWidth = 1;
     public const int CaptionHeight = 30;
+    public const int MenuHeight = 40;
 
     public static GuiRect Outer(GuestWindow window) =>
         new(window.X, window.Y, Math.Max(0, window.Width), Math.Max(0, window.Height));
@@ -152,7 +156,7 @@ internal static class WindowGeometry
         if (window.IsChild) return outer;
         var border = BorderWidth;
         if (respectWindowBorderStyle && (window.Style & (Win32.WS_BORDER | Win32.WS_DLGFRAME | Win32.WS_THICKFRAME)) == 0) border = 0;
-        var top = window.HasCaption ? CaptionHeight + border : border;
+        var top = (window.HasCaption ? CaptionHeight + border : border) + (window.Menu != 0 ? MenuHeight : 0);
         return new(outer.X + border, outer.Y + top,
             Math.Max(0, window.Width - border * 2),
             Math.Max(0, window.Height - top - border));

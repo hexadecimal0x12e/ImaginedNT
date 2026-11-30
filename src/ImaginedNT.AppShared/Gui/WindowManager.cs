@@ -15,7 +15,7 @@ public sealed class WindowManager : IDisposable
     public event Action<int>? WindowClosed;
     public event Action<MessageBoxRequest>? MessageBoxRequested;
     private readonly HashSet<MessageBoxRequest> _pendingMessageBoxes = [];
-    private static readonly string[] BuiltInClasses = ["STATIC", "BUTTON", "EDIT", "COMBOBOX", "LISTBOX", "SCROLLBAR"];
+    private static readonly string[] BuiltInClasses = ["STATIC", "BUTTON", "EDIT", "COMBOBOX", "LISTBOX", "SCROLLBAR", StatusBarControl.ClassName];
 
     private static readonly uint[] LightColorsArgb =
     [
@@ -211,6 +211,7 @@ public sealed class WindowManager : IDisposable
         _respectWindowBorderStyle = respectWindowBorderStyle;
         _runtime.ProcessExited += CleanupProcess;
         _runtime.ThreadExited += CleanupThread;
+        _runtime.ImageLoadFailed += ShowImageLoadError;
     }
 
     public int Version
@@ -284,7 +285,7 @@ public sealed class WindowManager : IDisposable
             };
             classes.Add(name, info);
             _atoms[(processId, atom)] = info;
-            Trace($"registered window class '{name}' atom=0x{atom:X4} proc=0x{wndProc:X16}", processId);
+            Trace($"registered window class '{name}' atom=0x{atom:X4} proc=0x{wndProc:X16} menu='{menuName}'", processId);
             return info;
         }
     }
@@ -357,7 +358,8 @@ public sealed class WindowManager : IDisposable
             Atom = _nextAtom++,
             WndProc = 0,
             BackgroundBrush = name.Equals("BUTTON", StringComparison.OrdinalIgnoreCase) ||
-                              name.Equals("STATIC", StringComparison.OrdinalIgnoreCase)
+                              name.Equals("STATIC", StringComparison.OrdinalIgnoreCase) ||
+                              name.Equals(StatusBarControl.ClassName, StringComparison.OrdinalIgnoreCase)
                 ? (uint)(Win32.COLOR_BTNFACE + 1)
                 : (uint)(Win32.COLOR_WINDOW + 1),
             BuiltIn = true
@@ -404,12 +406,14 @@ public sealed class WindowManager : IDisposable
                 ThreadId = threadId,
                 ClassName = windowClass.Name,
                 WndProc = windowClass.WndProc,
-                Parent = parentWindow?.Handle ?? 0,
+                Parent = isChild ? parentWindow!.Handle : 0,
                 Owner = isChild ? 0 : parent,
                 Band = band == 0 ? 1u : band,
                 Menu = menu,
                 Instance = instance,
                 Title = title,
+                StatusBar = windowClass.Name.Equals(StatusBarControl.ClassName, StringComparison.OrdinalIgnoreCase)
+                    ? new StatusBarState(title) : null,
                 Style = style,
                 ExStyle = exStyle,
                 BackgroundBrush = windowClass.BackgroundBrush,
@@ -421,9 +425,9 @@ public sealed class WindowManager : IDisposable
                 Enabled = (style & Win32.WS_DISABLED) == 0
             };
             _windows.Add(handle, window);
-            if (parentWindow is not null)
+            if (isChild)
             {
-                window.ZOrder = parentWindow.Children.Count;
+                window.ZOrder = parentWindow!.Children.Count;
                 parentWindow.Children.Add(window);
             }
             else
@@ -437,6 +441,16 @@ public sealed class WindowManager : IDisposable
             Trace($"created window 0x{handle:X} class='{windowClass.Name}' title='{title}' " +
                   $"rect=({x},{y},{width},{height}) style=0x{style:X8} ex=0x{exStyle:X8}", processId, threadId);
             return window;
+        }
+    }
+
+    internal ulong UpdateStatusBar(Func<ulong> update)
+    {
+        lock (_gate)
+        {
+            var result = update();
+            BumpVersionLocked();
+            return result;
         }
     }
 
@@ -482,6 +496,8 @@ public sealed class WindowManager : IDisposable
         foreach (var child in window.Children.ToArray()) RemoveWindowLocked(child);
         window.Children.Clear();
         window.Destroyed = true;
+        if (!window.IsChild && window.Menu != 0 && GuestMenus.IsMenu((nint)(long)window.Menu))
+            GuestMenus.DestroyMenu((nint)(long)window.Menu);
         _runtime.WindowStations.UnregisterWindow(window.Thread, window.Desktop);
         _windows.Remove(window.Handle);
         if (_desktopFocus.TryGetValue(window.Desktop, out var focus))
@@ -523,6 +539,29 @@ public sealed class WindowManager : IDisposable
     public string GetTitle(ulong handle)
     {
         lock (_gate) return _windows.TryGetValue(handle, out var window) ? window.Title : string.Empty;
+    }
+
+    public ulong GetMenu(ulong handle)
+    {
+        lock (_gate) return _windows.TryGetValue(handle, out var window) && !window.IsChild ? window.Menu : 0;
+    }
+
+    public bool SetMenu(ulong handle, ulong menu)
+    {
+        lock (_gate)
+        {
+            if (!_windows.TryGetValue(handle, out var window) || window.IsChild) return false;
+            window.Menu = menu;
+            BumpVersionLocked();
+            var client = ClientLocked(window);
+            PostMessageLocked(handle, Win32.WM_SIZE, Win32.SIZE_RESTORED, Win32.MakeSize(client.Width, client.Height));
+            return true;
+        }
+    }
+
+    public void RefreshMenu(ulong handle)
+    {
+        lock (_gate) if (_windows.ContainsKey(handle)) BumpVersionLocked();
     }
 
     public bool SetVisible(ulong handle, bool visible)
@@ -1027,7 +1066,8 @@ public sealed class WindowManager : IDisposable
             background,
             ContrastText(background),
             zOrder,
-            window.ControlId) { Desktop = window.Desktop });
+            window.ControlId) { Desktop = window.Desktop, StatusBar = window.StatusBar?.Snapshot(),
+                MenuItems = window.IsChild || window.Menu == 0 ? [] : GuestMenus.Snapshot(window.Menu) });
     }
 
     public WindowHit HitTest(int screenX, int screenY)
@@ -1196,13 +1236,25 @@ public sealed class WindowManager : IDisposable
             return true;
         };
 
+    private void ShowImageLoadError(ImaginedProcess process, ImageImportException error)
+    {
+        var thread = _runtime.GetCurrentThread();
+        var text = error.MissingModule
+            ? $"由于找不到 {error.ModuleName}，无法继续执行代码。重新安装程序可能会解决此问题。"
+            : $"无法定位程序输入点 {error.EntryPoint} 于动态链接库 {error.ModuleName} 上。";
+        var request = RequestMessageBox(thread?.Process.Id ?? process.Id, thread?.Id ?? 0, 0,
+            text, $"{System.IO.Path.GetFileName(process.ImagePath)} - 系统错误", 0x10,
+            thread?.Desktop ?? process.StartupDesktop);
+        request?.Completion.GetAwaiter().GetResult();
+    }
+
     public MessageBoxRequest? RequestMessageBox(int processId, int threadId, ulong owner, string text, string caption,
-        uint style, DesktopObject desktop)
+        uint style, DesktopObject desktop, IReadOnlyList<MessageBoxButton>? buttons = null)
     {
         var handlers = MessageBoxRequested;
         if (handlers is null) return null;
 
-        var request = new MessageBoxRequest(processId, threadId, owner, text, caption, style, desktop);
+        var request = new MessageBoxRequest(processId, threadId, owner, text, caption, style, desktop, buttons);
         lock (_gate) _pendingMessageBoxes.Add(request);
         _ = request.Completion.ContinueWith(_ =>
         {
@@ -1444,7 +1496,7 @@ public sealed class WindowManager : IDisposable
         }
     }
 
-    public void MouseWheel(WindowHit hit, int delta)
+    public void MouseWheel(WindowHit hit, int delta, bool horizontal = false)
     {
         _runtime.NoteUserInput();
         lock (_gate)
@@ -1453,7 +1505,7 @@ public sealed class WindowManager : IDisposable
             var target = TargetFor(hit);
             if (!_windows.ContainsKey(target)) return;
             var wParam = unchecked((ulong)((uint)(ushort)delta << 16)) | (uint)MouseKeyStateLocked();
-            PostMessageLocked(target, Win32.WM_MOUSEWHEEL, wParam, Win32.MakePoint(_mouseX, _mouseY));
+            PostMessageLocked(target, horizontal ? 0x020Eu : Win32.WM_MOUSEWHEEL, wParam, Win32.MakePoint(_mouseX, _mouseY));
         }
     }
 
@@ -1594,13 +1646,13 @@ public sealed class WindowManager : IDisposable
     public bool RequestClose(ulong handle) =>
         PostMessage(handle, Win32.WM_SYSCOMMAND, Win32.SC_CLOSE, 0);
 
-    public bool PostCommand(ulong parentHandle, ulong childHandle)
+    public bool PostCommand(ulong parentHandle, ulong childHandle, int notification = Win32.BN_CLICKED)
     {
         lock (_gate)
         {
             if (!_windows.TryGetValue(parentHandle, out var parent) ||
                 !_windows.TryGetValue(childHandle, out var child)) return false;
-            var wParam = (ulong)(uint)((child.ControlId & 0xFFFF) | (Win32.BN_CLICKED << 16));
+            var wParam = (ulong)(uint)((child.ControlId & 0xFFFF) | (notification << 16));
             PostMessageLocked(parentHandle, Win32.WM_COMMAND, wParam, unchecked((long)childHandle));
             return true;
         }
@@ -1779,6 +1831,7 @@ public sealed class WindowManager : IDisposable
     {
         _runtime.ProcessExited -= CleanupProcess;
         _runtime.ThreadExited -= CleanupThread;
+        _runtime.ImageLoadFailed -= ShowImageLoadError;
         CloseAll();
     }
 }

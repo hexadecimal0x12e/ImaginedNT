@@ -1,4 +1,4 @@
-# Build the native sample PEs with MSVC + ml64 and no CRT startup.
+# Build the native sample PEs with MSVC + ml64.
 # Usage: pwsh -File samples/build-samples.ps1
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -56,6 +56,17 @@ function Build-Asm($name) {
     Write-Host "built $exe"
 }
 
+function Build-Crt($name) {
+    $src = Join-Path $PSScriptRoot "$name\$name.c"
+    $obj = Join-Path $bin "$name.obj"
+    $exe = Join-Path $bin "$name.exe"
+    $cmd = '"{0}" >nul 2>&1 && cl /nologo /utf-8 /O2 /MD /W4 "{1}" /Fo:"{2}" /Fe:"{3}" /link /SUBSYSTEM:CONSOLE' -f $vcvars, $src, $obj, $exe
+    cmd /c $cmd
+    if ($LASTEXITCODE -ne 0) { throw "failed to build $name" }
+    Write-Host "built $exe"
+}
+
+Build-Crt 'cpubench'
 Build-C 'hello'
 Build-C 'threads'
 Build-C 'fileio'

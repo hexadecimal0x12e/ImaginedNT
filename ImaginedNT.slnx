@@ -3,6 +3,7 @@
     <Project Path="src/ImaginedNT.Abstractions/ImaginedNT.Abstractions.csproj" />
     <Project Path="src/ImaginedNT.Backends.Windows/ImaginedNT.Backends.Windows.csproj" />
     <Project Path="src/ImaginedNT.Core/ImaginedNT.Core.csproj" />
+    <Project Path="src/ImaginedNT.RelocationsFixer/ImaginedNT.RelocationsFixer.csproj" />
   </Folder>
   <Folder Name="/1. API/">
     <Project Path="src/ImaginedNT.Apis.Com/ImaginedNT.Apis.Com.csproj" />
@@ -29,5 +30,8 @@
       <Deploy />
     </Project>
     <Project Path="src/ImaginedNT.Host/ImaginedNT.Host.csproj" />
+  </Folder>
+  <Folder Name="/3. Tools/">
+    <Project Path="tools/ImaginedNT.RelocationsFixer.Cli/ImaginedNT.RelocationsFixer.Cli.csproj" />
   </Folder>
 </Solution>

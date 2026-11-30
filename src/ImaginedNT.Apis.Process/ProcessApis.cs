@@ -257,6 +257,13 @@ public static class ProcessApis
             ctx.SetLastError(Win32Error.FileNotFound);
             return 0;
         }
+        catch (ImageImportException ex)
+        {
+            CleanupFailedCreate(ctx, processInformationPtr, ref child, ref processHandle, ref threadHandle);
+            ctx.Runtime.Trace.Warn($"CreateProcess: {ex.Message}", ctx.Process.Id, ctx.Thread.Id);
+            ctx.SetLastError(ex.MissingModule ? Win32Error.DllNotFound : Win32Error.ProcNotFound);
+            return 0;
+        }
         catch (BadImageFormatException ex)
         {
             CleanupFailedCreate(ctx, processInformationPtr, ref child, ref processHandle, ref threadHandle);

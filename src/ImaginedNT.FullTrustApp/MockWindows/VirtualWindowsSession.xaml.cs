@@ -26,8 +26,7 @@ public sealed partial class VirtualWindowsSession : Window
     private readonly StringBuilder _diagnosticConsoleOutput = new();
     private readonly HashSet<(uint SessionId, int ShellId)> _autoConhostRequests = [];
     private VirtualConsole? _console;
-    private LogConsole? _logConsole;
-    private TraceLog? _subscribedRuntimeTrace;
+    private int _logTicks;
     private VirtualSessionSnapshot? Selected => SessionSelector.SelectedIndex >= 0 && SessionSelector.SelectedIndex < _sessions.Length
         ? _sessions[SessionSelector.SelectedIndex] : null;
 
@@ -65,7 +64,6 @@ public sealed partial class VirtualWindowsSession : Window
         Compositor.Attach(null);
         Compositor.SetHostWindow(null);
         UnsubscribeFromSession();
-        CloseLogConsole();
         _session = null;
         _console = null;
     }
@@ -76,7 +74,7 @@ public sealed partial class VirtualWindowsSession : Window
         {
             if (((App)Application.Current).MainWindow is null) AppRuntime.DrainOutput();
             Sync();
-            CheckLogConsole();
+            if (++_logTicks % 10 == 0) RefreshLog();
         }
         catch (Exception ex)
         {
@@ -101,9 +99,7 @@ public sealed partial class VirtualWindowsSession : Window
         {
             MessageFlyout.Hide();
             UnsubscribeFromSession();
-            SetRuntimeTraceSubscription(null);
             _session = session;
-            if (_logConsole is not null) SetRuntimeTraceSubscription(session?.Runtime.Trace);
             if (session is not null)
             {
                 _subscribedSession = session;
@@ -542,56 +538,17 @@ public sealed partial class VirtualWindowsSession : Window
 
     private void OnLogWindowButtonToggled(object sender, RoutedEventArgs e)
     {
-        if (LogWindowToggleButton.IsChecked == true)
-        {
-            try { OpenLogConsole(); }
-            catch (Exception ex)
-            {
-                LogWindowToggleButton.IsChecked = false;
-                AppRuntime.ReportError("打开宿主机日志控制台", ex);
-            }
-        }
-        else CloseLogConsole();
+        LogOverlay.Visibility = LogWindowToggleButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        RefreshLog();
     }
 
-    private void OpenLogConsole()
+    private void RefreshLog()
     {
-        if (_logConsole is not null) return;
-        _logConsole = new LogConsole();
-        _logConsole.WriteLine($"ImaginedNT 实时日志 · {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss}");
-        AppRuntime.Log.EventWritten += OnTraceEvent;
-        SetRuntimeTraceSubscription(_session?.Runtime.Trace);
-    }
-
-    private void CloseLogConsole()
-    {
-        AppRuntime.Log.EventWritten -= OnTraceEvent;
-        SetRuntimeTraceSubscription(null);
-        Interlocked.Exchange(ref _logConsole, null)?.Dispose();
-    }
-
-    private void SetRuntimeTraceSubscription(TraceLog? trace)
-    {
-        if (ReferenceEquals(_subscribedRuntimeTrace, trace)) return;
-        if (_subscribedRuntimeTrace is not null) _subscribedRuntimeTrace.EventWritten -= OnTraceEvent;
-        _subscribedRuntimeTrace = trace;
-        if (_subscribedRuntimeTrace is not null) _subscribedRuntimeTrace.EventWritten += OnTraceEvent;
-    }
-
-    private void OnTraceEvent(TraceEvent traceEvent) =>
-        Volatile.Read(ref _logConsole)?.WriteLine(TraceLog.TraceEventToReadable(traceEvent));
-
-    private void CheckLogConsole()
-    {
-        if (_logConsole is not { } console) return;
-        if (console.HasExited)
-        {
-            LogWindowToggleButton.IsChecked = false;
-        }
-        else if (console.Output.Exception is { } error)
-        {
-            LogWindowToggleButton.IsChecked = false;
-            AppRuntime.ReportError("写入宿主机日志控制台", error.GetBaseException());
-        }
+        if (LogOverlay.Visibility != Visibility.Visible) return;
+        var text = string.Join(Environment.NewLine, AppRuntime.Log.Snapshot()
+            .Concat(_session?.Runtime.Trace.Snapshot() ?? [])
+            .OrderBy(e => e.Timestamp).TakeLast(200).Select(TraceLog.TraceEventToReadable));
+        if (AppRuntime.TerminalOutput.Length > 0) text += Environment.NewLine + AppRuntime.TerminalOutput;
+        if (LogOutput.Text != text) LogOutput.Text = text;
     }
 }

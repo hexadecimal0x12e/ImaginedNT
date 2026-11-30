@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using ImaginedNT.AppShared.Settings;
 using System.Reflection;
 using System.Text.Json;
@@ -108,9 +108,11 @@ internal sealed class RuntimeSettingsView : UserControl
             }
             _fields.Add((p, AddEditor(_options, p, p.GetValue(options), info.Label, info.Hint)));
         }
+#if !FULL_TRUST_APP
         AddHeading(_options, "驱动器卷信息");
         _options.Children.Add(_volumes);
         BuildDrives(options);
+#endif
         AddHeading(_options, "关于 ImaginedNT");
 
         try
@@ -194,6 +196,30 @@ internal sealed class RuntimeSettingsView : UserControl
             _driveFields[d.Key] = fields;
         }
     }
+
+#if FULL_TRUST_APP
+    internal static StackPanel CreateVolumeEditor(VirtualDriveOptions volume, out Func<VirtualDriveOptions> read)
+    {
+        var panel = new StackPanel { Spacing = 4 };
+        var fields = new List<(PropertyInfo Property, Func<object?> Read)>();
+        foreach (var p in typeof(VirtualDriveOptions).GetProperties().Where(p => p.Name is not "HostDirectory" and not "MapTablePath"))
+        {
+            var label = p.Name switch
+            {
+                "Label" => "卷标", "SerialNumber" => "卷序列号（十进制，留空自动生成）",
+                "TotalBytes" => "总容量（字节）", "FreeBytes" => "空闲容量（字节）", _ => p.Name
+            };
+            fields.Add((p, AddEditor(panel, p, p.GetValue(volume), label, "")));
+        }
+        read = () =>
+        {
+            var updated = new VirtualDriveOptions(volume.HostDirectory);
+            foreach (var field in fields) field.Property.SetValue(updated, field.Read());
+            return updated;
+        };
+        return panel;
+    }
+#endif
 
     private static void AddHeading(StackPanel panel, string text) => panel.Children.Add(new TextBlock
     {
@@ -314,6 +340,7 @@ internal sealed class RuntimeSettingsView : UserControl
             var package = new PackageIdentity();
             foreach (var field in _packageFields) field.Property.SetValue(package, field.Read());
             options.PackageIdentity = package;
+#if !FULL_TRUST_APP
             options.Drives.Clear();
             foreach (var d in _getPaths())
             {
@@ -322,6 +349,7 @@ internal sealed class RuntimeSettingsView : UserControl
                     foreach (var field in fields) field.Property.SetValue(volume, field.Read());
                 options.Drives[d.Key] = volume;
             }
+#endif
             _settings.Save(options);
             _status.Text = "设置已保存，下次启动来宾时生效。";
         }
@@ -336,16 +364,17 @@ internal sealed class RuntimeSettingsView : UserControl
     {
         "ExecuteImage" => ("虚拟 Windows 会话", "自动启动虚拟 Windows 会话", "启动宿主时自动启动虚拟 Windows 会话。"),
         "RegistryOverlayRoot" => ("虚拟 Windows 会话", "注册表覆盖根目录", "虚拟 Windows 会话的注册表覆盖根目录。"),
-        "IsPackaged" => ("运行与身份", "模拟 MSIX 包身份", "包身份字段在下方配置。"),
         "InterceptSyscalls" => ("运行与身份", "拦截直接系统调用", "修补映像中的直接系统调用指令。"),
+        "AutoRepairRelocations" => ("DLL 与本机 API", "自动修补重定位表", "对于需要换址且缺少重定位表的映像，自动尝试重建重定位表。此功能可能导致一部分应用程序工作异常，详见 ImaginedNT.RelocationsFixer 的文档。"),
+        "RestrictImageLoadsToDrives" => ("DLL 与本机 API", "阻止加载沙盒外的映像", "仅允许从已挂载的虚拟驱动器加载映像。启用此功能会导致 AllowUnimplementedApiForwarding 等功能受限，或者 API 表现异常。"),
         "CopyrightText" => ("运行与身份", "版权文本", "模拟大部分用于获取版权文本的 API 结果，留空使用宿主结果。"),
         "ProductName" => ("运行与身份", "产品名称", "模拟大部分用于获取产品名称的 API 结果，留空按模拟 Windows 版本选择默认名称。"),
         "DefaultSessionId" => ("运行与身份", "默认会话 ID", "无父进程时的默认会话，在运行时启动时创建。"),
-        "ImportPolicy" => ("DLL 与本机 API", "导入解析策略", "ManagedFirst：运行时实现优先；ManagedOnly：仅托管。"),
+        "ImportPolicy" => ("DLL 与本机 API", "导入解析策略", "ManagedFirst：运行时实现优先；ManagedOnly：仅托管，不使用本机 API。"),
         "DllRedirects" => ("DLL 与本机 API", "DLL 重定向（JSON）", "例如 {\"example.dll\": \"replacement.dll\"}，目标也可使用宿主完整路径。"),
         "ComServerPaths" => ("DLL 与本机 API", "COM 服务器 DLL 路径", "每行一个来宾沙盒路径或宿主路径。"),
         "FailOnUnresolvedImport" => ("DLL 与本机 API", "未解析导入时加载失败", "阻止创建含有未解析导入的来宾进程。"),
-        "AllowNativeForwarding" => ("DLL 与本机 API", "允许本机 API 转发", "允许将 Partially Imagined 声明的本机 API 转发到宿主。"),
+        "AllowNativeForwarding" => ("DLL 与本机 API", "允许声明的本机 API 转发", "允许将 Partially Imagined 声明的本机 API 转发到宿主。"),
         "AllowUnimplementedApiForwarding" => ("DLL 与本机 API", "未实现 API 的本机保底转发", "允许将未定义的 API 转发到宿主，可能造成宿主或者来宾进程的意外崩溃。"),
         "WrapNativeHandles" => ("DLL 与本机 API", "包装本机句柄为来宾句柄", "将本机句柄包装为来宾进程可以使用的句柄。"),
         "ExpandManagedHandles" => ("DLL 与本机 API", "为托管句柄创建本机表示", "为受支持的托管句柄创建对应的本机表示。"),

@@ -3,6 +3,7 @@ using Windows.Storage;
 using Windows.Storage.AccessCache;
 using Windows.Storage.Pickers;
 using Windows.UI.Xaml;
+using ImaginedNT.AppShared;
 
 namespace ImaginedNT.App;
 
@@ -49,7 +50,7 @@ public sealed partial class MainPage
         Stream stream;
         try { stream = randomAccess.AsStream(); }
         catch { randomAccess.Dispose(); throw; }
-        return await Task.Run(() => VirtualDiskFileAccess.OpenImage(stream, file.Name, identity, letter == 'C'));
+        return await Task.Run(() => _diskAccess.OpenImage(stream, file.Name, identity, letter == 'C'));
     }
 
     private void UpdateSandboxSettings()
@@ -79,7 +80,6 @@ public sealed partial class MainPage
             await RestoreImagesAsync();
             if (_closed) return;
             var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.ComputerFolder };
-            picker.FileTypeFilter.Add(".vhd");
             picker.FileTypeFilter.Add(".vhdx");
             var file = await picker.PickSingleFileAsync();
             if (file is null || _closed) return;

@@ -9,5 +9,6 @@
   <ItemGroup>
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
     <ProjectReference Include="..\ImaginedNT.Abstractions\ImaginedNT.Abstractions.csproj" />
+    <ProjectReference Include="..\ImaginedNT.RelocationsFixer\ImaginedNT.RelocationsFixer.csproj" />
   </ItemGroup>
 </Project>

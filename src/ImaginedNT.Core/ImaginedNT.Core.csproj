@@ -16,6 +16,7 @@
     <PackageReference Include="Iced" Version="1.21.0" />
     <PackageReference Include="Registry" Version="2026.10.1" />
     <ProjectReference Include="..\ImaginedNT.Abstractions\ImaginedNT.Abstractions.csproj" />
+    <ProjectReference Include="..\ImaginedNT.RelocationsFixer\ImaginedNT.RelocationsFixer.csproj" />
     <ProjectReference Include="..\ImaginedNT.Backends.Windows\ImaginedNT.Backends.Windows.csproj" />
   </ItemGroup>
 </Project>

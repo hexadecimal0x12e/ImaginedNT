@@ -1,4 +1,6 @@
+using ImaginedNT.Core.Memory;
 using ImaginedNT.Core.Nt;
+using RelocationRepair = ImaginedNT.RelocationsFixer.RelocationsFixer;
 
 namespace ImaginedNT.Core.Pe;
 
@@ -60,13 +62,15 @@ public sealed unsafe class PeLoader
     private readonly Func<PeImport, ImportResolution> _resolver;
     private readonly Diagnostics.TraceLog _trace;
     private readonly bool _applyProtections;
+    private readonly bool _autoRepairRelocations;
 
-    public PeLoader(Memory.VirtualMemoryManager memory, Func<PeImport, ImportResolution> resolver, Diagnostics.TraceLog trace, bool applyProtections = true)
+    public PeLoader(Memory.VirtualMemoryManager memory, Func<PeImport, ImportResolution> resolver, Diagnostics.TraceLog trace, bool applyProtections = true, bool autoRepairRelocations = true)
     {
         _memory = memory;
         _resolver = resolver;
         _trace = trace;
         _applyProtections = applyProtections;
+        _autoRepairRelocations = autoRepairRelocations;
     }
 
     public PeMappedImage Load(PeImage image, ulong forcedBase = 0, Action<PeMappedImage>? beforeImports = null)
@@ -78,14 +82,44 @@ public sealed unsafe class PeLoader
         if (image.SizeOfImage == 0) throw new BadImageFormatException($"{image.FileName}: SizeOfImage is zero");
 
         var preferred = forcedBase != 0 ? forcedBase : image.ImageBase;
-        if (image.RequiresPreferredBase && preferred != image.ImageBase)
-            throw new BadImageFormatException($"{image.FileName}: cannot override fixed image base 0x{image.ImageBase:X16} with 0x{preferred:X16}: base relocations are unavailable");
-        var baseAddress = _memory.MapImage(preferred, image.SizeOfImage, image.FileName, image.RequiresPreferredBase);
-        var delta = baseAddress - image.ImageBase;
-        var relocated = delta != 0;
+        var baseAddress = _memory.MapImage(preferred, image.SizeOfImage, image.FileName);
 
         try
         {
+            if (baseAddress != image.ImageBase && !image.HasRelocations)
+            {
+                // DYNAMIC_BASE images without stripped relocations can legitimately have no absolute addresses.
+                var positionIndependent = !image.IsRelocationStripped && (image.DllCharacteristics & 0x0040) != 0 &&
+                    !image.DataDirectories[PeImage.BaseRelocationDirectoryIndex].IsPresent &&
+                    RelocationRepair.Scan(image.Data.ToArray()).Candidates.Count == 0;
+                if (!positionIndependent)
+                {
+                    if (!_autoRepairRelocations)
+                        throw new BadImageFormatException($"{image.FileName}: preferred base 0x{image.ImageBase:X16} is unavailable and automatic relocation repair is disabled");
+                    try
+                    {
+                        image = PeImage.Parse(RelocationRepair.Repair(image.Data.ToArray(), trace: _trace), image.Path);
+                        _trace.Emit(Diagnostics.TraceKind.Image,
+                            $"{image.FileName}: repaired base relocations in memory, entries={image.Relocations.Count}");
+                    }
+                    catch (Exception ex)
+                    {
+                        _trace.Error($"{image.FileName}: repairing base relocations for mapping at 0x{baseAddress:X16} failed: {ex}");
+                        throw new BadImageFormatException($"{image.FileName}: cannot relocate image from preferred base 0x{image.ImageBase:X16} to 0x{baseAddress:X16}; could not reconstruct base relocations", ex);
+                    }
+
+                    // Repair adds a section, so allocate again using the repaired image size.
+                    var status = _memory.TryFree(baseAddress, 0, FreeType.Release);
+                    if (!NtStatus.IsSuccess(status))
+                        throw new NtMemoryException(status, $"could not release image {image.FileName} before remapping");
+                    baseAddress = 0;
+                    baseAddress = _memory.MapImage(preferred, image.SizeOfImage, image.FileName);
+                }
+            }
+
+            var delta = baseAddress - image.ImageBase;
+            var relocated = delta != 0;
+
             // Sections must be present before relocations are applied: relocations patch words
             // inside the copied image data, and copying afterwards would silently undo them.
             CopyHeaders(image, baseAddress);

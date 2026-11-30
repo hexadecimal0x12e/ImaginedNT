@@ -258,15 +258,15 @@ public static class X64StubEmitter
     /// Per-thread exit trampoline.  The universal stub has already returned from managed code;
     /// this restores the launcher's stack pointer and jumps to the shared restore stub.
     /// </summary>
-    public static byte[] EmitThreadExitTrampoline(ulong trampolineAddress, ulong contextAddress, ulong restoreStubAddress)
+    public static byte[] EmitThreadExitTrampoline(ulong contextAddress, ulong restoreStubAddress)
     {
         var c = new CodeWriter(32);
         c.Raw(0x49, 0xBB);                               // mov r11, imm64 (preserve exit code in eax)
         c.U64(contextAddress);
         c.Raw(0x49, 0x8B, 0x23);                         // mov rsp, [r11]
-        c.Raw(0xE9);                                     // jmp rel32 restore stub
-        var nextAddress = trampolineAddress + 18;
-        c.I32(unchecked((int)((long)restoreStubAddress - (long)nextAddress)));
+        c.Raw(0x49, 0xBB);                               // mov r11, imm64
+        c.U64(restoreStubAddress);
+        c.Raw(0x41, 0xFF, 0xE3);                         // jmp r11 (pages may be more than 2 GB apart)
         return c.ToArray();
     }
 

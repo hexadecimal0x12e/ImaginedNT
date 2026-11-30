@@ -50,6 +50,8 @@ public static class BuiltinApis
             VerboseMode = ctx.Runtime.Trace.VerboseMode,
             o.ExecuteImage,
             o.InterceptSyscalls,
+            o.AutoRepairRelocations,
+            o.RestrictImageLoadsToDrives,
             TerminationMode = o.TerminationMode.ToString(),
             ImportPolicy = o.ImportPolicy.ToString(),
             o.FailOnUnresolvedImport,

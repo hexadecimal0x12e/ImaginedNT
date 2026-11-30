@@ -101,6 +101,8 @@ public static class Program
               --trace-native        Log every native-forwarded call with its arguments (diagnostics)
               --no-wrap-failfast    Do not turn a guest fail-fast into a host Environment.FailFast
               --syscalls            Rewrite and trap direct syscall instructions (opt-in)
+              --no-auto-repair-relocations  Disable automatic reconstruction of base relocations
+              --allow-external-images  Allow loading images outside mounted virtual drives
               --wrap-native-handles Return ImaginedHandles for native NT handles
               --expand-managed-handles Expand supported managed handles for native NT calls
               --max-physical-memory <bytes>  Shared guest committed-memory budget (0: unlimited)
@@ -320,6 +322,12 @@ public static class Program
                     break;
                 case "--syscalls":
                     options.InterceptSyscalls = true;
+                    break;
+                case "--no-auto-repair-relocations":
+                    options.AutoRepairRelocations = false;
+                    break;
+                case "--allow-external-images":
+                    options.RestrictImageLoadsToDrives = false;
                     break;
                 case "--wrap-native-handles":
                     options.WrapNativeHandles = true;

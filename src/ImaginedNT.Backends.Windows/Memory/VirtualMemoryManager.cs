@@ -157,18 +157,16 @@ public sealed unsafe class VirtualMemoryManager : IDisposable
     [System.Runtime.InteropServices.DllImport("ntdll.dll", EntryPoint = "NtUnmapViewOfSection")]
     private static extern uint HostUnmapFileView(nint process, nint address);
 
-    public ulong MapImage(ulong preferredBase, ulong sizeOfImage, string label, bool requirePreferredBase = false)
+    public ulong MapImage(ulong preferredBase, ulong sizeOfImage, string label)
     {
         var size = GranularityAlign(sizeOfImage);
         if (sizeOfImage == 0 || size == 0) throw new NtMemoryException(NtStatus.InvalidParameter, "invalid image size");
-        if (requirePreferredBase && (preferredBase == 0 || preferredBase % AllocationGranularity != 0))
-            throw new NtMemoryException(NtStatus.InvalidParameter, $"{label}: invalid fixed image base 0x{preferredBase:X16}");
         var status = TryAllocate(preferredBase, size, MemoryProtection.ExecuteReadWrite,
             AllocationType.Reserve | AllocationType.Commit, out var address, out _, label);
-        if (!NtStatus.IsSuccess(status) && preferredBase != 0 && !requirePreferredBase)
+        if (!NtStatus.IsSuccess(status) && preferredBase != 0)
             status = TryAllocate(0, size, MemoryProtection.ExecuteReadWrite,
                 AllocationType.Reserve | AllocationType.Commit, out address, out _, label);
-        if (!NtStatus.IsSuccess(status)) throw new NtMemoryException(status, $"could not map image {label} (base=0x{preferredBase:X16}, size=0x{size:X}, fixed={requirePreferredBase}, status=0x{status:X8})");
+        if (!NtStatus.IsSuccess(status)) throw new NtMemoryException(status, $"could not map image {label} (base=0x{preferredBase:X16}, size=0x{size:X}, status=0x{status:X8})");
         AddRegion(new MemoryRegion
         {
             BaseAddress = address, RegionSize = size, AllocationBase = address, AllocationSize = size,

@@ -17,6 +17,7 @@ public sealed class SandboxFileSystem
     private readonly string? _windowsConfig;
     private readonly string? _registryOverlay;
     private readonly Dictionary<char, VirtualDrive> _drives = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _mappedImages = new(StringComparer.OrdinalIgnoreCase);
 
     public SandboxFileSystem(string root, bool allowWrites = true, TraceLog? trace = null, int pid = 0,
         IReadOnlyDictionary<char, VirtualDriveOptions>? drives = null, Func<AccessToken?>? token = null,
@@ -48,7 +49,65 @@ public sealed class SandboxFileSystem
 
     public string Root { get; }
     public bool AllowWrites { get; }
+    public bool RestrictImageLoadsToDrives { get; set; } = true;
     public IReadOnlyCollection<VirtualDrive> Drives => _drives.Values;
+
+    public void ValidateImagePath(string path)
+    {
+        if (CheckImagePath(path) != NtStatus.Success)
+            throw new NtFileException(NtStatus.AccessDenied, $"image is outside mounted virtual drives: '{path}'");
+    }
+
+    private uint CheckImagePath(string path)
+    {
+        if (!RestrictImageLoadsToDrives) return NtStatus.Success;
+        path = Path.GetFullPath(path);
+        if (_mappedImages.ContainsKey(path)) return NtStatus.Success;
+        var physical = ResolveImageLinks(path);
+        foreach (var drive in _drives.Values)
+        {
+            var relative = Path.GetRelativePath(drive.HostDirectory, path);
+            if (relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) || Path.IsPathRooted(relative)) continue;
+            relative = Path.GetRelativePath(ResolveImageLinks(drive.HostDirectory), physical);
+            if (relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !Path.IsPathRooted(relative)) return NtStatus.Success;
+        }
+        _trace?.Warn($"image load blocked: path='{path}', outside mounted virtual drives", _pid);
+        return NtStatus.AccessDenied;
+    }
+
+    private static string ResolveImageLinks(string path)
+    {
+        if (HostFileSystem.GrantedAccess?.CanAccess(path) == true) return path;
+        var root = Path.GetPathRoot(path)!;
+        var result = root;
+        foreach (var part in path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            result = Path.Combine(result, part);
+            FileAttributes attributes;
+            try { attributes = HostFileSystem.GetAttributes(result); }
+            catch (FileNotFoundException) { continue; }
+            catch (DirectoryNotFoundException) { continue; }
+            if ((attributes & FileAttributes.ReparsePoint) == 0) continue;
+            FileSystemInfo info = (attributes & FileAttributes.Directory) != 0 ? new DirectoryInfo(result) : new FileInfo(result);
+            result = info.ResolveLinkTarget(true)?.FullName ?? throw new NtFileException(NtStatus.AccessDenied, $"image link could not be resolved: '{result}'");
+        }
+        return result;
+    }
+
+    public uint TryMapGuestImagePath(string path, string current, out string mapped)
+    {
+        mapped = "";
+        var status = TryMapPath(path, current, FileOperation.Execute, out var executable);
+        if (status != NtStatus.Success) return status;
+        status = TryMapPath(path, current, FileOperation.Read, out mapped);
+        if (status == NtStatus.Success)
+        {
+            if (string.Equals(executable, mapped, StringComparison.OrdinalIgnoreCase)) return CheckImagePath(mapped);
+            // A read remap is an explicit member of this virtual drive, even outside its HostRoot.
+            _mappedImages.TryAdd(Path.GetFullPath(mapped), 0);
+        }
+        return status;
+    }
 
     private (VirtualDrive Drive, string Path) ResolvePath(string ntPath, string currentDirectory)
     {
@@ -161,10 +220,10 @@ public sealed class SandboxFileSystem
             var relative = Path.GetRelativePath(drive.HostDirectory, host);
             if (relative == ".." || relative.StartsWith("..\\") || Path.IsPathRooted(relative)) continue;
             var guest = drive.RootPath + (relative == "." ? "" : relative);
-            var status = TryMapPath(guest, drive.RootPath, FileOperation.Execute, out _);
-            if (status != NtStatus.Success) return status;
-            return TryMapPath(guest, drive.RootPath, FileOperation.Read, out mapped);
+            return TryMapGuestImagePath(guest, drive.RootPath, out mapped);
         }
+        var status = CheckImagePath(host);
+        if (status != NtStatus.Success) return status;
         mapped = host;
         return NtStatus.Success;
     }

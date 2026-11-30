@@ -14,14 +14,19 @@ internal sealed class WindowsInstallation
 {
     private readonly Dictionary<string, string> _contracts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<uint, string> _syscalls = [];
-    private readonly Lazy<string?> _commonControlsV6;
+    private readonly Lazy<string[]> _sideBySideManifests;
+    internal string[] SideBySideManifests => _sideBySideManifests.Value;
     internal string Root { get; }
     internal string SystemDirectory => Path.Combine(Root, "Windows", "System32");
 
     internal WindowsInstallation(string root)
     {
         Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        _commonControlsV6 = new(FindCommonControlsV6);
+        _sideBySideManifests = new(() =>
+        {
+            var directory = Path.Combine(Root, "Windows", "WinSxS", "Manifests");
+            return HostFileSystem.DirectoryExists(directory) ? HostFileSystem.GetFileSystemEntries(directory, "*.manifest").ToArray() : [];
+        });
         ReadApiSets(PeImage.Load(Path.Combine(SystemDirectory, "apisetschema.dll")));
         ReadSyscalls(PeImage.Load(Path.Combine(SystemDirectory, "ntdll.dll")));
         ReadSyscalls(PeImage.Load(Path.Combine(SystemDirectory, "win32u.dll")));
@@ -30,9 +35,6 @@ internal sealed class WindowsInstallation
     internal string Resolve(string module, string? importer = null)
     {
         var key = ApiRegistry.NormalizeModule(module);
-        if (key == "comctl32" && !Path.IsPathRooted(module) &&
-            string.Equals(Path.GetFileName(importer), "Taskmgr.exe", StringComparison.OrdinalIgnoreCase))
-            return _commonControlsV6.Value ?? module;
         if (!key.StartsWith("api-", StringComparison.Ordinal) && !key.StartsWith("ext-", StringComparison.Ordinal)) return module;
         var revision = key.LastIndexOf('-');
         if (revision < 0) return module;
@@ -41,25 +43,7 @@ internal sealed class WindowsInstallation
             _contracts.GetValueOrDefault(key) ?? module;
     }
 
-    private string? FindCommonControlsV6()
-    {
-        var store = Path.Combine(Root, "Windows", "WinSxS");
-        if (!HostFileSystem.DirectoryExists(store)) return null;
-
-        return HostFileSystem.GetFileSystemEntries(store, "amd64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_*")
-            .Where(HostFileSystem.DirectoryExists)
-            .Select(directory => (Path: Path.Combine(directory, "comctl32.dll"),
-                Version: Version.TryParse(Path.GetFileName(directory).Split('_')[3], out var version) ? version : null))
-            .Where(candidate => candidate.Version is not null && HostFileSystem.FileExists(candidate.Path))
-            .OrderByDescending(candidate => candidate.Version)
-            .Select(candidate => candidate.Path)
-            .FirstOrDefault();
-    }
-
     internal bool TryGetSyscall(uint number, out string name) => _syscalls.TryGetValue(number, out name!);
-
-    internal bool IsCommonControlsV6Path(string path) =>
-        _commonControlsV6.IsValueCreated && string.Equals(path, _commonControlsV6.Value, StringComparison.OrdinalIgnoreCase);
 
     internal void InitializeNativeState(ImaginedProcess process, PeMappedImage module)
     {

@@ -244,6 +244,8 @@ internal static class GdiApis
 {
     private static readonly ConditionalWeakTable<ImaginedRuntime, HashSet<int>> UnsupportedEscapes = new();
     private static readonly ConditionalWeakTable<ImaginedProcess, HashSet<string>> DrawFailures = new();
+    private static readonly nint HostGdi = NativeLibrary.Load(Path.Combine(Environment.SystemDirectory, "gdi32.dll"));
+    private static readonly nint HostUser = NativeLibrary.Load(Path.Combine(Environment.SystemDirectory, "user32.dll"));
 
     [VirtualApi("win32u.dll", "NtGdiExtEscape", ApiCategory.Gui)]
     private static ulong ExtEscape(ApiCallContext c)
@@ -372,8 +374,7 @@ internal static class GdiApis
             return 1;
 
         // The compositor returns native HDCs. Use the same GDI instance for their operations.
-        var target = ctx.Runtime.NativeApis.Resolve(ctx.Module == "user32" ? "user32.dll" : "gdi32.dll", ctx.Name, null, out _);
-        if (target == 0)
+        if (!NativeLibrary.TryGetExport(ctx.Module == "user32" ? HostUser : HostGdi, ctx.Name, out var target))
         {
             ctx.SetLastError(127);
             return 0;

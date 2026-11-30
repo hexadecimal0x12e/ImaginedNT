@@ -2,6 +2,7 @@ using ImaginedNT.FullTrustApp.Hosting;
 using ImaginedNT.App.MockWindows;
 using ImaginedNT.AppShared.Settings;
 using ImaginedNT.AppShared.Views;
+using ImaginedNT.AppShared;
 using ImaginedNT.Core.Io;
 using System.Text;
 using ImaginedNT.Core.Diagnostics;

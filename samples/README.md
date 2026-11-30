@@ -1,13 +1,15 @@
 # Native samples
 
-These are tiny, CRT-free Windows x64 PEs used as end-to-end fixtures. They are built without
+Most samples are tiny, CRT-free Windows x64 PEs used as end-to-end fixtures. They are built without
 the C runtime (`/NODEFAULTLIB`) and use a custom entry point named `NtEntry`, so they exercise
 the PE loader and IAT patching rather than the MSVC CRT.
 `failfast.exe` additionally imports fatal CRT functions from `ucrt.lib`, while retaining the
 custom entry point and avoiding CRT startup.
+`cpubench.exe` uses standard CRT startup and `main`, built with `/O2 /MD`.
 
 | Sample | Imports | Demonstrates | Exit code |
 |---|---|---|---|
+| `cpubench.exe` | standard C CRT; no direct Win32 API calls | integer, floating-point and cache-resident array CPU benchmark | 0 on success |
 | `hello.exe` | `GetStdHandle`, `WriteFile`, `ExitProcess` | managed console write through the IAT | 42 |
 | `threads.exe` | `CreateThread`, `WaitForSingleObject`, `GetExitCodeThread`, `CloseHandle`, `ExitProcess` | guest thread creation, wait and exit code | 55 |
 | `fileio.exe` | `CreateFileW`, `WriteFile`, `ReadFile`, `CloseHandle`, `ExitProcess` | sandboxed file create/read/write | 66 |
@@ -80,6 +82,33 @@ kernel32.
 
 The existing end-to-end fixtures are checked by `tests/ImaginedNT.Tests`.
 The fail-fast sample performs its own checks as described below.
+
+## CRT CPU benchmark
+
+`cpubench` uses only standard C headers and CRT functions, with normal MSVC CRT startup.
+The dynamic CRT (`/MD`) requires the matching x64 VC runtime in the execution environment.
+CRT dependencies may themselves call Windows APIs. Each workload warms up, then runs five
+fixed-work measurements. The timed loops contain no I/O, allocation or clock calls; results
+are consumed through volatile output values to prevent dead-code elimination.
+
+```powershell
+# Build with the other samples, then run the SAME executable in both environments.
+.\samples\bin\cpubench.exe 16
+dotnet src/ImaginedNT.Host/bin/Debug/net10.0/ImaginedNT.Host.dll run samples/bin/cpubench.exe -- 16
+```
+
+The optional scale is 1..1000 (default 16). Increase it if a measurement is under 100 ms.
+Compare matching workload medians and checksums at the same scale:
+`overhead (%) = (runtime median / native median - 1) * 100`.
+Integer and array checksums should match exactly; small floating-point differences can depend
+on the floating-point environment. Array work includes cache/memory effects.
+
+MSVC `clock()` measures elapsed wall time, including time when the thread is not scheduled;
+these figures measure workload slowdown, not the host process's total CPU consumption.
+CRT startup, runtime startup and output are outside the measurements. Run several alternating
+native/runtime comparisons under similar background load and power/thermal conditions, with
+verbose API tracing disabled. Differences near normal run-to-run variation are inconclusive.
+This sample measures single-thread computation overhead; it does not measure API-heavy workloads.
 
 ## Fail-fast regression sample
 
