@@ -496,6 +496,7 @@ public sealed class WindowManager : IDisposable
         foreach (var child in window.Children.ToArray()) RemoveWindowLocked(child);
         window.Children.Clear();
         window.Destroyed = true;
+        if (window.EditBuffer != 0) LocalMemoryApis.ReleaseLocalBuffer(window.Thread.Process, window.EditBuffer);
         if (!window.IsChild && window.Menu != 0 && GuestMenus.IsMenu((nint)(long)window.Menu))
             GuestMenus.DestroyMenu((nint)(long)window.Menu);
         _runtime.WindowStations.UnregisterWindow(window.Thread, window.Desktop);

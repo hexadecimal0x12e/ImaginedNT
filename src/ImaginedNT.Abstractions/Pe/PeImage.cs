@@ -1,4 +1,5 @@
 using ImaginedNT.Core.Io;
+using static System.Net.Mime.MediaTypeNames;
 namespace ImaginedNT.Core.Pe;
 
 public enum PeMachine : ushort
@@ -104,7 +105,8 @@ public sealed class PeTlsInfo
     public IReadOnlyList<ulong> CallbackVas { get; init; } = Array.Empty<ulong>();
 }
 
-public sealed class PeDataDirectory
+public sealed class 
+    PeDataDirectory
 {
     public uint VirtualAddress { get; init; }
     public uint Size { get; init; }
@@ -161,6 +163,7 @@ public sealed class PeImage
                                    DataDirectories[DelayImportDirectoryIndex].IsPresent;
 
     public string FileName => string.IsNullOrEmpty(Path) ? "<memory>" : System.IO.Path.GetFileName(Path);
+    public bool IsCoreCLRManagedAssembly => DataDirectories.Count >= 14 && DataDirectories[14].IsPresent; // CLR Runtime Header table
 
     public static PeImage Load(string path)
     {

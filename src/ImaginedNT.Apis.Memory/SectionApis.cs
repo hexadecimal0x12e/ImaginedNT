@@ -167,11 +167,10 @@ public static class SectionApis
     private static unsafe uint CreateFileSection(ApiCallContext c, uint access, ulong size, uint protection, uint attributes,
         ulong fileHandle, string? name, bool inherit)
     {
-        const uint sectionRead = 0x000F0005;
-        if (protection != (uint)MemoryProtection.ReadOnly || attributes is not (0x08000000 or 0x04000000) ||
+        if (protection is not (0x02 or 0x20) || attributes is not (0x08000000 or 0x04000000) ||
             !string.IsNullOrEmpty(name)) return NtStatus.NotSupported;
         if (size > long.MaxValue) return NtStatus.InvalidParameter;
-        if ((access & ~sectionRead) != 0) return NtStatus.AccessDenied;
+        if ((access & ~SectionAllAccess) != 0) return NtStatus.AccessDenied;
         var status = c.Handles.TryGet(fileHandle, NtAccess.FileReadData, out var obj);
         if (status != NtStatus.Success) return status;
         if (obj is not (DiskFileObject or MappedFileObject) || obj is not FileObject { CanRead: true } source)
@@ -183,13 +182,18 @@ public static class SectionApis
         else if (status == NtStatus.Success)
         {
             using (file!)
-                status = HostCreateSection(out native, sectionRead, 0, c.Arg(3) == 0 ? null : &size,
+                status = HostCreateSection(out native, access, 0, c.Arg(3) == 0 ? null : &size,
                     protection, attributes, file!.GetNativeHandle());
         }
-        else return status;
+        else
+        {
+            c.Runtime.Trace.Warn($"NtCreateSection: native file handle failed, status=0x{status:X8}, protection=0x{protection:X}, access=0x{access:X}", c.Process.Id, c.Thread.Id);
+            return status;
+        }
 
         if (!NtStatus.IsSuccess(status))
         {
+            c.Runtime.Trace.Warn($"NtCreateSection: file section failed, status=0x{status:X8}, protection=0x{protection:X}, access=0x{access:X}", c.Process.Id, c.Thread.Id);
             native?.Dispose();
             return status;
         }
@@ -197,7 +201,7 @@ public static class SectionApis
         {
             FileSection = native,
             Attributes = attributes,
-            InitialProtection = MemoryProtection.ReadOnly
+            InitialProtection = (MemoryProtection)protection
         };
         status = HostQuerySection(native, 0, out var basic, 24, 0);
         if (!NtStatus.IsSuccess(status)) return status;
@@ -346,7 +350,12 @@ public static class SectionApis
     {
         var status = c.Handles.TryGet(c.Arg(0), 4, out _); // SECTION_MAP_READ
         if (status != NtStatus.Success) return status;
-        if (c.Arg32(9) != (uint)MemoryProtection.ReadOnly) return NtStatus.AccessDenied;
+        if (c.Arg32(9) is not (0x02 or 0x20)) return NtStatus.AccessDenied;
+        if (c.Arg32(9) == 0x20)
+        {
+            status = c.Handles.TryGet(c.Arg(0), 8, out _); // SECTION_MAP_EXECUTE
+            if (status != NtStatus.Success) return status;
+        }
         var offsetPointer = c.Arg(5);
         if (offsetPointer != 0 && (!c.Memory.IsReadable(offsetPointer, 8) || !c.Memory.IsWritable(offsetPointer, 8)))
             return NtStatus.AccessViolation;

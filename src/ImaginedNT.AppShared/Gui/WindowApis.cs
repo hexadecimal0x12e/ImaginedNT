@@ -316,6 +316,23 @@ public static class WindowApis
         if (handle == 0 || !manager.TryGetWindow(handle, out var window) || window is null) return 0;
         if (window.StatusBar is not null && StatusBarControl.Handles(message))
             return manager.UpdateStatusBar(() => StatusBarControl.Handle(ctx, manager, window, message, wParam, lParam));
+        if (window.ClassName.Equals("EDIT", StringComparison.OrdinalIgnoreCase))
+        {
+            if (message == 0x00BD)
+            {
+                var buffer = LocalMemoryApis.WriteLocalText(ctx, window.EditBuffer, manager.GetTitle(handle));
+                if (buffer != 0) window.EditBuffer = buffer;
+                else ctx.SetLastError(Win32Error.NotEnoughMemory);
+                return buffer;
+            }
+            if (message == 0x00BC)
+            {
+                if (wParam == 0 || LocalMemoryApis.ReadLocalText(ctx, wParam) is not { } text) return 0;
+                window.EditBuffer = wParam;
+                manager.SetTitle(handle, text);
+                return 0;
+            }
+        }
         if (window.ClassName.Equals("EDIT", StringComparison.OrdinalIgnoreCase) && message == Win32.WM_CHAR)
         {
             if ((window.Style & 0x800) != 0) return 0;

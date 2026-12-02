@@ -10,6 +10,27 @@ public static class CrtExceptionApis
         "ucrtbase!_seh_filter_exe", "api-ms-win-crt-private-l1-1-0!_o__seh_filter_exe", "ucrtbase!_o__seh_filter_exe")]
     private static ulong FilterExeException(ApiCallContext ctx)
     {
+        if (ctx.Memory.IsReadable(ctx.Arg(1), 16))
+        {
+            var record = ctx.Read<ulong>(ctx.Arg(1));
+            var context = ctx.Read<ulong>(ctx.Arg(1) + 8);
+            if (ctx.Memory.IsReadable(record, 0x98))
+            {
+                var count = Math.Min(ctx.Read<uint>(record + 24), 15u);
+                var parameters = new List<string>();
+                for (uint i = 0; i < count; i++) parameters.Add($"0x{ctx.Read<ulong>(record + 32 + i * 8):X}");
+                ctx.Runtime.Trace.Warn($"{ctx.Name}: exception address={ctx.Process.DescribeAddress(ctx.Read<ulong>(record + 16))}, parameters=[{string.Join(", ", parameters)}]",
+                    ctx.Process.Id, ctx.Thread.Id);
+            }
+            if (ctx.Memory.IsReadable(context, 256))
+            {
+                var sp = ctx.Read<ulong>(context + 152);
+                var stack = new List<string>();
+                for (uint i = 0; i < 512 && ctx.Memory.IsReadable(sp + i * 8, 8); i++)
+                    stack.Add(ctx.Process.DescribeAddress(ctx.Read<ulong>(sp + i * 8)));
+                ctx.Runtime.Trace.Warn($"{ctx.Name}: exception stack: {string.Join(' ', stack)}", ctx.Process.Id, ctx.Thread.Id);
+            }
+        }
         ctx.Runtime.Trace.Warn($"{ctx.Name}: exception 0x{ctx.Arg32(0):X8}, exception pointers=0x{ctx.Arg(1):X}; continuing SEH search",
             ctx.Process.Id, ctx.Thread.Id);
         // With the default signal disposition, UCRT leaves the exception to the next SEH handler.

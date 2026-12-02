@@ -3,6 +3,7 @@ namespace ImaginedNT.Core.Runtime;
 /// <summary>A native export that the runtime is allowed to resolve through the host.</summary>
 public sealed record NativeApiDeclaration(string Module, string Name, ApiCategory Category)
 {
+    public bool PreferHost { get; init; }
     public string DisplayName => $"{Module}!{Name}";
     public override string ToString() => DisplayName;
 }
@@ -26,8 +27,11 @@ public sealed class NativeApiRegistry
     /// <exception cref="InvalidOperationException">The module/name or an alias is already declared.</exception>
     public void Register(string module, string name, ApiCategory category = ApiCategory.Unknown,
         params string[] aliases)
+        => Register(module, name, category, false, aliases);
+
+    internal void Register(string module, string name, ApiCategory category, bool preferHost, string[] aliases)
     {
-        var primary = new NativeApiDeclaration(ApiRegistry.NormalizeModule(module), name, category);
+        var primary = new NativeApiDeclaration(ApiRegistry.NormalizeModule(module), name, category) { PreferHost = preferHost };
         Add(primary);
         foreach (var alias in aliases)
         {

@@ -59,22 +59,6 @@ public static class NtdllInitializationApis
     [System.Runtime.InteropServices.DllImport("ntdll.dll", EntryPoint = "_vswprintf", CallingConvention = System.Runtime.InteropServices.CallingConvention.Cdecl)]
     private static extern int HostVswprintf(ulong buffer, ulong format, ulong arguments);
 
-    [VirtualApi("ntdll.dll", "RtlInitUnicodeString", ApiCategory.Memory)]
-    private static ulong RtlInitUnicodeString(ApiCallContext ctx)
-    {
-        if (ctx.Arg(0) == 0) return 0;
-        ushort length = 0;
-        if (ctx.Arg(1) != 0)
-        {
-            while (length < 0xfffc && ctx.Read<ushort>(ctx.Arg(1) + length) != 0)
-                length += 2;
-        }
-        ctx.Write(ctx.Arg(0), length);
-        ctx.Write(ctx.Arg(0) + 2, ctx.Arg(1) == 0 ? (ushort)0 : (ushort)(length + 2));
-        ctx.Write(ctx.Arg(0) + 8, ctx.Arg(1));
-        return 0;
-    }
-
     [VirtualApi("ntdll.dll", "DbgPrint", ApiCategory.System)]
     private static ulong DbgPrint(ApiCallContext ctx)
     {

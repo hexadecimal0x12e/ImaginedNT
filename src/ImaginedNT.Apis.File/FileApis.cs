@@ -367,6 +367,41 @@ public static partial class FileApis
         return 1;
     }
 
+    [VirtualApi("kernel32.dll", "GetFileInformationByHandle", ApiCategory.File, "kernelbase!GetFileInformationByHandle")]
+    private static ulong GetFileInformationByHandle(ApiCallContext ctx)
+    {
+        if (!ctx.TryGetFile(ctx.Arg(0), out var file) || file is null)
+            return BoolResult(ctx, false, Win32Error.InvalidHandle);
+        if (ctx.Arg(1) == 0 || string.IsNullOrEmpty(file.Path))
+            return BoolResult(ctx, false, Win32Error.InvalidParameter);
+        try
+        {
+            var status = ctx.Process.FileSystem.TryMapMetadataPath(file.Path, ctx.Process.CurrentDirectory, out var path);
+            if (status != NtStatus.Success) return BoolResult(ctx, false, Win32FromStatus(status));
+            var info = HostFileSystem.GetInfo(path);
+            var size = file.IsDirectory ? 0UL : (ulong)Math.Max(0, file.Length);
+            var index = 14695981039346656037UL;
+            foreach (var c in file.Path.ToUpperInvariant()) index = unchecked((index ^ c) * 1099511628211UL);
+            var buffer = ctx.Arg(1);
+            ctx.Memory.Write(buffer, (uint)info.Attributes);
+            ctx.Memory.Write(buffer + 4, ToFileTime(info.CreationTimeUtc));
+            ctx.Memory.Write(buffer + 12, ToFileTime(info.LastAccessTimeUtc));
+            ctx.Memory.Write(buffer + 20, ToFileTime(info.LastWriteTimeUtc));
+            ctx.Memory.Write(buffer + 28, ResolveVolume(ctx, file.Path).SerialNumber);
+            ctx.Memory.Write(buffer + 32, (uint)(size >> 32));
+            ctx.Memory.Write(buffer + 36, (uint)size);
+            ctx.Memory.Write(buffer + 40, 1u);
+            ctx.Memory.Write(buffer + 44, (uint)(index >> 32));
+            ctx.Memory.Write(buffer + 48, (uint)index);
+            return 1;
+        }
+        catch (Exception ex) when (ex is NtFileException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            ctx.Runtime.Trace.Warn($"GetFileInformationByHandle failed: {ex.Message}", ctx.Process.Id, ctx.Thread.Id);
+            return BoolResult(ctx, false, FileError(ex));
+        }
+    }
+
     [VirtualApi("kernel32.dll", "CopyFileW", ApiCategory.File)]
     [VirtualApi("kernel32.dll", "CopyFileExW", ApiCategory.File)]
     private static ulong CopyFile(ApiCallContext ctx)

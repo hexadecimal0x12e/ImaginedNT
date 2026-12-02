@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using ImaginedNT.Core.Memory;
 using ImaginedNT.Core.Nt;
 
@@ -6,6 +7,79 @@ namespace ImaginedNT.Core.Runtime;
 
 public static class LocalMemoryApis
 {
+    public static ulong WriteLocalText(ApiCallContext c, ulong handle, string text)
+    {
+        var bytes = Encoding.Unicode.GetBytes(text + '\0');
+        lock (c.Runtime.Memory.Gate)
+        {
+            if (handle == 0)
+            {
+                if (!c.Runtime.Memory.PrepareHostAllocation((ulong)bytes.Length)) return 0;
+                handle = (ulong)HostLocalAlloc(0x42, (nuint)bytes.Length);
+                if (handle == 0) return 0;
+                c.Runtime.Memory.TrackHostAllocation(c.Process.Id, 0, 0, handle,
+                    RuntimeMemory.ChargeSize((ulong)bytes.Length), HostMemoryKind.Local);
+            }
+            else if (!Valid(c, handle, out var heap)) return 0;
+            else if (heap is not null)
+            {
+                if (heap.Size(handle, c.Thread.Id) < (ulong)bytes.Length)
+                {
+                    handle = heap.Reallocate(handle, (ulong)bytes.Length, threadId: c.Thread.Id);
+                    if (handle == 0) return 0;
+                }
+                c.Memory.WriteBytes(handle, bytes);
+                return handle;
+            }
+            else if ((ulong)HostLocalSize((nint)handle) < (ulong)bytes.Length)
+            {
+                var oldSize = c.Runtime.Memory.TryGetHostBlock(handle, out var block) ? block.Size : 0;
+                if (!c.Runtime.Memory.PrepareHostAllocation((ulong)bytes.Length, oldSize)) return 0;
+                var resized = (ulong)HostLocalReAlloc((nint)handle, (nuint)bytes.Length, 2);
+                if (resized == 0) return 0;
+                c.Runtime.Memory.TrackHostAllocation(c.Process.Id, 0, handle, resized,
+                    RuntimeMemory.ChargeSize((ulong)bytes.Length), HostMemoryKind.Local);
+                handle = resized;
+            }
+            var pointer = HostLocalLock((nint)handle);
+            if (pointer == 0) return 0;
+            try { c.Memory.WriteBytes((ulong)pointer, bytes); }
+            finally { HostLocalUnlock((nint)handle); }
+            return handle;
+        }
+    }
+
+    public static string? ReadLocalText(ApiCallContext c, ulong handle)
+    {
+        lock (c.Runtime.Memory.Gate)
+        {
+            if (!Valid(c, handle, out var heap)) return null;
+            var size = heap is not null ? heap.Size(handle, c.Thread.Id) : (ulong)HostLocalSize((nint)handle);
+            if (size < 2 || size > int.MaxValue) return null;
+            var pointer = heap is not null ? (nint)(long)handle : HostLocalLock((nint)handle);
+            if (pointer == 0) return null;
+            try
+            {
+                var bytes = c.Memory.ReadBytes((ulong)pointer, (int)(size & ~1UL));
+                var end = 0;
+                while (end + 1 < bytes.Length && (bytes[end] != 0 || bytes[end + 1] != 0)) end += 2;
+                return Encoding.Unicode.GetString(bytes, 0, end);
+            }
+            finally { if (heap is null) HostLocalUnlock((nint)handle); }
+        }
+    }
+
+    public static void ReleaseLocalBuffer(ImaginedProcess process, ulong handle)
+    {
+        if (handle == 0) return;
+        lock (process.Runtime.Memory.Gate)
+        {
+            var heap = process.Runtime.Memory.FindGuestBlock(handle);
+            if (heap is not null) { if (ReferenceEquals(heap, process.Heap)) heap.Free(handle); return; }
+            if (!process.Runtime.Memory.TryGetHostBlock(handle, out var block) || block.Kind != HostMemoryKind.Local) return;
+            if (HostLocalFree((nint)handle) == 0) process.Runtime.Memory.ForgetHostAllocation(block.Heap, handle);
+        }
+    }
     private static bool Global(ApiCallContext c) => c.Name.StartsWith("Global", StringComparison.Ordinal);
     private static HostMemoryKind Kind(ApiCallContext c) => Global(c) ? HostMemoryKind.Global : HostMemoryKind.Local;
 

@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.ComponentModel;
 using System.Collections.Concurrent;
+using System.Buffers.Binary;
 using Iced.Intel;
 using ImaginedNT.Core.Diagnostics;
 using ImaginedNT.Core.Native;
@@ -86,6 +87,19 @@ public sealed unsafe class SyscallInterceptor : IDisposable
     private void ScanAndPatch(bool interceptSyscalls)
     {
         var hasStaticTls = _image.Image.Tls is { AddressOfIndex: > 0 };
+        var clr = _image.Image.IsCoreCLRManagedAssembly;
+        var functions = new List<(uint Start, uint End)>();
+        if (clr && _image.Image.DataDirectories[PeImage.ExceptionDirectoryIndex] is { IsPresent: true } exception)
+        {
+            var data = _image.Image.ReadRva(exception.VirtualAddress, checked((int)exception.Size));
+            for (var i = 0; i + 12 <= data.Length; i += 12)
+            {
+                var start = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i));
+                var end = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i + 4));
+                if (start < end) functions.Add((start, end));
+            }
+            functions.Sort((a, b) => a.Start.CompareTo(b.Start));
+        }
         foreach (var section in _image.Image.Sections)
         {
             if (!section.IsExecutable || section.SizeOfRawData == 0) continue;
@@ -100,33 +114,42 @@ public sealed unsafe class SyscallInterceptor : IDisposable
             var tlsReadCount = 0;
             try
             {
-                var decoder = Decoder.Create(64, new ByteArrayCodeReader(_image.Image.ReadRva(section.VirtualAddress, length)));
-                decoder.IP = address;
-                while (decoder.IP < address + size)
+                // CLR executable sections also contain IL and metadata; only decode native functions.
+                var ranges = clr
+                    ? functions.Where(f => f.Start >= section.VirtualAddress && (ulong)f.End <= (ulong)section.VirtualAddress + size)
+                    : new[] { (Start: section.VirtualAddress, End: checked(section.VirtualAddress + (uint)length)) };
+                foreach (var range in ranges)
                 {
-                    decoder.Decode(out var instruction);
-                    var syscall = interceptSyscalls && (instruction.Code == Code.Syscall ||
-                        (instruction.Code == Code.Int_imm8 && instruction.Immediate8 == 0x2E));
-                    var tlsRead = hasStaticTls && (instruction.Code is Code.Mov_r64_rm64 or Code.Mov_RAX_moffs64) &&
-                        instruction.Op1Kind == OpKind.Memory && instruction.SegmentPrefix == Register.GS &&
-                        instruction.MemoryBase == Register.None && instruction.MemoryIndex == Register.None &&
-                        instruction.MemoryDisplacement64 == 0x58;
-                    if (!syscall && !tlsRead) continue;
-                    var ip = instruction.IP;
-                    // Export redirection may already own this address.
-                    if (tlsRead && *(byte*)ip == 0xCC) continue;
-                    lock (_gate)
+                    var decoder = Decoder.Create(64, new ByteArrayCodeReader(_image.Image.ReadRva(range.Start, checked((int)(range.End - range.Start)))));
+                    decoder.IP = _image.BaseAddress + range.Start;
+                    while (decoder.IP < _image.BaseAddress + range.End)
                     {
-                        if (!Targets.TryAdd(ip, this))
-                            throw new InvalidOperationException($"duplicate instruction trap at 0x{ip:X16}");
-                        _patched.Add(ip, *(ushort*)ip);
-                        if (tlsRead) _tlsReads.Add(ip, ((int)instruction.Op0Register - (int)Register.RAX, instruction.Length));
-                        _filter!.Add(ip);
-                        *(byte*)ip = 0xCC;
-                        if (syscall) *(byte*)(ip + 1) = 0xCC;
+                        decoder.Decode(out var instruction);
+                        if (decoder.IP > _image.BaseAddress + range.End) break;
+                        if (instruction.IsInvalid) continue;
+                        var syscall = interceptSyscalls && (instruction.Code == Code.Syscall ||
+                            (instruction.Code == Code.Int_imm8 && instruction.Immediate8 == 0x2E));
+                        var tlsRead = hasStaticTls && (instruction.Code is Code.Mov_r64_rm64 or Code.Mov_RAX_moffs64) &&
+                            instruction.Op1Kind == OpKind.Memory && instruction.SegmentPrefix == Register.GS &&
+                            instruction.MemoryBase == Register.None && instruction.MemoryIndex == Register.None &&
+                            instruction.MemoryDisplacement64 == 0x58;
+                        if (!syscall && !tlsRead) continue;
+                        var ip = instruction.IP;
+                        // Export redirection may already own this address.
+                        if (tlsRead && *(byte*)ip == 0xCC) continue;
+                        lock (_gate)
+                        {
+                            if (!Targets.TryAdd(ip, this))
+                                throw new InvalidOperationException($"duplicate instruction trap at 0x{ip:X16}");
+                            _patched.Add(ip, *(ushort*)ip);
+                            if (tlsRead) _tlsReads.Add(ip, ((int)instruction.Op0Register - (int)Register.RAX, instruction.Length));
+                            _filter!.Add(ip);
+                            *(byte*)ip = 0xCC;
+                            if (syscall) *(byte*)(ip + 1) = 0xCC;
+                        }
+                        if (syscall) syscallCount++;
+                        else tlsReadCount++;
                     }
-                    if (syscall) syscallCount++;
-                    else tlsReadCount++;
                 }
             }
             finally

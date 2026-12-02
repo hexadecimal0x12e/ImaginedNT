@@ -112,6 +112,7 @@ internal sealed class GuestWindow
     public required string ClassName { get; init; }
     public ulong WndProc { get; set; }
     public StatusBarState? StatusBar { get; init; }
+    public ulong EditBuffer { get; set; }
     public ulong Parent { get; set; }
     public ulong Owner { get; set; }
     public uint Band { get; init; } = 1;

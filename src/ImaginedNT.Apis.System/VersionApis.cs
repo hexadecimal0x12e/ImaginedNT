@@ -51,31 +51,6 @@ public static class VersionApis
         return result ? 1UL : 0;
     }
 
-    [VirtualApi("version.dll", "VerQueryValueW", ApiCategory.Library,
-        "kernelbase!VerQueryValueW", "api-ms-win-core-version-l1-1-0!VerQueryValueW")]
-    private static unsafe ulong VerQueryValue(ApiCallContext c)
-    {
-        var block = c.Arg(0);
-        if (!c.Memory.IsReadable(block, 2) || c.Arg(1) == 0 ||
-            !c.Memory.IsWritable(c.Arg(2), 8) || !c.Memory.IsWritable(c.Arg(3), 4))
-            return BoolResult(c, false, 998);
-        var length = c.Read<ushort>(block);
-        if (length < 6 || !c.Memory.IsReadable(block, length)) return BoolResult(c, false, Win32Error.InvalidParameter);
-        var key = c.ReadUnicodeString(c.Arg(1));
-        // The Unicode query returns a pointer into the supplied version block.
-        var data = c.ReadBytes(block, length);
-        fixed (byte* start = data)
-        {
-            if (!HostQueryValue((nint)start, key, out var value, out var size))
-                return BoolResult(c, false, Marshal.GetLastWin32Error());
-            var offset = (byte*)value - start;
-            if (offset < 0 || offset > data.Length) return BoolResult(c, false, Win32Error.InvalidParameter);
-            c.Write(c.Arg(2), block + (ulong)offset);
-            c.Write(c.Arg(3), size);
-            return 1;
-        }
-    }
-
     private static byte[]? ReadGuestVersion(ApiCallContext c, string path)
     {
         const int resourceDataNotFound = 1812;
@@ -129,7 +104,4 @@ public static class VersionApis
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool HostGetInfo(string path, uint handle, uint length, nint buffer);
 
-    [DllImport("version.dll", EntryPoint = "VerQueryValueW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool HostQueryValue(nint block, string key, out nint value, out uint size);
 }

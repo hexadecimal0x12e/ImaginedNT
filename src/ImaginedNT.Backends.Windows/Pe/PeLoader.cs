@@ -173,8 +173,16 @@ public sealed unsafe class PeLoader
 
             var managed = bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Managed);
             var native = bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Native);
-            _trace.Emit(Diagnostics.TraceKind.Import,
-                $"{image.FileName}: {managed} imports -> managed layer, {native} imports -> native NT/user32, {bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Deferred)} deferred, {bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Failed)} unresolved");
+            if (image.IsCoreCLRManagedAssembly)
+            {
+                _trace.Emit(Diagnostics.TraceKind.Import, $".NET Assembly: {image.FileName} (still found {managed} imports -> managed layer, {native} imports -> native NT/user32, {bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Deferred)} deferred, {bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Failed)} unresolved)");
+            }
+            else
+            {
+                _trace.Emit(Diagnostics.TraceKind.Import,
+                    $"{image.FileName}: {managed} imports -> managed layer, {native} imports -> native NT/user32, {bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Deferred)} deferred, {bindings.Count(b => b.Resolution.Kind == ImportResolutionKind.Failed)} unresolved");
+            }
+
 
             return mapped;
         }

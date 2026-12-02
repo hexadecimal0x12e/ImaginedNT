@@ -24,6 +24,7 @@ namespace ImaginedNT.Core.Runtime;
 public sealed unsafe class ImaginedRuntime : IDisposable
 {
     private readonly object _gate = new();
+    private readonly INativeForwarder _hostNativeApis;
     internal object StateGate => _gate;
     private readonly DateTimeOffset _startTime = DateTimeOffset.UtcNow;
     private long _lastInputTick = Environment.TickCount64;
@@ -145,7 +146,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
 
         Apis = new ApiRegistry();
         NativeDeclarations = new NativeApiRegistry();
-        NativeApis = new ImageCheckedNativeForwarder(Options.NativeForwarderFactory?.Invoke(Trace) ?? new NativeForwarder(Trace, 0),
+        _hostNativeApis = Options.NativeForwarderFactory?.Invoke(Trace) ?? new NativeForwarder(Trace, 0);
+        NativeApis = new ImageCheckedNativeForwarder(_hostNativeApis,
             () => GetCurrentThread()?.Process.FileSystem ?? PrimaryProcess?.FileSystem ?? _imageFileSystem);
         Thunks = new IatThunkAllocator(Trace);
         Thunks.EnterHostContext = () => GetCurrentThread()?.SwitchTebState(false) ?? false;
@@ -845,6 +847,18 @@ public sealed unsafe class ImaginedRuntime : IDisposable
     {
         if (IsSecurityServer(process) && IsLsaModule(import.ModuleName)) return null;
         var resolved = ResolveLibraryName(import.ModuleName, importingPath, process);
+        if (!Apis.TryGet(resolved, import.DisplayName, out var managed) || managed is null)
+        {
+            var nativeImport = new PeImport
+            {
+                ModuleName = resolved,
+                Name = import.Name,
+                Ordinal = import.Ordinal,
+                IatRva = import.IatRva,
+                Index = import.Index
+            };
+            if (TryResolveDeclaredHostImport(nativeImport) is { } declaredHost) return declaredHost;
+        }
         if (!Apis.IsPartiallyImagined(resolved)) return null;
         if (!Apis.TryGetExact(resolved, import.DisplayName, out var registration) || registration is null)
             Apis.TryGet(resolved, import.DisplayName, out registration);
@@ -892,6 +906,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         if (!ignoreManagedOverrides && Apis.TryGet(mapped.Image.FileName, import.DisplayName, out registration) &&
             registration is not null && CanRedirectApi(process, registration))
             return ManagedImport(registration);
+        if (!ignoreManagedOverrides && TryResolveDeclaredHostImport(import) is { } declaredHost) return declaredHost;
         if (export is null) return null;
         if (export.Forwarder is { } forwarder)
         {
@@ -943,6 +958,23 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         ApiRegistry.NormalizeModule(path) is not ("msvcrt" or "ucrtbase") &&
         FindImportedLibrary(path) is null && !IsDllRedirectPath(path);
 
+    private ImportResolution? TryResolveDeclaredHostImport(PeImport import)
+    {
+        if (!Options.AllowNativeForwarding || Options.ImportPolicy == ImportPolicy.ManagedOnly) return null;
+        foreach (var candidate in ApiRegistry.CandidateModules(import.ModuleName))
+        {
+            if (!NativeDeclarations.TryGet(candidate, import.DisplayName, out var declaration) ||
+                declaration is not { PreferHost: true }) continue;
+            // Explicit host declarations do not load guest images and bypass guest drive restrictions.
+            var target = _hostNativeApis.Resolve(Path.Combine(Environment.SystemDirectory, declaration.Module + ".dll"),
+                declaration.Name, null, out var detail);
+            if (target != 0) return ImportResolution.Native(WrapNativeImport(import, target, declaredHost: true), detail);
+            Trace.Warn($"declared host API could not be resolved: {import.ModuleName}!{import.DisplayName} -> {declaration.DisplayName}: {detail}");
+            return null;
+        }
+        return null;
+    }
+
     private ImportResolution? TryResolveImport(PeImport import, ulong? module = null, ImaginedProcess? process = null,
         string? importingPath = null, int depth = 0)
     {
@@ -976,6 +1008,8 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         if (blockLsa || (registration is not null && !CanRedirectApi(process, registration))) registration = null;
         if (registration is { IsPartiallyImagined: false })
             return ManagedImport(registration);
+
+        if (registration is null && TryResolveDeclaredHostImport(import) is { } declaredHost) return declaredHost;
 
         // --host-system-dlls: use the host's fully initialized system DLLs for imports that the
         // managed layer does not implement, instead of mapping an uninitialized guest copy of
@@ -1049,7 +1083,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
         return (ulong)(long)address;
     }
 
-    private ulong WrapNativeImport(PeImport import, ulong target)
+    private ulong WrapNativeImport(PeImport import, ulong target, bool declaredHost = false)
     {
         var api = $"{ApiRegistry.NormalizeModule(import.ModuleName)}!{import.DisplayName}";
         lock (_gate)
@@ -1087,7 +1121,7 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                     thread.RequestExit();
                     return ~thread.ExitTrampolineAddress;
                 }
-                if (_nativeWarnings.TryAdd((thread?.Process.Id ?? 0, api), 0))
+                if (!declaredHost && _nativeWarnings.TryAdd((thread?.Process.Id ?? 0, api), 0))
                     Trace.Warn($"API not redirected: {api}; target={thread?.Process.DescribeAddress(target) ?? $"0x{target:X16}"}; " +
                         $"caller={thread?.Process.DescribeAddress(frame->ReturnAddress)}, phase={thread?.InitializationPhase}",
                         thread?.Process.Id ?? 0, thread?.Id ?? 0);
@@ -1152,18 +1186,28 @@ public sealed unsafe class ImaginedRuntime : IDisposable
                 throw new GuestThreadExitException(thread.TerminationExitCode);
             if (registration is null)
             {
-                if (Installation is not null || !Options.AllowNativeForwarding || Options.ImportPolicy == ImportPolicy.ManagedOnly ||
-                    !IsNativeForwardingAllowed(module, name) ||
-                    !(Options.WrapNativeHandles || Options.ExpandManagedHandles)) return Nt.NtStatus.NotImplemented;
-                var target = NativeApis.Resolve(module, name, null, out _);
-                result = target == 0 ? Nt.NtStatus.EntrypointNotFound : NativeHandleBridge.Invoke(context, target);
+                if (Options.AllowNativeForwarding && Options.ImportPolicy != ImportPolicy.ManagedOnly &&
+                    NativeDeclarations.TryGet(module, name, out var declaration) && declaration is { PreferHost: true })
+                {
+                    var target = _hostNativeApis.Resolve(Path.Combine(Environment.SystemDirectory, declaration.Module + ".dll"),
+                        declaration.Name, null, out _);
+                    result = target == 0 ? Nt.NtStatus.EntrypointNotFound : NativeHandleBridge.Invoke(context, target);
+                }
+                else
+                {
+                    if (Installation is not null || !Options.AllowNativeForwarding || Options.ImportPolicy == ImportPolicy.ManagedOnly ||
+                        !IsNativeForwardingAllowed(module, name) ||
+                        !(Options.WrapNativeHandles || Options.ExpandManagedHandles)) return Nt.NtStatus.NotImplemented;
+                    var target = NativeApis.Resolve(module, name, null, out _);
+                    result = target == 0 ? Nt.NtStatus.EntrypointNotFound : NativeHandleBridge.Invoke(context, target);
+                }
             }
             else result = registration.Handler(context);
             if (thread!.TerminationRequested && !thread.IsImaginedEntry)
                 context.PendingThreadExitCode = thread.TerminationExitCode;
             var lastError = ImaginedNT.Core.Native.NativeMethods.GetLastError();
             if (Trace.VerboseMode && lastError == 2 && Options.MatchesTraceCommand(process))
-                Trace.Info($"API lastError=2: {registration.DisplayName}, result=0x{result:X}", process.Id, thread.Id);
+                Trace.Info($"API lastError=2: {registration?.DisplayName ?? module + "!" + name}, result=0x{result:X}", process.Id, thread.Id);
             context.Complete(result);
             ImaginedNT.Core.Native.NativeMethods.SetLastError(lastError);
             if (context.PendingThreadExitCode is int exitCode)

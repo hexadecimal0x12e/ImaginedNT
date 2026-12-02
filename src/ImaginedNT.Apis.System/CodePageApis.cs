@@ -95,35 +95,6 @@ public static partial class CodePageApis
         return 1;
     }
 
-    [VirtualApi("kernel32.dll", "IsValidCodePage", ApiCategory.System, "kernelbase!IsValidCodePage")]
-    private static ulong IsValidCodePage(ApiCallContext c) => HostIsValidCodePage(c.Arg32(0)) ? 1UL : 0UL;
-
-    [VirtualApi("kernel32.dll", "CompareStringOrdinal", ApiCategory.System, "kernelbase!CompareStringOrdinal")]
-    private static ulong CompareStringOrdinal(ApiCallContext c)
-    {
-        if (c.Arg(0) == 0 || c.Arg(2) == 0 || c.ArgInt32(1) < -1 || c.ArgInt32(3) < -1)
-            return BoolResult(c, false, Win32Error.InvalidParameter);
-        var firstLength = InputLength(c, c.Arg(0), c.ArgInt32(1), true);
-        var secondLength = InputLength(c, c.Arg(2), c.ArgInt32(3), true);
-        if (c.ArgInt32(1) == -1 && firstLength == 0 || c.ArgInt32(3) == -1 && secondLength == 0 ||
-            !c.Memory.IsReadable(c.Arg(0), firstLength * 2) || !c.Memory.IsReadable(c.Arg(2), secondLength * 2))
-            return BoolResult(c, false, 998);
-        var result = HostCompareStringOrdinal((nint)c.Arg(0), c.ArgInt32(1), (nint)c.Arg(2), c.ArgInt32(3), c.ArgBool(4));
-        if (c.Process.ImagePath.EndsWith("svchost.exe", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                var a = c.ArgInt32(1) == -1 ? c.ReadUnicodeString(c.Arg(0)) : System.Text.Encoding.Unicode.GetString(c.ReadBytes(c.Arg(0), c.ArgInt32(1) * 2));
-                var b = c.ArgInt32(3) == -1 ? c.ReadUnicodeString(c.Arg(2)) : System.Text.Encoding.Unicode.GetString(c.ReadBytes(c.Arg(2), c.ArgInt32(3) * 2));
-                if (a.Length is > 0 and < 80 && b.Length is > 0 and < 80)
-                    c.Runtime.Trace.Info($"CompareStringOrdinal: '{a}' vs '{b}' -> {result}, ignoreCase={c.ArgBool(4)}, caller=0x{c.ReturnAddress:X16}",
-                        c.Process.Id, c.Thread.Id);
-            }
-            catch { }
-        }
-        return result == 0 ? BoolResult(c, false, Marshal.GetLastPInvokeError()) : (uint)result;
-    }
-
     [VirtualApi("kernel32.dll", "CompareStringW", ApiCategory.System, "kernelbase!CompareStringW")]
     private static ulong CompareString(ApiCallContext c)
     {
@@ -197,20 +168,6 @@ public static partial class CodePageApis
         return 0;
     }
 
-    [VirtualApi("kernel32.dll", "GetStringTypeW", ApiCategory.System, "kernelbase!GetStringTypeW")]
-    [VirtualApi("kernel32.dll", "GetStringTypeExW", ApiCategory.System, "kernelbase!GetStringTypeExW")]
-    private static ulong GetStringType(ApiCallContext c)
-    {
-        var i = c.Name == "GetStringTypeExW" ? 1 : 0;
-        var count = c.ArgInt32(i + 2);
-        if (count == 0 || c.Arg(i + 1) == 0 || c.Arg(i + 1) == c.Arg(i + 3))
-            return BoolResult(c, false, Win32Error.InvalidParameter);
-        var length = InputLength(c, c.Arg(i + 1), count < 0 ? -1 : count, true);
-        if (length == 0 || !c.Memory.IsReadable(c.Arg(i + 1), length * 2) || !c.Memory.IsWritable(c.Arg(i + 3), length * 2))
-            return BoolResult(c, false, 998);
-        return BoolResult(c, HostGetStringTypeW(c.Arg32(i), (nint)c.Arg(i + 1), count, (nint)c.Arg(i + 3)), Marshal.GetLastPInvokeError());
-    }
-
     [VirtualApi("kernel32.dll", "LCMapStringEx", ApiCategory.System, "kernelbase!LCMapStringEx")]
     [VirtualApi("kernel32.dll", "LCMapStringW", ApiCategory.System, "kernelbase!LCMapStringW")]
     private static ulong LCMapString(ApiCallContext c)
@@ -258,9 +215,6 @@ public static partial class CodePageApis
     private static extern uint HostGetACP();
     [DllImport("kernel32.dll", EntryPoint = "GetSystemDefaultLCID")]
     private static extern uint HostGetSystemDefaultLCID();
-    [DllImport("kernel32.dll", EntryPoint = "CompareStringOrdinal", ExactSpelling = true, SetLastError = true)]
-    private static extern int HostCompareStringOrdinal(nint first, int firstLength, nint second, int secondLength,
-        [MarshalAs(UnmanagedType.Bool)] bool ignoreCase);
     [DllImport("kernel32.dll", EntryPoint = "CompareStringW", ExactSpelling = true, SetLastError = true)]
     private static extern int HostCompareStringW(uint locale, uint flags, nint first, int firstLength,
         nint second, int secondLength);
@@ -269,9 +223,6 @@ public static partial class CodePageApis
     [DllImport("kernel32.dll", EntryPoint = "IsValidCodePage")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool HostIsValidCodePage(uint codePage);
-    [DllImport("kernel32.dll", EntryPoint = "GetStringTypeW", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool HostGetStringTypeW(uint type, nint input, int count, nint output);
     [DllImport("kernel32.dll", EntryPoint = "LCMapStringEx", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int HostLCMapStringEx(string? locale, uint flags, nint input, int count, nint output, int capacity,
         nint version, nint reserved, nint sortHandle);

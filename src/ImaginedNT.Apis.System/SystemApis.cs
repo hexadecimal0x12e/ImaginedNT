@@ -429,8 +429,8 @@ public static class SystemApis
         if (ctx.Process.Image is { } image && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase) &&
             ctx.Memory.IsReadable(image.BaseAddress + 0xA0328, 4))
             trace.Emit(TraceKind.Process, $"SCM initialization checkpoint: image=0x{image.BaseAddress:X}, stateRva=0xA0328, value=0x{ctx.Read<uint>(image.BaseAddress + 0xA0328):X8}", ctx.Process.Id, ctx.Thread.Id);
-        if (!trace.VerboseMode) return;
-        var traceStack = ctx.Runtime.Options.TraceNativeCalls ||
+        if (!trace.VerboseMode && code == 0) return;
+        var traceStack = code != 0 || ctx.Runtime.Options.TraceNativeCalls ||
             (api == "TerminateProcess" && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase));
         if (!traceStack || ctx.ReturnAddressSlot == 0) return;
         var stack = new ulong[32];
@@ -441,7 +441,7 @@ public static class SystemApis
             catch { break; }
         }
         trace.Emit(TraceKind.Process,
-            "guest stack: " + string.Join(' ', stack.Take(count).Select(v => $"0x{v:X}")),
+            "guest stack: " + string.Join(' ', stack.Take(count).Select(v => ctx.Process.DescribeAddress(v))),
             ctx.Process.Id, ctx.Thread.Id);
         if (api == "TerminateProcess" && Path.GetFileName(ctx.Process.ImagePath).Equals("services.exe", StringComparison.OrdinalIgnoreCase))
         {
@@ -543,56 +543,6 @@ public static class SystemApis
     }
 
     // --- timing / system information ----------------------------------------------
-    [VirtualApi("kernel32.dll", "GetTickCount", ApiCategory.System)]
-    private static ulong GetTickCount(ApiCallContext ctx) => (ulong)(uint)Environment.TickCount64;
-
-    [VirtualApi("kernel32.dll", "GetTickCount64", ApiCategory.System)]
-    private static ulong GetTickCount64(ApiCallContext ctx) => (ulong)Environment.TickCount64;
-
-    [VirtualApi("kernel32.dll", "QueryPerformanceCounter", ApiCategory.System)]
-    private static ulong QueryPerformanceCounter(ApiCallContext ctx)
-    {
-        var value = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (ctx.Arg(0) != 0) ctx.Memory.Write(ctx.Arg(0), value);
-        return 1;
-    }
-
-    [VirtualApi("kernel32.dll", "QueryPerformanceFrequency", ApiCategory.System)]
-    private static ulong QueryPerformanceFrequency(ApiCallContext ctx)
-    {
-        if (ctx.Arg(0) != 0) ctx.Memory.Write(ctx.Arg(0), System.Diagnostics.Stopwatch.Frequency);
-        return 1;
-    }
-
-    [VirtualApi("kernel32.dll", "GetSystemTimeAsFileTime", ApiCategory.System, "ntdll!NtQuerySystemTime")]
-    private static ulong GetSystemTimeAsFileTime(ApiCallContext ctx)
-    {
-        if (ctx.Arg(0) != 0) ctx.Memory.Write(ctx.Arg(0), ToFileTime(DateTime.UtcNow));
-        return 0;
-    }
-
-    [VirtualApi("kernel32.dll", "GetSystemTime", ApiCategory.System)]
-    private static ulong GetSystemTime(ApiCallContext ctx)
-    {
-        WriteSystemTime(ctx, ctx.Arg(0), DateTime.UtcNow);
-        return 0;
-    }
-
-    [VirtualApi("kernel32.dll", "GetLocalTime", ApiCategory.System)]
-    private static ulong GetLocalTime(ApiCallContext ctx)
-    {
-        WriteSystemTime(ctx, ctx.Arg(0), DateTime.Now);
-        return 0;
-    }
-
-    [VirtualApi("kernel32.dll", "Sleep", ApiCategory.Thread)]
-    private static ulong Sleep(ApiCallContext ctx)
-    {
-        var ms = ctx.Arg32(0);
-        Thread.Sleep((int)Math.Min(ms, int.MaxValue));
-        return 0;
-    }
-
     [VirtualApi("kernel32.dll", "SleepEx", ApiCategory.Thread)]
     private static ulong SleepEx(ApiCallContext ctx)
     {
@@ -600,9 +550,6 @@ public static class SystemApis
         Thread.Sleep((int)Math.Min(ms, int.MaxValue));
         return 0;
     }
-
-    [VirtualApi("kernel32.dll", "SwitchToThread", ApiCategory.Thread)]
-    private static ulong SwitchToThread(ApiCallContext ctx) => 1;
 
     [VirtualApi("kernel32.dll", "GetSystemInfo", ApiCategory.System)]
     private static ulong GetSystemInfo(ApiCallContext ctx)
@@ -738,7 +685,7 @@ public static class SystemApis
 
         static bool Matches(uint actual, uint required, ulong mask, int shift)
         {
-            return ((mask >> shift) & 7) switch
+            return ((mask >> (shift * 3)) & 7) switch
             {
                 1 => actual == required,   // VER_EQUAL
                 2 => actual > required,    // VER_GREATER
@@ -750,12 +697,25 @@ public static class SystemApis
             };
         }
 
-        if ((typeMask & 0x0001) != 0 && !Matches((uint)version.Minor, requiredMinor, conditionMask, 0) ||
-            (typeMask & 0x0002) != 0 && !Matches((uint)version.Major, requiredMajor, conditionMask, 1) ||
+        // Major, minor and service pack form a version tuple, rather than independent comparisons.
+        var versionMatches = true;
+        foreach (var field in new (uint Bit, uint Actual, uint Required, int Shift)[]
+        {
+            (2, (uint)version.Major, requiredMajor, 1),
+            (1, (uint)version.Minor, requiredMinor, 0),
+            (0x20, 0, requiredSpMajor, 5),
+            (0x10, 0, requiredSpMinor, 4)
+        })
+        {
+            if ((typeMask & field.Bit) == 0) continue;
+            var condition = (conditionMask >> (field.Shift * 3)) & 7;
+            versionMatches = Matches(field.Actual, field.Required, conditionMask, field.Shift);
+            if (!versionMatches || field.Actual != field.Required && condition is >= 2 and <= 5) break;
+        }
+
+        if (!versionMatches ||
             (typeMask & 0x0004) != 0 && !Matches((uint)version.Build, requiredBuild, conditionMask, 2) ||
             (typeMask & 0x0008) != 0 && !Matches(2, requiredPlatform, conditionMask, 3) ||
-            (typeMask & 0x0010) != 0 && !Matches(0, requiredSpMinor, conditionMask, 4) ||
-            (typeMask & 0x0020) != 0 && !Matches(0, requiredSpMajor, conditionMask, 5) ||
             (typeMask & 0x0080) != 0 && !Matches(1, requiredProductType, conditionMask, 7))
             return BoolResult(ctx, false, Win32Error.OldWinVersion);
 
@@ -830,10 +790,6 @@ public static class SystemApis
         ctx.Runtime.Trace.Emit(TraceKind.Api, $"OutputDebugStringA: {text} caller=0x{ctx.ReturnAddress:X16}", ctx.Process.Id, ctx.Thread.Id);
         return 0;
     }
-
-    [VirtualApi("kernel32.dll", "RtlNtStatusToDosError", ApiCategory.System)]
-    [VirtualApi("ntdll.dll", "RtlNtStatusToDosError", ApiCategory.System)]
-    private static ulong RtlNtStatusToDosError(ApiCallContext ctx) => (ulong)Win32FromStatus(ctx.Arg32(0));
 
     // --- environment / command line ------------------------------------------------
     [VirtualApi("kernel32.dll", "GetCommandLineW", ApiCategory.Process)]

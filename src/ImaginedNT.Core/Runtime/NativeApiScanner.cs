@@ -22,7 +22,7 @@ public static class NativeApiScanner
         {
             try
             {
-                registry.Register(attribute.Module, attribute.Name, attribute.Category, [.. attribute.Aliases]);
+                registry.Register(attribute.Module, attribute.Name, attribute.Category, attribute.PreferHost, [.. attribute.Aliases]);
             }
             catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
             {

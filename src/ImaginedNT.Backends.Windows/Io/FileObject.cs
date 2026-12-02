@@ -1,11 +1,14 @@
 using ImaginedNT.Core.Nt;
 using ImaginedNT.Core.Objects;
+using Microsoft.Win32.SafeHandles;
+using System.Runtime.InteropServices;
 
 namespace ImaginedNT.Core.Io;
 
 public sealed class DiskFileObject : FileObject
 {
     private readonly Stream _stream;
+    private SafeFileHandle? _executableHandle;
 
     public DiskFileObject(string hostPath, string ntPath, Stream stream, uint grantedAccess)
     {
@@ -30,8 +33,24 @@ public sealed class DiskFileObject : FileObject
     {
         if (_stream is not FileStream file) return 0;
         file.Flush();
+        if ((GrantedAccess & (NtAccess.FileExecute | NtAccess.GenericExecute | NtAccess.GenericAll)) != 0)
+        {
+            lock (_stream)
+            {
+                if (_executableHandle is null || _executableHandle.IsInvalid)
+                {
+                    _executableHandle?.Dispose();
+                    _executableHandle = ReOpenFile(file.SafeFileHandle, GrantedAccess, 7, 0);
+                    if (_executableHandle.IsInvalid)
+                        throw new NtFileException(NtStatus.FromWin32(Marshal.GetLastPInvokeError()), "Could not reopen executable file handle");
+                }
+                return _executableHandle.DangerousGetHandle();
+            }
+        }
         return file.SafeFileHandle.DangerousGetHandle();
     }
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern SafeFileHandle ReOpenFile(SafeFileHandle file, uint access, uint share, uint flags);
     public override int Read(Span<byte> buffer) => _stream.Read(buffer);
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
         _stream.ReadAsync(buffer, cancellationToken);
@@ -43,6 +62,7 @@ public sealed class DiskFileObject : FileObject
 
     protected override void OnDispose()
     {
+        _executableHandle?.Dispose();
         _stream.Dispose();
         if (DeleteOnClose)
         {

@@ -17,7 +17,6 @@
     <Project Path="src/ImaginedNT.Apis.Synchronization/ImaginedNT.Apis.Synchronization.csproj" />
     <Project Path="src/ImaginedNT.Apis.System/ImaginedNT.Apis.System.csproj" />
     <Project Path="src/ImaginedNT.Apis/ImaginedNT.Apis.csproj" />
-    <Project Path="tests/ImaginedNT.Tests/ImaginedNT.Tests.csproj" />
   </Folder>
   <Folder Name="/2. App/">
     <Project Path="src/ImaginedNT.App/ImaginedNT.App.csproj" Id="d387eae8-1aa5-4225-b985-ab2f6f2977bd">
@@ -32,6 +31,7 @@
     <Project Path="src/ImaginedNT.Host/ImaginedNT.Host.csproj" />
   </Folder>
   <Folder Name="/3. Tools/">
+    <Project Path="tests/ImaginedNT.Tests/ImaginedNT.Tests.csproj" />
     <Project Path="tools/ImaginedNT.RelocationsFixer.Cli/ImaginedNT.RelocationsFixer.Cli.csproj" />
   </Folder>
 </Solution>

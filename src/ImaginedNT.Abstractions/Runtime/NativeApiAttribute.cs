@@ -49,5 +49,8 @@ public sealed class PartiallyImaginedNativeApiAttribute : Attribute
     /// <summary>Extra <c>module!name</c> spellings that resolve to the same native export.</summary>
     public IReadOnlyList<string> Aliases { get; }
 
+    /// <summary>Resolve the primary export on the host before considering guest DLLs.</summary>
+    public bool PreferHost { get; set; }
+
     public override string ToString() => $"{Module}!{Name}";
 }

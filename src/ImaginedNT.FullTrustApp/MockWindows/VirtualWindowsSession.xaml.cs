@@ -366,10 +366,10 @@ public sealed partial class VirtualWindowsSession : Window
     }
 
     /// <summary>
-    /// Diagnostic/automation switches for the text-mode logon UI.  Both live next to the trace file:
+    /// Diagnostic/automation switches for guest input. Both live next to the trace file:
     /// <c>console-screen-dump-request</c> writes the active 80x25 screen to
-    /// <c>console-screen.txt</c>, and <c>console-key-request</c> feeds key events into the guest
-    /// console input buffer (one command per line: <c>sas</c>, <c>text void</c>,
+    /// <c>console-screen.txt</c>, and <c>console-key-request</c> sends keystrokes to the active guest window
+    /// (one command per line: <c>sas</c>, <c>text void</c>,
     /// <c>key 0x0D</c> or <c>key 0x0D 0x1C 13</c>).  They make the logon UI scriptable without
     /// clicking the session window and without waiting for console trace throttling.
     /// </summary>
@@ -402,32 +402,22 @@ public sealed partial class VirtualWindowsSession : Window
             if (line.Length == 0 || line.StartsWith('#')) continue;
             if (line.Equals("sas", StringComparison.OrdinalIgnoreCase))
             {
-                console.SendCtrlAltDelete();
+                Compositor.SendCtrlAltDelete();
                 queued++;
                 continue;
             }
             if (line.StartsWith("line ", StringComparison.OrdinalIgnoreCase))
             {
-                console.SendLine(raw.TrimStart()[5..]);
+                Compositor.SendText(raw.TrimStart()[5..]);
+                Compositor.SendKey(0x0D);
                 queued++;
                 continue;
             }
             if (line.StartsWith("text ", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (var character in line[5..])
-                {
-                    var virtualKey = character switch
-                    {
-                        ' ' => (ushort)0x20,
-                        >= 'a' and <= 'z' => (ushort)(character - 0x20),
-                        >= 'A' and <= 'Z' => (ushort)character,
-                        >= '0' and <= '9' => (ushort)character,
-                        _ => (ushort)0
-                    };
-                    console.SendKey(virtualKey, 0, character, 0, true);
-                    console.SendKey(virtualKey, 0, character, 0, false);
-                    queued++;
-                }
+                var value = raw.TrimStart()[5..];
+                Compositor.SendText(value);
+                queued += value.Length;
                 continue;
             }
             var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -440,14 +430,11 @@ public sealed partial class VirtualWindowsSession : Window
                     NumberStyles.HexNumber, CultureInfo.InvariantCulture, out scan);
             var text = parts.Length > 3 && int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture,
                 out var code) ? (char)code : '\0';
-            console.SendKey(key, scan, text, 0, true);
-            console.SendKey(key, scan, text, 0, false);
-            queued++;
+            if (Compositor.SendKey(key, scan, text)) queued++;
         }
         if (queued > 0)
         {
-            AppRuntime.Log.Info($"queued {queued} virtual console key event(s): " +
-                $"pending={console.PendingKeyCount}");
+            AppRuntime.Log.Info($"sent {queued} guest keystroke(s) to the active window");
         }
     }
 

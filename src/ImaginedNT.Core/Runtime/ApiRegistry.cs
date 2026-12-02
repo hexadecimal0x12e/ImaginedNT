@@ -41,7 +41,7 @@ public sealed class ApiRegistry
 
     public static string Key(string module, string name) => NormalizeModule(module) + "!" + NormalizeName(name);
 
-    private static IEnumerable<string> CandidateModules(string module)
+    internal static IEnumerable<string> CandidateModules(string module)
     {
         var normalized = NormalizeModule(module);
         yield return normalized;

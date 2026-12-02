@@ -241,14 +241,6 @@ public static class ComApis
         return ComHResult.AsReturnValue(hr);
     }
 
-    [VirtualApi("ole32.dll", "CoCreateGuid", ApiCategory.Com, "combase.dll!CoCreateGuid")]
-    private static ulong CoCreateGuid(ApiCallContext context)
-    {
-        if (context.Arg(0) == 0) return ComHResult.AsReturnValue(ComHResult.E_POINTER);
-        context.Memory.WriteBytes(context.Arg(0), Guid.NewGuid().ToByteArray());
-        return ComHResult.AsReturnValue(ComHResult.S_OK);
-    }
-
     [VirtualApi("ole32.dll", "StringFromCLSID", ApiCategory.Com, "combase.dll!StringFromCLSID")]
     [VirtualApi("ole32.dll", "StringFromIID", ApiCategory.Com, "combase.dll!StringFromIID")]
     private static ulong StringFromGuid(ApiCallContext context)
@@ -267,7 +259,6 @@ public static class ComApis
     }
 
     [VirtualApi("ole32.dll", "CLSIDFromString", ApiCategory.Com, "combase.dll!CLSIDFromString")]
-    [VirtualApi("ole32.dll", "IIDFromString", ApiCategory.Com, "combase.dll!IIDFromString")]
     private static ulong GuidFromString(ApiCallContext context)
     {
         var input = context.Arg(0);

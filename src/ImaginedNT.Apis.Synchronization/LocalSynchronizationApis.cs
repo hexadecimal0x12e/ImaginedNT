@@ -175,13 +175,6 @@ public static class LocalSynchronizationApis
         !Reject(ctx, ctx.HandleArg(0), ctx.Name) && IsInitialized(ctx, ctx.HandleArg(0)) &&
         WindowsSynchronization.TryEnterCriticalSection(ctx.HandleArg(0)) ? 1UL : 0UL;
 
-    [VirtualApi("kernel32.dll", "InitializeSListHead", ApiCategory.Synchronization)]
-    private static ulong InitializeSListHead(ApiCallContext ctx)
-    {
-        WindowsSynchronization.InitializeSListHead(ctx.HandleArg(0));
-        return 0;
-    }
-
     [VirtualApi("kernel32.dll", "InitOnceExecuteOnce", ApiCategory.Synchronization)]
     private static unsafe ulong InitOnceExecuteOnce(ApiCallContext ctx)
     {

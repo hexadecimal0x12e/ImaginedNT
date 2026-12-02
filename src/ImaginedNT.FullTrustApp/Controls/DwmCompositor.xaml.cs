@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using ImaginedNT.AppShared.Gui;
 using ImaginedNT.FullTrustApp.Gui;
 using ImaginedNT.FullTrustApp.Hosting;
@@ -1090,6 +1091,62 @@ public sealed partial class DwmCompositor : UserControl
     }
 
     // --- keyboard input --------------------------------------------------------
+
+    public bool SendKey(ushort key, uint scan = 0, char character = '\0')
+    {
+        if (_manager is null || key is 0 or > 255) return false;
+        if (scan == 0) scan = MapVirtualKey(key, 4);
+        var extended = (scan & 0xFF00) is 0xE000 or 0xE100;
+        if (CompositorInput.KeyDown(_manager, key, scan, extended, false) is null) return false;
+        try
+        {
+            if (character == '\0')
+            {
+                var mapped = MapVirtualKey(key, 2);
+                if ((mapped & 0x80000000) == 0) character = (char)mapped;
+                if (character is >= 'A' and <= 'Z') character = char.ToLowerInvariant(character);
+            }
+            if (character != '\0' && key is not (Win32.VK_RETURN or Win32.VK_BACK or Win32.VK_TAB))
+                _manager.Character(character, scan, extended);
+        }
+        finally { CompositorInput.KeyUp(_manager, key, scan, extended); }
+        return true;
+    }
+
+    public void SendText(string text)
+    {
+        if (_manager is not { } manager) return;
+        foreach (var character in text)
+        {
+            var mapped = VkKeyScan(character);
+            if (mapped == -1)
+            {
+                manager.Character(character);
+                continue;
+            }
+            var modifiers = new List<int>();
+            try
+            {
+                foreach (var (mask, key) in new[] { (1, Win32.VK_SHIFT), (2, Win32.VK_CONTROL), (4, Win32.VK_MENU) })
+                {
+                    if (((mapped >> 8) & mask) == 0 || manager.IsKeyDown(key)) continue;
+                    if (manager.KeyDown(key, MapVirtualKey((uint)key, 4), false, false)) modifiers.Add(key);
+                }
+                SendKey((ushort)(mapped & 0xFF), character: character);
+            }
+            finally
+            {
+                for (var i = modifiers.Count - 1; i >= 0; i--)
+                    manager.KeyUp(modifiers[i], MapVirtualKey((uint)modifiers[i], 4), false);
+            }
+        }
+    }
+
+    [DllImport("user32.dll", EntryPoint = "VkKeyScanW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern short VkKeyScan(char character);
+
+    [DllImport("user32.dll", EntryPoint = "MapVirtualKeyW", ExactSpelling = true)]
+    private static extern uint MapVirtualKey(uint code, uint mapType);
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs args)
     {

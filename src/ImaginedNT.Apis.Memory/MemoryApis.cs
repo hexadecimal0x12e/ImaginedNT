@@ -238,9 +238,6 @@ public static class MemoryApis
     private static ulong VirtualUnlock(ApiCallContext ctx) =>
         BoolResult(ctx, HostUnlock((IntPtr)(long)ctx.Arg(0), (nuint)ctx.Arg(1)), System.Runtime.InteropServices.Marshal.GetLastWin32Error());
 
-    [VirtualApi("kernel32.dll", "GetLargePageMinimum", ApiCategory.Memory, "kernelbase!GetLargePageMinimum")]
-    private static ulong GetLargePageMinimum(ApiCallContext ctx) => (ulong)HostLargePageMinimum();
-
     private static ulong LockNt(ApiCallContext ctx, bool locked)
     {
         var status = TargetMemory(ctx, ctx.Arg(0), 8, out _);
@@ -268,66 +265,15 @@ public static class MemoryApis
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
     private static extern bool HostUnlock(IntPtr address, nuint size);
 
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetLargePageMinimum")]
-    private static extern nuint HostLargePageMinimum();
-
     [System.Runtime.InteropServices.DllImport("ntdll.dll", EntryPoint = "NtQueryVirtualMemory")]
     private static extern uint HostQueryMemory(IntPtr process, IntPtr address, uint infoClass, IntPtr buffer, nuint length, IntPtr returned);
 
     // --- CRT-style memory helpers --------------------------------------------------
-    [VirtualApi("ntdll.dll", "RtlZeroMemory", ApiCategory.Memory,
-        "kernel32!RtlZeroMemory", "ntdll!RtlSecureZeroMemory", "kernel32!RtlSecureZeroMemory")]
-    private static ulong RtlZeroMemory(ApiCallContext ctx)
+    [VirtualApi("ntdll.dll", "RtlSecureZeroMemory", ApiCategory.Memory, "kernel32!RtlSecureZeroMemory")]
+    private static ulong RtlSecureZeroMemory(ApiCallContext ctx)
     {
-        ZeroMemory(ctx, ctx.Arg(0), ctx.Arg(1));
+        FillMemory(ctx, ctx.Arg(0), ctx.Arg(1), 0);
         return ctx.Arg(0);
-    }
-
-    [VirtualApi("ntdll.dll", "RtlFillMemory", ApiCategory.Memory, "kernel32!RtlFillMemory")]
-    private static ulong RtlFillMemory(ApiCallContext ctx)
-    {
-        FillMemory(ctx, ctx.Arg(0), ctx.Arg(1), (byte)ctx.Arg32(2));
-        return NtStatus.Success;
-    }
-
-    [VirtualApi("ntdll.dll", "RtlCopyMemory", ApiCategory.Memory, "ntdll!memcpy", "kernel32!RtlCopyMemory")]
-    [VirtualApi("ntdll.dll", "RtlMoveMemory", ApiCategory.Memory, "ntdll!memmove", "kernel32!RtlMoveMemory")]
-    private static ulong RtlMoveMemory(ApiCallContext ctx)
-    {
-        CopyMemory(ctx, ctx.Arg(0), ctx.Arg(1), ctx.Arg(2), move: true);
-        return ctx.Arg(0);
-    }
-
-    [VirtualApi("ntdll.dll", "memset", ApiCategory.Memory)]
-    private static ulong Memset(ApiCallContext ctx)
-    {
-        FillMemory(ctx, ctx.Arg(0), ctx.Arg(2), (byte)ctx.Arg32(1));
-        return ctx.Arg(0);
-    }
-
-    [VirtualApi("ntdll.dll", "RtlCompareMemory", ApiCategory.Memory)]
-    private static ulong RtlCompareMemory(ApiCallContext ctx)
-    {
-        var length = ctx.Arg(2);
-        CheckRange(ctx.Arg(0), length);
-        CheckRange(ctx.Arg(1), length);
-        Span<byte> a = stackalloc byte[4096];
-        Span<byte> b = stackalloc byte[4096];
-        for (ulong done = 0; done < length;)
-        {
-            var count = (int)Math.Min((ulong)a.Length, length - done);
-            if (!ctx.Memory.TryRead(ctx.Arg(0) + done, a[..count]) || !ctx.Memory.TryRead(ctx.Arg(1) + done, b[..count]))
-                throw new NtMemoryException(NtStatus.AccessViolation, "unreadable memory in RtlCompareMemory");
-            for (var i = 0; i < count; i++)
-                if (a[i] != b[i]) return done + (ulong)i;
-            done += (ulong)count;
-        }
-        return length;
-    }
-
-    private static void ZeroMemory(ApiCallContext ctx, ulong address, ulong length)
-    {
-        FillMemory(ctx, address, length, 0);
     }
 
     private static void FillMemory(ApiCallContext ctx, ulong address, ulong length, byte value)
@@ -342,23 +288,6 @@ public static class MemoryApis
             ctx.Memory.WriteBytes(address, chunk[..count]);
             address += (ulong)count;
             remaining -= (ulong)count;
-        }
-    }
-
-    private static void CopyMemory(ApiCallContext ctx, ulong destination, ulong source, ulong length, bool move)
-    {
-        CheckRange(destination, length);
-        CheckRange(source, length);
-        var backward = move && destination > source && destination - source < length;
-        Span<byte> chunk = stackalloc byte[4096];
-        for (ulong copied = 0; copied < length;)
-        {
-            var count = (int)Math.Min(length - copied, (ulong)chunk.Length);
-            var offset = backward ? length - copied - (ulong)count : copied;
-            if (!ctx.Memory.TryRead(source + offset, chunk[..count]))
-                throw new Memory.NtMemoryException(NtStatus.AccessViolation, $"unreadable source 0x{source:X}");
-            ctx.Memory.WriteBytes(destination + offset, chunk[..count]);
-            copied += (ulong)count;
         }
     }
 
